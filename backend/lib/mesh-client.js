@@ -1,0 +1,486 @@
+import http from 'node:http';
+import https from 'node:https';
+import {
+  createAuthHeaders,
+  parseSafeEndpoint,
+} from './mesh-crypto.js';
+
+const SAFE_MESH_PATH_RE = /^\/mesh\/[a-zA-Z0-9_/?=&.%-]{1,256}$/;
+
+function validateMeshPath(rawPath) {
+  if (typeof rawPath !== 'string' || !SAFE_MESH_PATH_RE.test(rawPath) || rawPath.includes('..')) {
+    throw new Error('Unsafe mesh request path');
+  }
+  return rawPath;
+}
+
+export function httpRequestRaw(endpoint, { method = 'GET', path: reqPath = '/mesh/ping', headers = {}, body = null, timeoutMs = 8000, signal = null } = {}) {
+  const safeEp = typeof endpoint === 'string' ? parseSafeEndpoint(endpoint) : endpoint;
+  if (!safeEp) return Promise.reject(new Error('Invalid peer endpoint'));
+  const safePath = validateMeshPath(reqPath);
+
+  return new Promise((resolve, reject) => {
+    const transport = safeEp.protocol === 'https:' ? https : http;
+    const reqHeaders = { ...headers };
+    let bodyBuf = null;
+    if (body !== null && body !== undefined) {
+      bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+      if (!reqHeaders['content-type']) reqHeaders['content-type'] = 'application/json';
+      reqHeaders['content-length'] = String(bodyBuf.length);
+    }
+
+    let settled = false;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn(arg);
+    };
+
+    const req = transport.request({
+      protocol: safeEp.protocol,
+      hostname: safeEp.hostname,
+      port: safeEp.port,
+      path: safePath,
+      method,
+      headers: reqHeaders,
+      timeout: timeoutMs,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        finish(resolve, {
+          status: res.statusCode || 0,
+          headers: res.headers || {},
+          body: Buffer.concat(chunks),
+        });
+      });
+      res.on('error', (err) => finish(reject, err));
+    });
+
+    const onAbort = () => {
+      req.destroy(new Error('Request aborted'));
+    };
+    if (signal) {
+      if (signal.aborted) return finish(reject, new Error('Request aborted'));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Peer request timed out (${timeoutMs}ms)`));
+    });
+    req.on('error', (err) => finish(reject, err));
+
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
+export class MeshClient {
+  constructor({ identityStore, discovery = null, getRelayClient = null, getMeshPort = null }) {
+    this.identityStore = identityStore;
+    this.discovery = discovery;
+    this.getRelayClient = getRelayClient;
+    this.getMeshPort = getMeshPort;
+    // Cached best active route per peer: deviceId -> { transport: 'lan'|'hotspot'|'usb'|'wan'|'relay', address, rttMs, verifiedAt }
+    this.activeRoutes = new Map();
+  }
+
+  getCachedRoute(deviceId) {
+    const r = this.activeRoutes.get(deviceId);
+    if (!r) return null;
+    if (Date.now() - r.verifiedAt > 45_000) return null;
+    return r;
+  }
+
+  invalidateRoute(deviceId) {
+    this.activeRoutes.delete(deviceId);
+  }
+
+  // Pair with another Svorrent device using a parsed QR URI / SV1 pairing payload
+  async pairWithPayload(parsed) {
+    const localPort = Number(this.getMeshPort?.() || 0);
+    const local = this.identityStore.getLocalInfo(localPort);
+    const body = {
+      pairToken: parsed.pairToken,
+      deviceId: local.deviceId,
+      deviceName: local.deviceName,
+      platform: local.platform,
+      meshPort: localPort,
+      lanAddresses: local.lanAddresses,
+      remoteEndpoint: local.remoteEndpoint || '',
+      relayUrl: local.relayUrl || parsed.relayUrl || '',
+    };
+
+    const candidates = [
+      ...(parsed.lanAddresses || []),
+      ...(parsed.remoteEndpoint ? [parsed.remoteEndpoint] : []),
+    ];
+
+    let responseData = null;
+    let usedAddr = null;
+    let lastErr = null;
+
+    for (const addr of candidates) {
+      try {
+        const res = await httpRequestRaw(addr, {
+          method: 'POST',
+          path: '/mesh/pair/accept',
+          body,
+          timeoutMs: 4500,
+        });
+        const json = JSON.parse(res.body.toString('utf8') || '{}');
+        if (res.status >= 200 && res.status < 300 && json.ok) {
+          responseData = json;
+          usedAddr = addr;
+          break;
+        }
+        lastErr = new Error(json.error || `Pairing rejected (${res.status})`);
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          throw lastErr;
+        }
+      } catch (err) {
+        if (err === lastErr) throw err;
+        lastErr = err;
+      }
+    }
+
+    // Fallback: try pairing via E2EE relay if relay URL is present and direct LAN failed
+    const relayClient = this.getRelayClient?.();
+    if (!responseData && relayClient && (parsed.relayUrl || local.relayUrl)) {
+      try {
+        const relayRes = await relayClient.requestPeer({
+          targetDeviceId: parsed.deviceId,
+          meshSecret: parsed.meshSecret,
+          method: 'POST',
+          path: '/mesh/pair/accept',
+          headers: { 'content-type': 'application/json' },
+          body: Buffer.from(JSON.stringify(body), 'utf8'),
+          timeoutMs: 8000,
+          overrideRelayUrl: parsed.relayUrl || undefined,
+        });
+        const json = JSON.parse(relayRes.body.toString('utf8') || '{}');
+        if (relayRes.status >= 200 && relayRes.status < 300 && json.ok) {
+          responseData = json;
+          usedAddr = 'relay';
+        } else {
+          lastErr = new Error(json.error || `Relay pairing rejected (${relayRes.status})`);
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    if (!responseData) {
+      throw lastErr || new Error('Could not reach host device to complete pairing');
+    }
+
+    // Adopt the host's personal meshId & meshSecret so both devices share one unified mesh
+    this.identityStore.state.meshId = parsed.meshId;
+    this.identityStore.state.meshSecret = parsed.meshSecret;
+    if (parsed.relayUrl && !this.identityStore.state.relayUrl) {
+      this.identityStore.state.relayUrl = parsed.relayUrl;
+    }
+
+    const host = responseData.host || {};
+    const peer = this.identityStore.upsertPeer({
+      deviceId: host.deviceId || parsed.deviceId,
+      deviceName: host.deviceName || parsed.deviceName,
+      platform: host.platform || parsed.platform,
+      meshId: parsed.meshId,
+      meshSecret: parsed.meshSecret,
+      lanAddresses: [
+        ...(usedAddr && usedAddr !== 'relay' ? [usedAddr] : []),
+        ...(host.lanAddresses || parsed.lanAddresses || []),
+      ],
+      remoteEndpoint: host.remoteEndpoint || parsed.remoteEndpoint || '',
+      relayUrl: host.relayUrl || parsed.relayUrl || '',
+      lastSeenAt: Date.now(),
+    });
+
+    // Transitive mesh gossip: save any other devices already in this mesh
+    if (Array.isArray(responseData.knownPeers)) {
+      for (const kp of responseData.knownPeers) {
+        if (kp?.deviceId && kp.deviceId !== local.deviceId) {
+          this.identityStore.upsertPeer({
+            ...kp,
+            meshId: parsed.meshId,
+            meshSecret: parsed.meshSecret,
+          });
+        }
+      }
+    }
+
+    if (usedAddr) {
+      const safe = usedAddr === 'relay' ? null : parseSafeEndpoint(usedAddr);
+      this.activeRoutes.set(peer.deviceId, {
+        transport: usedAddr === 'relay' ? 'relay' : (safe?.isPrivateLan ? 'lan' : 'wan'),
+        address: usedAddr,
+        rttMs: 5,
+        verifiedAt: Date.now(),
+      });
+    }
+
+    return peer;
+  }
+
+  // LAN-first path racer:
+  // 1) Nearby LAN / Hotspot / USB discovery + saved LAN addresses (300ms head start)
+  // 2) Direct WAN endpoint (Tailscale / port-forwarded / STUN-discovered)
+  // 3) End-to-End Encrypted Relay tunnel
+  async resolveBestRoute(deviceId, { forceRefresh = false } = {}) {
+    const peer = this.identityStore.getPeer(deviceId);
+    if (!peer) throw new Error('Device is not paired');
+
+    const cached = !forceRefresh ? this.getCachedRoute(deviceId) : null;
+    // If cached route is WAN/relay, still check if device just appeared on local LAN!
+    const nearby = this.discovery?.getNearbyPeer(deviceId) || null;
+    if (cached && (cached.transport === 'lan' || cached.transport === 'hotspot' || cached.transport === 'usb' || !nearby)) {
+      return cached;
+    }
+
+    const secret = this.identityStore.resolvePeerSecret(deviceId);
+    const localId = this.identityStore.state.deviceId;
+    const pingDirect = async (address, transportKind, timeoutMs) => {
+      const t0 = Date.now();
+      const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
+      const res = await httpRequestRaw(address, {
+        method: 'GET',
+        path: '/mesh/ping',
+        headers,
+        timeoutMs,
+      });
+      if (res.status !== 200) throw new Error(`Ping status ${res.status}`);
+      const json = JSON.parse(res.body.toString('utf8') || '{}');
+      return {
+        transport: transportKind,
+        address: parseSafeEndpoint(address)?.address || address,
+        rttMs: Math.max(1, Date.now() - t0),
+        capabilities: json.capabilities || {},
+        verifiedAt: Date.now(),
+      };
+    };
+
+    // Tier 1: Local LAN / Hotspot / USB addresses
+    const lanCandidates = [];
+    if (nearby?.address) {
+      lanCandidates.push({ address: nearby.address, transport: nearby.transport || 'lan' });
+    }
+    for (const addr of peer.lanAddresses || []) {
+      if (!lanCandidates.some((c) => c.address === addr)) {
+        lanCandidates.push({ address: addr, transport: 'lan' });
+      }
+    }
+
+    if (lanCandidates.length > 0) {
+      try {
+        const lanWin = await Promise.any(
+          lanCandidates.map((c) => pingDirect(c.address, c.transport, 900))
+        );
+        this.activeRoutes.set(deviceId, lanWin);
+        return lanWin;
+      } catch {}
+    }
+
+    // Tier 2: Direct WAN endpoint (Tailscale / port-forwarded / STUN)
+    if (peer.remoteEndpoint) {
+      try {
+        const wanWin = await pingDirect(peer.remoteEndpoint, 'wan', 2500);
+        this.activeRoutes.set(deviceId, wanWin);
+        return wanWin;
+      } catch {}
+    }
+
+    // Tier 3: End-to-End Encrypted Relay Tunnel
+    const relayClient = this.getRelayClient?.();
+    const relayUrl = peer.relayUrl || this.identityStore.state.relayUrl;
+    if (relayClient && relayUrl) {
+      const t0 = Date.now();
+      const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
+      const res = await relayClient.requestPeer({
+        targetDeviceId: deviceId,
+        meshSecret: secret,
+        method: 'GET',
+        path: '/mesh/ping',
+        headers,
+        timeoutMs: 4500,
+        overrideRelayUrl: relayUrl,
+      });
+      if (res.status === 200) {
+        const json = JSON.parse(res.body.toString('utf8') || '{}');
+        const relayRoute = {
+          transport: 'relay',
+          address: relayUrl,
+          rttMs: Math.max(1, Date.now() - t0),
+          capabilities: json.capabilities || {},
+          verifiedAt: Date.now(),
+        };
+        this.activeRoutes.set(deviceId, relayRoute);
+        return relayRoute;
+      }
+    }
+
+    this.activeRoutes.delete(deviceId);
+    throw new Error(`Device "${peer.deviceName}" is currently unreachable`);
+  }
+
+  async requestPeer(deviceId, { method = 'GET', path: reqPath, headers = {}, body = null, timeoutMs = 15000, signal = null, retryFailover = true } = {}) {
+    const peer = this.identityStore.getPeer(deviceId);
+    if (!peer) throw new Error('Device is not paired');
+    const secret = this.identityStore.resolvePeerSecret(deviceId);
+    const localId = this.identityStore.state.deviceId;
+    const safePath = validateMeshPath(reqPath);
+
+    const attempt = async (route) => {
+      const authHeaders = createAuthHeaders(secret, { method, path: safePath, deviceId: localId });
+      const mergedHeaders = { ...headers, ...authHeaders };
+
+      if (route.transport === 'relay') {
+        const relayClient = this.getRelayClient?.();
+        if (!relayClient) throw new Error('Relay client unavailable');
+        const bodyBuf = body === null || body === undefined
+          ? null
+          : (Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8'));
+        return relayClient.requestPeer({
+          targetDeviceId: deviceId,
+          meshSecret: secret,
+          method,
+          path: safePath,
+          headers: mergedHeaders,
+          body: bodyBuf,
+          timeoutMs,
+          signal,
+          overrideRelayUrl: route.address,
+        });
+      }
+
+      return httpRequestRaw(route.address, {
+        method,
+        path: safePath,
+        headers: mergedHeaders,
+        body,
+        timeoutMs,
+        signal,
+      });
+    };
+
+    let route = await this.resolveBestRoute(deviceId);
+    try {
+      const res = await attempt(route);
+      return { ...res, route };
+    } catch (err) {
+      if (!retryFailover || signal?.aborted) throw err;
+      // Seamless mid-stream transport failover (e.g. LAN dropped -> switch to WAN/Relay, or vice versa)
+      this.invalidateRoute(deviceId);
+      route = await this.resolveBestRoute(deviceId, { forceRefresh: true });
+      const res = await attempt(route);
+      return { ...res, route };
+    }
+  }
+
+  async fetchCatalog(deviceId) {
+    const res = await this.requestPeer(deviceId, { method: 'GET', path: '/mesh/catalog', timeoutMs: 8000 });
+    if (res.status !== 200) throw new Error(`Catalog fetch failed (${res.status})`);
+    const data = JSON.parse(res.body.toString('utf8') || '{}');
+    if (Array.isArray(data.items)) {
+      this.identityStore.updatePeerCatalogCache(deviceId, data.items);
+    }
+    // Transitive mesh sync: pick up newly paired peers from the same mesh
+    if (Array.isArray(data.knownPeers)) {
+      const localId = this.identityStore.state.deviceId;
+      for (const kp of data.knownPeers) {
+        if (kp?.deviceId && kp.deviceId !== localId && !this.identityStore.getPeer(kp.deviceId)) {
+          this.identityStore.upsertPeer({
+            ...kp,
+            meshId: this.identityStore.state.meshId,
+            meshSecret: this.identityStore.getMeshSecret(),
+          });
+        }
+      }
+    }
+    return { ...data, route: res.route };
+  }
+
+  async fetchRange(deviceId, itemId, start, end, { signal = null, timeoutMs = 20000 } = {}) {
+    const res = await this.requestPeer(deviceId, {
+      method: 'GET',
+      path: `/mesh/media/${encodeURIComponent(itemId)}`,
+      headers: { range: `bytes=${start}-${end}` },
+      timeoutMs,
+      signal,
+    });
+    if (res.status !== 206 && res.status !== 200) {
+      throw new Error(`Range fetch failed (${res.status})`);
+    }
+    return {
+      buffer: res.body,
+      status: res.status,
+      headers: res.headers,
+      route: res.route,
+    };
+  }
+
+  // Phase 2: Probe real throughput, RTT, and jitter across 2 consecutive slices
+  async probeBandwidth(deviceId, { probeBytes = 512 * 1024 } = {}) {
+    const route = await this.resolveBestRoute(deviceId, { forceRefresh: true });
+    const samples = [];
+    const sliceSizes = [Math.min(256 * 1024, probeBytes), probeBytes];
+
+    for (const bytes of sliceSizes) {
+      const t0 = performance.now();
+      const res = await this.requestPeer(deviceId, {
+        method: 'GET',
+        path: `/mesh/probe?bytes=${bytes}`,
+        timeoutMs: 8000,
+      });
+      const elapsedMs = Math.max(1, performance.now() - t0);
+      if (res.status === 200 && res.body.length > 0) {
+        const bytesPerSec = (res.body.length / elapsedMs) * 1000;
+        samples.push({ bytes: res.body.length, elapsedMs, bytesPerSec });
+      }
+    }
+
+    if (samples.length === 0) {
+      throw new Error('Bandwidth probe returned no samples');
+    }
+
+    const speeds = samples.map((s) => s.bytesPerSec);
+    const avgBytesPerSec = speeds.reduce((a, b) => a + b, 0) / speeds.length;
+    const minBytesPerSec = Math.min(...speeds);
+    const maxBytesPerSec = Math.max(...speeds);
+    const jitterRatio = avgBytesPerSec > 0 ? (maxBytesPerSec - minBytesPerSec) / avgBytesPerSec : 0;
+
+    return {
+      transport: route.transport,
+      rttMs: route.rttMs,
+      capabilities: route.capabilities || {},
+      bytesPerSec: Math.round(avgBytesPerSec),
+      bitsPerSec: Math.round(avgBytesPerSec * 8),
+      minBytesPerSec: Math.round(minBytesPerSec),
+      jitterRatio: Number(jitterRatio.toFixed(3)),
+    };
+  }
+
+  async syncResume(deviceId, entries) {
+    const res = await this.requestPeer(deviceId, {
+      method: 'POST',
+      path: '/mesh/sync/resume',
+      body: { entries },
+      timeoutMs: 6000,
+    });
+    if (res.status !== 200) throw new Error(`Resume sync failed (${res.status})`);
+    return JSON.parse(res.body.toString('utf8') || '{}');
+  }
+
+  async requestRemotePlay(targetDeviceId, { sourceDeviceId, itemId, quality = 'auto', startTimeSec = 0 }) {
+    const res = await this.requestPeer(targetDeviceId, {
+      method: 'POST',
+      path: '/mesh/remote/play',
+      body: { sourceDeviceId, itemId, quality, startTimeSec },
+      timeoutMs: 12000,
+    });
+    const data = JSON.parse(res.body.toString('utf8') || '{}');
+    if (res.status !== 200) throw new Error(data.error || `Remote play failed (${res.status})`);
+    return data;
+  }
+}

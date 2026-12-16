@@ -68,6 +68,7 @@ import {
   rerankSearchResults,
 } from './lib/indexer.js';
 import { scrapeInfoHashesBatch, normalizeHexHashes } from './lib/tracker-scrape.js';
+import { MeshManager } from './lib/mesh-manager.js';
 
 function parseClientString(v) {
   if (!v) return 'Unknown';
@@ -239,6 +240,16 @@ const downloadHistory = new DownloadHistory(DATA_DIR);
 downloadHistory.seedFromArchive(archive);
 const settingsManager = createSettingsManager(DATA_DIR);
 const folderScanner = new FolderScanner(DOWNLOAD_DIR, () => client, () => archive);
+const meshManager = new MeshManager({
+  dataDir: DATA_DIR,
+  downloadDir: DOWNLOAD_DIR,
+  getClient: () => client,
+  getFolderScanner: () => folderScanner,
+  getLocalApiPort: () => Number(httpServer?.address?.()?.port || port),
+  onTransferCompleted: () => {
+    try { folderScanner.invalidateCache(); } catch {}
+  },
+});
 
 // ---------------------------------------------------------------------------
 // Session Persistence & Archive
@@ -529,6 +540,9 @@ async function shutdownCleanup() {
   clearInterval(sessionInterval);
   clearTimeout(saveSessionTimer);
   networkManager.destroy();
+  try {
+    await meshManager.stop();
+  } catch {}
   httpServer.close();
   const deadline = setTimeout(() => process.exit(1), 10000);
   deadline.unref();
@@ -1939,6 +1953,183 @@ app.post('/api/networks/:id/toggle', (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Personal Device Mesh (Cross-Device QR Pairing, LAN/WAN Streaming & Copy)
+// ---------------------------------------------------------------------------
+
+app.get('/api/mesh/status', async (_req, res) => {
+  try {
+    const status = await meshManager.getStatus();
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/sync', async (_req, res) => {
+  try {
+    await meshManager.syncAllPeers();
+    const status = await meshManager.getStatus();
+    res.json({ success: true, ...status });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/pair/create', (_req, res) => {
+  try {
+    const session = meshManager.createPairingSession();
+    res.json({ success: true, ...session });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/pair/connect', async (req, res) => {
+  try {
+    const peer = await meshManager.pairWithCode(req.body?.code || '');
+    const status = await meshManager.getStatus();
+    res.json({ success: true, peer, ...status });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/device/rename', async (req, res) => {
+  try {
+    const deviceName = meshManager.renameDevice(req.body?.name || '');
+    res.json({ success: true, deviceName });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/config', (req, res) => {
+  try {
+    const config = meshManager.updateRemoteConfig({
+      relayUrl: req.body?.relayUrl,
+      remoteEndpoint: req.body?.remoteEndpoint,
+    });
+    res.json({ success: true, ...config });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/mesh/recovery-key', (_req, res) => {
+  try {
+    res.json({ recoveryKey: meshManager.exportRecoveryKey() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/recovery-key/import', async (req, res) => {
+  try {
+    const imported = meshManager.importRecoveryKey(req.body?.recoveryKey || '');
+    const status = await meshManager.getStatus();
+    res.json({ success: true, ...imported, ...status });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/peer/:id/unpair', async (req, res) => {
+  try {
+    const removed = meshManager.unpairDevice(req.params.id);
+    const status = await meshManager.getStatus();
+    res.json({ success: true, removed, ...status });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/peer/:id/sync', async (req, res) => {
+  try {
+    const result = await meshManager.syncPeer(req.params.id);
+    const status = await meshManager.getStatus();
+    res.json({ success: true, syncResult: result, ...status });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/stream/start', async (req, res) => {
+  try {
+    const stream = await meshManager.startStream({
+      deviceId: req.body?.deviceId,
+      itemId: req.body?.itemId,
+      quality: req.body?.quality || 'auto',
+      launchPlayer: req.body?.launchPlayer !== false,
+      startTimeSec: Number(req.body?.startTimeSec) || 0,
+    });
+    res.json({ success: true, stream });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/stream/:sessionId/stop', (req, res) => {
+  const closed = meshManager.streamProxy.closeSession(req.params.sessionId);
+  res.json({ success: true, closed });
+});
+
+app.get('/api/mesh/proxy/:sessionId/hls/index.m3u8', (req, res) => {
+  meshManager.streamProxy.handleProxyHlsPlaylist(req, res);
+});
+
+app.get('/api/mesh/proxy/:sessionId/hls/seg/:segIndex.ts', (req, res) => {
+  meshManager.streamProxy.handleProxyHlsSegment(req, res);
+});
+
+app.get('/api/mesh/proxy/:sessionId/:filename', (req, res) => {
+  meshManager.streamProxy.handleProxyMediaRequest(req, res);
+});
+
+app.head('/api/mesh/proxy/:sessionId/:filename', (req, res) => {
+  meshManager.streamProxy.handleProxyMediaRequest(req, res);
+});
+
+app.get('/api/mesh/local-play/:itemId', (req, res) => {
+  const item = meshManager.catalog.resolveItem(req.params.itemId);
+  if (!item) return res.status(404).json({ error: 'Local media item not found' });
+  res.sendFile(item.filePath);
+});
+
+app.post('/api/mesh/copy/start', async (req, res) => {
+  try {
+    const transfer = await meshManager.startCopy({
+      deviceId: req.body?.deviceId,
+      itemId: req.body?.itemId,
+    });
+    res.json({ success: true, transfer });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/copy/:transferId/cancel', (req, res) => {
+  const cancelled = meshManager.transfers.cancelTransfer(req.params.transferId, {
+    removePart: Boolean(req.body?.removePart),
+  });
+  res.json({ success: true, cancelled });
+});
+
+app.post('/api/mesh/cast', async (req, res) => {
+  try {
+    const result = await meshManager.castToDevice({
+      targetDeviceId: req.body?.targetDeviceId,
+      sourceDeviceId: req.body?.sourceDeviceId,
+      itemId: req.body?.itemId,
+      quality: req.body?.quality || 'auto',
+      startTimeSec: Number(req.body?.startTimeSec) || 0,
+    });
+    res.json({ success: true, result });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Local Download Folder Inspection & Halfway Download Recovery
 // ---------------------------------------------------------------------------
 
@@ -2122,6 +2313,9 @@ if (frontendDist) {
 const httpServer = app.listen(port, host, () => {
   console.log(`Svorrent API running on http://localhost:${port}`);
   console.log(`Native downloads directory: ${DOWNLOAD_DIR}`);
+  meshManager.start()
+    .then((meshPort) => console.log(`[mesh] Device mesh listening on port ${meshPort}`))
+    .catch((err) => console.warn('[mesh] Failed to start device mesh:', err.message));
   restoreSession().catch((err) => console.error('[session] restore error:', err.message)).finally(() => {
     restoringSession = false;
     saveSession();

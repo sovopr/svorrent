@@ -576,3 +576,97 @@ export function launchMediaPlayer(filePath, cb) {
   child.on('error', cb);
   child.on('close', (code) => cb(code === 0 ? null : new Error(`Player exited with code ${code}`), 'Default Player'));
 }
+
+/**
+ * Launch VLC (or OS default player) against a localhost HTTP stream URL
+ * with optional sidecar subtitle file and start-time seek offset.
+ */
+export function launchMediaUrl(streamUrl, options = {}, cb) {
+  if (typeof options === 'function') {
+    cb = options;
+    options = {};
+  }
+  let settled = false;
+  const done = (...args) => {
+    if (settled) return;
+    settled = true;
+    cb?.(...args);
+  };
+
+  let parsed;
+  try {
+    parsed = new URL(String(streamUrl || ''));
+  } catch {
+    return done(new Error('Invalid stream URL'));
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '[::1]')) {
+    return done(new Error('Stream URL must target localhost'));
+  }
+
+  const subFile = options?.subtitlePath && fs.existsSync(options.subtitlePath) ? options.subtitlePath : null;
+  const startSec = Number.isFinite(Number(options?.startTimeSec)) && Number(options.startTimeSec) > 5
+    ? Math.floor(Number(options.startTimeSec))
+    : 0;
+
+  if (process.platform === 'darwin') {
+    const vlcBin = '/Applications/VLC.app/Contents/MacOS/VLC';
+    const hasVlcApp = fs.existsSync('/Applications/VLC.app');
+    if (hasVlcApp && (subFile || startSec > 0) && fs.existsSync(vlcBin)) {
+      const vlcArgs = [];
+      if (subFile) vlcArgs.push(`--sub-file=${subFile}`);
+      if (startSec > 0) vlcArgs.push(`--start-time=${startSec}`);
+      vlcArgs.push(parsed.href);
+      const child = spawn(vlcBin, vlcArgs, { detached: true, stdio: 'ignore' });
+      child.on('error', done);
+      child.unref();
+      return done(null, 'VLC');
+    }
+    const args = hasVlcApp ? ['-a', 'VLC', parsed.href] : [parsed.href];
+    const child = spawn('open', args);
+    child.on('error', done);
+    child.on('close', (code) => {
+      if (code !== 0) return done(new Error(`Player exited with code ${code}`));
+      done(null, hasVlcApp ? 'VLC' : 'Default Player');
+    });
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    const winVlcCandidates = [
+      'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe',
+      'C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe',
+    ];
+    const vlcExe = winVlcCandidates.find((p) => fs.existsSync(p));
+    if (vlcExe) {
+      const vlcArgs = [];
+      if (subFile) vlcArgs.push(`--sub-file=${subFile}`);
+      if (startSec > 0) vlcArgs.push(`--start-time=${startSec}`);
+      vlcArgs.push(parsed.href);
+      const child = spawn(vlcExe, vlcArgs, { detached: true, stdio: 'ignore' });
+      child.on('error', done);
+      child.unref();
+      return done(null, 'VLC');
+    }
+    const child = spawn('cmd', ['/c', 'start', '""', parsed.href]);
+    child.on('error', done);
+    child.on('close', (code) => done(code === 0 ? null : new Error(`Player exited with code ${code}`), 'Default Player'));
+    return;
+  }
+
+  // Linux: prefer vlc CLI if available, fallback to xdg-open
+  const vlcArgs = [];
+  if (subFile) vlcArgs.push(`--sub-file=${subFile}`);
+  if (startSec > 0) vlcArgs.push(`--start-time=${startSec}`);
+  vlcArgs.push(parsed.href);
+  const child = spawn('vlc', vlcArgs, { detached: true, stdio: 'ignore' });
+  child.once('error', () => {
+    const fallback = spawn('xdg-open', [parsed.href]);
+    fallback.on('error', done);
+    fallback.on('close', (code) => done(code === 0 ? null : new Error(`Player exited with code ${code}`), 'Default Player'));
+  });
+  child.once('spawn', () => {
+    child.unref();
+    done(null, 'VLC');
+  });
+}

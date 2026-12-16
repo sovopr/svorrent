@@ -557,7 +557,8 @@ export class MeshPeerServer {
       const token = randomHex(32);
       const expiresAt = now + DIRECT_TOKEN_TTL_MS;
       this.directTokens.set(token, { itemId, callerDeviceId, expiresAt });
-      const safeName = encodeURIComponent(item.fileName || 'video.mkv');
+      const rawName = String(item.fileName || 'video.mkv');
+      const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'video.mkv';
       return jsonRes(200, {
         ok: true,
         token,

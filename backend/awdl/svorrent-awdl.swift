@@ -5,12 +5,31 @@ import Network
 /// Advertises `_svorrent._tcp` with `includePeerToPeer = true` so nearby iOS/iPadOS/macOS
 /// Svorrent devices connect directly radio-to-radio at 200-600 Mbps, bypassing campus/hotel
 /// Wi-Fi AP client isolation and NAT routers, and pipes bytes straight to localhost MeshPeerServer.
+final class RelayRegistry {
+    private static let lock = NSLock()
+    private static var active: [ObjectIdentifier: PipeRelay] = [:]
+
+    static func add(_ relay: PipeRelay) {
+        lock.lock()
+        active[ObjectIdentifier(relay)] = relay
+        lock.unlock()
+    }
+
+    static func remove(_ relay: PipeRelay) {
+        lock.lock()
+        active.removeValue(forKey: ObjectIdentifier(relay))
+        lock.unlock()
+    }
+}
+
 final class PipeRelay {
     private let client: NWConnection
     private let backend: NWConnection
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var closed = false
+    private var clientReadDone = false
+    private var backendReadDone = false
 
     init(client: NWConnection, targetPort: UInt16, queue: DispatchQueue) {
         self.client = client
@@ -26,6 +45,7 @@ final class PipeRelay {
     }
 
     func start() {
+        RelayRegistry.add(self)
         client.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .cancelled:
@@ -38,8 +58,8 @@ final class PipeRelay {
             guard let self = self else { return }
             switch state {
             case .ready:
-                self.pump(from: self.client, to: self.backend)
-                self.pump(from: self.backend, to: self.client)
+                self.pump(from: self.client, to: self.backend, isBackendToClient: false)
+                self.pump(from: self.backend, to: self.client, isBackendToClient: true)
             case .failed, .cancelled:
                 self.close()
             default:
@@ -50,33 +70,50 @@ final class PipeRelay {
         backend.start(queue: queue)
     }
 
-    private func pump(from src: NWConnection, to dst: NWConnection) {
+    private func pump(from src: NWConnection, to dst: NWConnection, isBackendToClient: Bool) {
         src.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, isComplete, error in
             guard let self = self else { return }
             if let d = data, !d.isEmpty {
                 dst.send(content: d, completion: .contentProcessed { [weak self] sendErr in
+                    guard let self = self else { return }
                     if sendErr != nil {
-                        self?.close()
+                        self.close()
                         return
                     }
                     if isComplete {
-                        dst.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                            self?.close()
-                        })
+                        self.handleHalfClose(dst: dst, isBackendToClient: isBackendToClient)
                     } else if error == nil {
-                        self?.pump(from: src, to: dst)
+                        self.pump(from: src, to: dst, isBackendToClient: isBackendToClient)
                     } else {
-                        self?.close()
+                        self.close()
                     }
                 })
-            } else if isComplete || error != nil {
-                dst.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                    self.close()
-                })
+            } else if isComplete {
+                self.handleHalfClose(dst: dst, isBackendToClient: isBackendToClient)
+            } else if error != nil {
+                self.close()
             } else {
-                self.pump(from: src, to: dst)
+                self.pump(from: src, to: dst, isBackendToClient: isBackendToClient)
             }
         }
+    }
+
+    private func handleHalfClose(dst: NWConnection, isBackendToClient: Bool) {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        if isBackendToClient {
+            backendReadDone = true
+        } else {
+            clientReadDone = true
+        }
+        let shouldCloseAfterFin = isBackendToClient || (clientReadDone && backendReadDone)
+        lock.unlock()
+
+        dst.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            if shouldCloseAfterFin {
+                self?.close()
+            }
+        })
     }
 
     private func close() {
@@ -89,6 +126,7 @@ final class PipeRelay {
         lock.unlock()
         client.cancel()
         backend.cancel()
+        RelayRegistry.remove(self)
     }
 }
 

@@ -32,13 +32,26 @@ enum ExternalPlayer: String, CaseIterable, Identifiable {
     }
 
     func launchUrl(for streamUrl: String, title: String) -> URL? {
-        guard let encUrl = streamUrl.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return nil }
-        let encTitle = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Svorrent"
         switch self {
         case .vlc:
-            return URL(string: "vlc-x-callback://x-callback-url/stream?url=\(encUrl)&filename=\(encTitle)")
+            var comps = URLComponents()
+            comps.scheme = "vlc-x-callback"
+            comps.host = "x-callback-url"
+            comps.path = "/stream"
+            comps.queryItems = [
+                URLQueryItem(name: "url", value: streamUrl),
+                URLQueryItem(name: "filename", value: title.isEmpty ? "Svorrent" : title)
+            ]
+            return comps.url
         case .infuse:
-            return URL(string: "infuse://x-callback-url/play?url=\(encUrl)")
+            var comps = URLComponents()
+            comps.scheme = "infuse"
+            comps.host = "x-callback-url"
+            comps.path = "/play"
+            comps.queryItems = [
+                URLQueryItem(name: "url", value: streamUrl)
+            ]
+            return comps.url
         case .outplayer:
             return URL(string: "outplayer://\(streamUrl)")
         case .builtIn:

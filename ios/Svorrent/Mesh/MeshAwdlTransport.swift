@@ -215,6 +215,8 @@ final class MeshAwdlTransport: @unchecked Sendable {
         )
         let closeLock = NSLock()
         var closed = false
+        var incomingDone = false
+        var backendDone = false
         let closeBoth: () -> Void = {
             closeLock.lock()
             if closed { closeLock.unlock(); return }
@@ -224,23 +226,36 @@ final class MeshAwdlTransport: @unchecked Sendable {
             backend.cancel()
         }
 
-        func pump(_ src: NWConnection, _ dst: NWConnection) {
+        func handleEof(_ dst: NWConnection, isBackendToClient: Bool) {
+            closeLock.lock()
+            if closed { closeLock.unlock(); return }
+            if isBackendToClient { backendDone = true } else { incomingDone = true }
+            let doneAll = isBackendToClient || (incomingDone && backendDone)
+            closeLock.unlock()
+            dst.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                if doneAll { closeBoth() }
+            })
+        }
+
+        func pump(_ src: NWConnection, _ dst: NWConnection, isBackendToClient: Bool) {
             src.receive(minimumIncompleteLength: 1, maximumLength: 131_072) { data, _, isComplete, error in
                 if let d = data, !d.isEmpty {
                     dst.send(content: d, completion: .contentProcessed { sendErr in
                         if sendErr != nil { closeBoth(); return }
                         if isComplete {
-                            dst.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in closeBoth() })
+                            handleEof(dst, isBackendToClient: isBackendToClient)
                         } else if error == nil {
-                            pump(src, dst)
+                            pump(src, dst, isBackendToClient: isBackendToClient)
                         } else {
                             closeBoth()
                         }
                     })
-                } else if isComplete || error != nil {
+                } else if isComplete {
+                    handleEof(dst, isBackendToClient: isBackendToClient)
+                } else if error != nil {
                     closeBoth()
                 } else {
-                    pump(src, dst)
+                    pump(src, dst, isBackendToClient: isBackendToClient)
                 }
             }
         }
@@ -252,8 +267,8 @@ final class MeshAwdlTransport: @unchecked Sendable {
         backend.stateUpdateHandler = { st in
             switch st {
             case .ready:
-                pump(incoming, backend)
-                pump(backend, incoming)
+                pump(incoming, backend, isBackendToClient: false)
+                pump(backend, incoming, isBackendToClient: true)
             case .failed, .cancelled:
                 closeBoth()
             default:

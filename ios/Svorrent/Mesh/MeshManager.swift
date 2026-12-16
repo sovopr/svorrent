@@ -2616,17 +2616,21 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
 
     private func sessionToState(_ s: LocalProxySession) -> MeshActiveStreamState {
         lock.lock(); let pPort = localProxyPort; lock.unlock()
-        let safeName = s.item.fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "video.mkv"
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let cleanSlug: (String, String) -> String = { raw, fallback in
+            let scalars = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+            let out = String(scalars).trimmingCharacters(in: CharacterSet(charactersIn: "._"))
+            return out.isEmpty ? fallback : out
+        }
+        let ext = (s.item.fileName as NSString).pathExtension.lowercased()
         let baseTitle = (s.item.fileName as NSString).deletingPathExtension
-            .replacingOccurrences(of: "/", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let hlsStem = (baseTitle.isEmpty ? "stream" : baseTitle)
-            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "index"
+        let stem = cleanSlug(baseTitle, "video")
+        let safeName = ext.isEmpty ? "\(stem).mkv" : "\(stem).\(cleanSlug(ext, "mkv"))"
         let url: String
         if let extUrl = s.directExternalUrl {
             url = extUrl
         } else if s.plan.mode == "hls-transcode" {
-            url = "http://127.0.0.1:\(pPort)/proxy/\(s.sessionId)/hls/\(hlsStem).m3u8"
+            url = "http://127.0.0.1:\(pPort)/proxy/\(s.sessionId)/hls/\(stem).m3u8"
         } else {
             url = "http://127.0.0.1:\(pPort)/proxy/\(s.sessionId)/\(safeName)"
         }

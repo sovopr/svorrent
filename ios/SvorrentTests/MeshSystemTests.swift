@@ -76,12 +76,20 @@ final class MeshSystemTests: XCTestCase {
         XCTAssertEqual(p1.relayUrl, "https://relay.example.com:51595")
     }
 
+    private func makePatternData(count: Int, mul: Int, add: Int) -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        for i in 0..<count {
+            bytes[i] = UInt8((i * mul + add) & 0xFF)
+        }
+        return Data(bytes)
+    }
+
     func testCloudRelayMultiChunkFramingAndTopicHash() {
         let hash = MeshCloudRelay.deriveTopicHash(namespace: "pair", secret: "tok_abc")
         XCTAssertEqual(hash.count, 24)
 
         let reqId = Data([1, 2, 3, 4, 5, 6, 7, 8])
-        let cipher = Data((0..<(220 * 1024)).map { UInt8(($0 * 13 + 7) & 0xFF) })
+        let cipher = makePatternData(count: 220 * 1024, mul: 13, add: 7)
         let frames = MeshCloudRelay.encodeCloudFrames(kind: MeshCloudRelay.kindRes, reqIdBuf: reqId, fromDeviceId: "dev_mac", cipherBuf: cipher)
         XCTAssertEqual(frames.count, 3)
 
@@ -99,7 +107,7 @@ final class MeshSystemTests: XCTestCase {
 
     func testP2pUdpHolePunchAndTransferSurvivePacketLossAndStunDecode() throws {
         let secret = String(repeating: "d", count: 64)
-        let payload = Data((0..<(128 * 1024)).map { UInt8(($0 * 31 + 17) & 0xFF) })
+        let payload = makePatternData(count: 128 * 1024, mul: 31, add: 17)
         let expectedSha = MeshProtocol.bytesToHex(Data(SHA256.hash(data: payload)))
 
         let host = MeshP2pUdp(
@@ -150,7 +158,7 @@ final class MeshSystemTests: XCTestCase {
         XCTAssertEqual(MeshProtocol.bytesToHex(Data(SHA256.hash(data: resp.body))), expectedSha)
 
         // Verify RFC 5389 STUN XOR-MAPPED-ADDRESS decoding (103.169.236.163:51594)
-        let txId = Data((1...12).map { UInt8($0) })
+        let txId = Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
         let cookie: UInt32 = 0x2112A442
         var stun = Data()
         stun.append(contentsOf: [0x01, 0x01, 0x00, 0x0C])

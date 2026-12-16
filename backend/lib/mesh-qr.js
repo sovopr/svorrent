@@ -210,7 +210,7 @@ function drawFormatBits(m, mask) {
   for (let i = 0; i <= 5; i++) setFunc(m, 5 - i, 8, ((bits >>> (5 - i)) & 1) === 1);
 
   for (let i = 0; i <= 7; i++) setFunc(m, 8, s - 1 - i, ((bits >>> i) & 1) === 1);
-  for (let i = 0; i <= 6; i++) setFunc(m, s - 7 + i, 8, ((bits >>> (14 - i)) & 1) === 1);
+  for (let i = 0; i <= 6; i++) setFunc(m, s - 1 - i, 8, ((bits >>> (14 - i)) & 1) === 1);
   setFunc(m, s - 8, 8, true); // Dark module
 }
 

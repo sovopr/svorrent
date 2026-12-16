@@ -173,4 +173,44 @@ class MeshSystemTest {
         assertEquals("direct-buffered", fastWan.mode)
         assertEquals(6, fastWan.concurrency)
     }
+
+    @Test
+    fun qrEncoderRoundTripsThroughZxingCameraDecoderAndPaddedRowStride() {
+        val uri = "svorrent://pair?v=1&d=dev_mac_roundtrip&n=MacBook+Pro&p=macos&m=mesh_abcdef1234567890" +
+            "&k=" + "e".repeat(64) + "&t=" + "1".repeat(32) + "&a=192.168.1.42:51590"
+        val qr = MeshQrEncoder.encode(uri)
+
+        // Render QR matrix to a crisp grayscale luminance frame (scale = 6px/module, quiet zone = 4 modules)
+        val quiet = 4
+        val scale = 6
+        val side = (qr.size + quiet * 2) * scale
+        val tight = ByteArray(side * side) { 0xF0.toByte() }
+        for (r in 0 until qr.size) {
+            for (c in 0 until qr.size) {
+                if (qr.modules[r][c]) {
+                    val y0 = (r + quiet) * scale
+                    val x0 = (c + quiet) * scale
+                    for (dy in 0 until scale) {
+                        for (dx in 0 until scale) {
+                            tight[(y0 + dy) * side + (x0 + dx)] = 0x10.toByte()
+                        }
+                    }
+                }
+            }
+        }
+
+        val decoded = QrFrameDecoder.decodeLuminance(tight, side, side)
+        assertEquals(uri, decoded)
+        assertTrue(QrFrameDecoder.isSvorrentPairingText(decoded))
+        assertFalse(QrFrameDecoder.isSvorrentPairingText("https://example.com/unrelated"))
+
+        // Simulate Samsung/Pixel camera sensor with 32 bytes of trailing rowStride padding
+        val rowStride = side + 32
+        val padded = ByteArray(rowStride * side) { 0x77.toByte() }
+        for (row in 0 until side) {
+            System.arraycopy(tight, row * side, padded, row * rowStride, side)
+        }
+        val extracted = QrFrameDecoder.extractTightLuminance(padded, side, side, rowStride, pixelStride = 1)
+        assertEquals(uri, QrFrameDecoder.decodeLuminance(extracted, side, side))
+    }
 }

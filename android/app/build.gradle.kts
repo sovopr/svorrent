@@ -108,6 +108,14 @@ dependencies {
     implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-31")
     implementation("org.libtorrent4j:libtorrent4j-android-x86_64:2.1.0-31")
 
+    // In-app camera QR code scanner (CameraX + pure-JVM ZXing decoder, zero Play Services)
+    val cameraXVersion = "1.4.0"
+    implementation("androidx.camera:camera-core:$cameraXVersion")
+    implementation("androidx.camera:camera-camera2:$cameraXVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
+    implementation("androidx.camera:camera-view:$cameraXVersion")
+    implementation("com.google.zxing:core:3.5.3")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

@@ -228,7 +228,7 @@ object MeshQrEncoder {
         for (i in 0..5) g.setFunc(5 - i, 8, ((bits ushr (5 - i)) and 1) == 1)
 
         for (i in 0..7) g.setFunc(8, s - 1 - i, ((bits ushr i) and 1) == 1)
-        for (i in 0..6) g.setFunc(s - 7 + i, 8, ((bits ushr (14 - i)) and 1) == 1)
+        for (i in 0..6) g.setFunc(s - 1 - i, 8, ((bits ushr (14 - i)) and 1) == 1)
         g.setFunc(s - 8, 8, true)
     }
 

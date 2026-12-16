@@ -224,6 +224,17 @@ final class MeshSystemTests: XCTestCase {
         XCTAssertEqual(nativeRemuxPlan.chunkSize, 512 * 1024)
         XCTAssertEqual(nativeRemuxPlan.concurrency, 4)
 
+        let awdlPlan = MeshProtocol.computeStreamPlan(
+            fileSize: 60 * 1024 * 1024 * 1024,
+            mediaBitrateBps: 55_000_000,
+            durationSec: 10200,
+            probe: MeshBandwidthProbe(transport: "awdl", rttMs: 3, bitsPerSec: 300_000_000, jitterRatio: 0.02, hostSupportsTranscode: true),
+            requestedQuality: "auto"
+        )
+        XCTAssertTrue(awdlPlan.isLocal)
+        XCTAssertEqual(awdlPlan.mode, "direct-lan")
+        XCTAssertEqual(awdlPlan.preset, "original")
+
         let appleRaw = "https://is1-ssl.mzstatic.com/image/thumb/Video211/v4/8e/6a/6c/2000x3000_IPlayRocky.jpg/115x170bb.png"
         XCTAssertTrue(SearchRepository.upscaleAppleArtworkUrl(appleRaw).hasSuffix("/480x720bb.jpg"))
         let imdbRaw = "https://m.media-amazon.com/images/M/MV5BMTg1._V1_QL75_UX190_CR0,0,190,281_.jpg"

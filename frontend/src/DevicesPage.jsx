@@ -13,6 +13,7 @@ function formatPlatform(platform) {
 
 function formatTransport(transport, online) {
   if (!online || transport === 'offline') return 'Offline';
+  if (transport === 'awdl') return 'Nearby · AirDrop P2P';
   if (transport === 'lan') return 'Nearby · Wi-Fi';
   if (transport === 'hotspot') return 'Nearby · Hotspot';
   if (transport === 'usb') return 'Nearby · USB';
@@ -377,6 +378,9 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
           {status?.local?.meshPort ? (
             <span className="mesh-chip mono">Port {status.local.meshPort}</span>
           ) : null}
+          {status?.local?.awdlReady && (
+            <span className="mesh-chip">AirDrop P2P ready</span>
+          )}
           {status?.local?.transcode?.available && (
             <span className="mesh-chip">{status.local.transcode.encoder}</span>
           )}

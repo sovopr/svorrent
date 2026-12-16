@@ -92,6 +92,9 @@ struct DevicesView: View {
                                 } else {
                                     SvorrentChip(text: "Mobile data")
                                 }
+                                if mesh.local.awdlReady {
+                                    SvorrentChip(text: "AirDrop P2P ready")
+                                }
                                 if mesh.local.cloudRelayConnected {
                                     SvorrentChip(text: "Cloud E2EE ready")
                                 } else if !mesh.local.publicUdpAddress.isEmpty {
@@ -205,7 +208,10 @@ struct DevicesView: View {
                                         .font(.system(size: 12.5))
                                         .foregroundColor(SvorrentTheme.textPrimary)
                                         .lineLimit(1)
-                                    Text("\(s.deviceName) · \(s.transport.uppercased()) · \(s.preset) · \(SvorrentFormatters.bytes(s.bufferAheadBytes)) buffered")
+                                    let streamMetric = s.mode == "direct-lan" && s.bufferAheadBytes == 0
+                                        ? "Direct zero-copy"
+                                        : "\(SvorrentFormatters.bytes(s.bufferAheadBytes)) buffered"
+                                    Text("\(s.deviceName) · \(s.transport.uppercased()) · \(s.preset) · \(streamMetric)")
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundColor(SvorrentTheme.textMuted)
                                 }

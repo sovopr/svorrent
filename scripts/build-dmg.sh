@@ -42,6 +42,10 @@ for library in "$NATIVE_DIR/libtetherkit.0.1.5.dylib" "$NATIVE_DIR/libusb-1.0.0.
     xattr -d com.apple.quarantine "$library" 2>/dev/null || true
 done
 "$NATIVE_DIR/svorrent-tetherd" --list >/dev/null
+if [ -x /usr/bin/swiftc ] && [ -f "$ROOT_DIR/backend/awdl/svorrent-awdl.swift" ]; then
+    /usr/bin/swiftc -O "$ROOT_DIR/backend/awdl/svorrent-awdl.swift" -o "$NATIVE_DIR/svorrent-awdl"
+    codesign --force --sign - "$NATIVE_DIR/svorrent-awdl"
+fi
 
 echo "==> 1. Building React frontend..."
 cd "$ROOT_DIR/frontend"
@@ -143,6 +147,9 @@ printf '{"commit":"%s"}\n' "$SOURCE_COMMIT" > "$APP_BUNDLE/Contents/Resources/ap
 cp -R "$ROOT_DIR/backend/lib" "$APP_BUNDLE/Contents/Resources/app/backend/"
 cp -R "$ROOT_DIR/backend/bin" "$APP_BUNDLE/Contents/Resources/app/backend/"
 cp -f "$NATIVE_DIR/svorrent-tetherd" "$APP_BUNDLE/Contents/Resources/app/backend/bin/"
+if [ -f "$NATIVE_DIR/svorrent-awdl" ]; then
+    cp -f "$NATIVE_DIR/svorrent-awdl" "$APP_BUNDLE/Contents/Resources/app/backend/bin/"
+fi
 cp -a "$NATIVE_DIR"/libtetherkit*.dylib "$NATIVE_DIR"/libusb-*.dylib \
     "$APP_BUNDLE/Contents/Resources/app/backend/bin/"
 cp -R "$ROOT_DIR/backend/scripts" "$APP_BUNDLE/Contents/Resources/app/backend/"
@@ -172,6 +179,9 @@ while IFS= read -r -d '' code_file; do
 done < <(find "$APP_BUNDLE/Contents/Resources/app/backend" -type f \
     \( -name '*.dylib' -o -name '*.node' -o -name '*.so' \) -print0)
 codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE/Contents/Resources/app/backend/bin/svorrent-tetherd"
+if [ -f "$APP_BUNDLE/Contents/Resources/app/backend/bin/svorrent-awdl" ]; then
+    codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE/Contents/Resources/app/backend/bin/svorrent-awdl"
+fi
 if [ -f "$NODE_BUNDLE_TARGET" ]; then
     codesign "${SIGN_ARGS[@]}" "$NODE_BUNDLE_TARGET"
 fi

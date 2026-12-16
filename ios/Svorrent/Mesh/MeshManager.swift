@@ -54,6 +54,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
     private var localProxyFd: Int32 = -1
     private var p2pUdp: MeshP2pUdp?
     private var cloudRelay: MeshCloudRelay?
+    private var awdlTransport: MeshAwdlTransport?
     private var syncTimer: DispatchSourceTimer?
     private var beaconTimer: DispatchSourceTimer?
 
@@ -71,7 +72,17 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         let address: String
         let rttMs: Int
         let hostSupportsTranscode: Bool
+        let directToken: Bool
         let verifiedAt: Int64
+
+        init(transport: String, address: String, rttMs: Int, hostSupportsTranscode: Bool, directToken: Bool = false, verifiedAt: Int64) {
+            self.transport = transport
+            self.address = address
+            self.rttMs = rttMs
+            self.hostSupportsTranscode = hostSupportsTranscode
+            self.directToken = directToken
+            self.verifiedAt = verifiedAt
+        }
     }
 
     private struct ResolvedLocalMedia {
@@ -97,8 +108,11 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         let subtitlePath: String?
         let startTimeSec: Int
         let totalChunks: Int
+        let directAwdlPath: String?
+        let directExternalUrl: String?
+        let usesKeepAlive: Bool
 
-        let fileHandle: FileHandle
+        let fileHandle: FileHandle?
         let ioLock = NSLock()
         let stateLock = NSLock()
         var chunkState: [Int] // 0=missing, 1=fetching, 2=ready
@@ -113,7 +127,19 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         var speedBytesPerSec: Int64 = 0
         var closed: Bool = false
 
-        init(sessionId: String, deviceId: String, deviceName: String, item: MeshMediaItem, plan: MeshStreamPlan, cacheUrl: URL, subtitlePath: String?, startTimeSec: Int) throws {
+        init(
+            sessionId: String,
+            deviceId: String,
+            deviceName: String,
+            item: MeshMediaItem,
+            plan: MeshStreamPlan,
+            cacheUrl: URL,
+            subtitlePath: String?,
+            startTimeSec: Int,
+            directAwdlPath: String? = nil,
+            directExternalUrl: String? = nil,
+            usesKeepAlive: Bool = true
+        ) throws {
             self.sessionId = sessionId
             self.deviceId = deviceId
             self.deviceName = deviceName
@@ -122,12 +148,21 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             self.cacheUrl = cacheUrl
             self.subtitlePath = subtitlePath
             self.startTimeSec = startTimeSec
-            self.totalChunks = max(1, Int(ceil(Double(item.size) / Double(plan.chunkSize))))
-            self.chunkState = Array(repeating: 0, count: self.totalChunks)
+            self.directAwdlPath = directAwdlPath
+            self.directExternalUrl = directExternalUrl
+            self.usesKeepAlive = usesKeepAlive
             self.activeTransport = plan.transport
 
-            FileManager.default.createFile(atPath: cacheUrl.path, contents: nil, attributes: nil)
-            self.fileHandle = try FileHandle(forUpdating: cacheUrl)
+            if directAwdlPath != nil || directExternalUrl != nil {
+                self.totalChunks = 1
+                self.chunkState = [0]
+                self.fileHandle = nil
+            } else {
+                self.totalChunks = max(1, Int(ceil(Double(item.size) / Double(plan.chunkSize))))
+                self.chunkState = Array(repeating: 0, count: self.totalChunks)
+                FileManager.default.createFile(atPath: cacheUrl.path, contents: nil, attributes: nil)
+                self.fileHandle = try FileHandle(forUpdating: cacheUrl)
+            }
         }
 
         func chunkBounds(_ idx: Int) -> (Int64, Int64) {
@@ -162,10 +197,12 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             stateLock.unlock()
 
             for sem in waiters { sem.signal() }
-            try? fileHandle.close()
-            try? FileManager.default.removeItem(at: cacheUrl)
+            try? fileHandle?.close()
+            if directAwdlPath == nil && directExternalUrl == nil {
+                try? FileManager.default.removeItem(at: cacheUrl)
+            }
             if let sub = subtitlePath { try? FileManager.default.removeItem(atPath: sub) }
-            BackgroundKeepAlive.shared.release()
+            if usesKeepAlive { BackgroundKeepAlive.shared.release() }
         }
     }
 
@@ -240,6 +277,26 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         startPeerHttpServer()
         startLocalProxyServer()
         startDiscoveryLoop()
+
+        let awdl = MeshAwdlTransport(
+            getLocalDeviceId: { [weak self] in self?.readDeviceId() ?? "" },
+            getLocalMeshPort: { [weak self] in self?.readMeshPort() ?? 0 }
+        )
+        awdl.onPeerDiscovered = { [weak self] discoveredId in
+            guard let self = self else { return }
+            self.lock.lock()
+            let isPaired = self.peerMap[discoveredId] != nil
+            if isPaired, let cur = self.activeRoutes[discoveredId], !["lan", "hotspot", "usb", "awdl"].contains(cur.transport) {
+                self.activeRoutes.removeValue(forKey: discoveredId)
+            }
+            self.lock.unlock()
+            if isPaired {
+                Task { await self.syncPeer(discoveredId) }
+            }
+        }
+        awdlTransport = awdl
+        workQueue.async { awdl.start() }
+
         workQueue.async { _ = udp.start() }
         workQueue.async { cloud.start() }
 
@@ -255,6 +312,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
     }
 
     private func readDeviceId() -> String { lock.lock(); defer { lock.unlock() }; return deviceId }
+    private func readMeshPort() -> Int { lock.lock(); defer { lock.unlock() }; return meshPort }
     private func readMeshSecret() -> String { lock.lock(); defer { lock.unlock() }; return meshSecret }
     private func readPeerSecrets() -> [String] { lock.lock(); defer { lock.unlock() }; return peerMap.values.map { $0.meshSecret } }
 
@@ -1075,6 +1133,41 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             return
         }
 
+        // Zero-copy Apple Peer-to-Peer Wi-Fi (AWDL) pass-through straight into VLC / Infuse
+        if let awdlPath = s.directAwdlPath, let awdl = awdlTransport {
+            s.stateLock.lock(); s.status = "streaming"; s.activeTransport = "awdl"; s.stateLock.unlock()
+            if let rh = req.headers["range"],
+               let parsed = MeshProtocol.parseHttpRange(rh, fileSize: s.item.size),
+               s.item.duration > 30 {
+                let ratio = Double(parsed.start) / Double(max(1, s.item.size))
+                if ratio >= 0.02 && ratio <= 0.96 {
+                    recordLocalResume(
+                        itemKey: s.item.itemId,
+                        title: s.item.title,
+                        posSec: Int((ratio * Double(s.item.duration)).rounded()),
+                        durationSec: s.item.duration,
+                        sourceDeviceId: s.deviceId
+                    )
+                }
+            }
+            let ok = awdl.pipeDirectHttpToSocket(
+                clientFd: fd,
+                deviceId: s.deviceId,
+                method: req.method,
+                targetPath: awdlPath,
+                rangeHeader: req.headers["range"],
+                onBytesSent: { _, speed in
+                    s.stateLock.lock()
+                    s.speedBytesPerSec = speed
+                    s.stateLock.unlock()
+                }
+            )
+            if !ok {
+                writeHttpResponse(fd: fd, status: 502, headers: [:], body: Data())
+            }
+            return
+        }
+
         // Direct byte-range stream
         s.stateLock.lock(); s.status = "streaming"; s.stateLock.unlock()
         let fileSize = s.item.size
@@ -1153,9 +1246,12 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                 guard r.status == 206 || r.status == 200 else {
                     throw MeshProtocolError.message("Range HTTP \(r.status)")
                 }
+                guard let fh = sess.fileHandle else {
+                    throw MeshProtocolError.message("Direct stream session has no local cache handle")
+                }
                 sess.ioLock.lock()
-                try sess.fileHandle.seek(toOffset: UInt64(start))
-                try sess.fileHandle.write(contentsOf: r.body)
+                try fh.seek(toOffset: UInt64(start))
+                try fh.write(contentsOf: r.body)
                 sess.ioLock.unlock()
 
                 let elapsedMs = max(1, Int64((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000))
@@ -1191,10 +1287,13 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
 
         for c in firstChunk...lastChunk { try ensureChunkCached(sess, idx: c) }
 
+        guard let fh = sess.fileHandle else {
+            throw MeshProtocolError.message("Direct stream session has no local cache handle")
+        }
         let len = Int(end - start + 1)
         sess.ioLock.lock()
-        try sess.fileHandle.seek(toOffset: UInt64(start))
-        let data = (try sess.fileHandle.read(upToCount: len)) ?? Data()
+        try fh.seek(toOffset: UInt64(start))
+        let data = (try fh.read(upToCount: len)) ?? Data()
         sess.ioLock.unlock()
 
         // Bounded parallel background read-ahead ahead of VLC's playhead (keeps up to 64 MB cached ahead)
@@ -1429,7 +1528,8 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         let localId = deviceId
         lock.unlock()
 
-        if let c = cached, (["lan", "hotspot", "usb"].contains(c.transport) || nearby == nil) {
+        let hasAwdl = awdlTransport?.hasPeer(targetDeviceId) == true
+        if let c = cached, (["lan", "hotspot", "usb", "awdl"].contains(c.transport) || (nearby == nil && !hasAwdl)) {
             return c
         }
 
@@ -1446,8 +1546,38 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                 address: addr,
                 rttMs: max(1, Int(MeshProtocol.nowMs() - t0)),
                 hostSupportsTranscode: (caps?["hlsTranscode"] as? Bool) == true,
+                directToken: (caps?["directToken"] as? Bool) == true,
                 verifiedAt: MeshProtocol.nowMs()
             )
+        }
+
+        func tryAwdlPing() -> PeerRoute? {
+            guard let awdl = awdlTransport, awdl.hasPeer(targetDeviceId) else { return nil }
+            let t0 = MeshProtocol.nowMs()
+            let auth = MeshProtocol.createAuthHeaders(secret: secret, method: "GET", path: "/mesh/ping", deviceId: localId)
+            guard let r = try? awdl.httpRequestBlocking(deviceId: targetDeviceId, method: "GET", path: "/mesh/ping", headers: auth, timeoutMs: 2200),
+                  r.status == 200 else { return nil }
+            let json = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
+            let caps = json["capabilities"] as? [String: Any]
+            return PeerRoute(
+                transport: "awdl",
+                address: "awdl",
+                rttMs: max(1, Int(MeshProtocol.nowMs() - t0)),
+                hostSupportsTranscode: (caps?["hlsTranscode"] as? Bool) == true,
+                directToken: (caps?["directToken"] as? Bool) == true,
+                verifiedAt: MeshProtocol.nowMs()
+            )
+        }
+
+        // Tier 0: Fast-path Apple Peer-to-Peer Wi-Fi (AWDL) when LAN multicast beacons are blocked
+        // (e.g., Campus/Hotel Wi-Fi AP Client Isolation) — connects directly at 200-600 Mbps!
+        var awdlTried = false
+        if hasAwdl && nearby == nil {
+            awdlTried = true
+            if let r = tryAwdlPing() {
+                lock.lock(); activeRoutes[targetDeviceId] = r; lock.unlock()
+                return r
+            }
         }
 
         // Tier 1: Local LAN / Hotspot
@@ -1456,8 +1586,17 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         for a in peer.lanAddresses where !lanCandidates.contains(where: { $0.0 == a }) {
             lanCandidates.append((a, "lan"))
         }
+        let lanTimeout = hasAwdl ? 700 : 950
         for (addr, tr) in lanCandidates {
-            if let r = tryPing(addr, tr, 950) {
+            if let r = tryPing(addr, tr, lanTimeout) {
+                lock.lock(); activeRoutes[targetDeviceId] = r; lock.unlock()
+                return r
+            }
+        }
+
+        // Tier 1b: Apple Peer-to-Peer Wi-Fi (AWDL) fallback if direct LAN failed (e.g. macOS firewall)
+        if hasAwdl && !awdlTried {
+            if let r = tryAwdlPing() {
                 lock.lock(); activeRoutes[targetDeviceId] = r; lock.unlock()
                 return r
             }
@@ -1575,6 +1714,9 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                 merged[k] = v
             }
             switch route.transport {
+            case "awdl":
+                guard let awdl = awdlTransport else { throw MeshProtocolError.message("Apple P2P (AWDL) unavailable") }
+                return try awdl.httpRequestBlocking(deviceId: targetDeviceId, method: method, path: path, headers: merged, body: body, timeoutMs: timeoutMs)
             case "cloud":
                 guard let cloud = cloudRelay else { throw MeshProtocolError.message("Cloud E2EE relay unavailable") }
                 return try cloud.requestPeerBlocking(targetDeviceId: targetDeviceId, secret: secret, method: method, path: path, headers: merged, body: body, timeoutMs: timeoutMs)
@@ -1704,6 +1846,33 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             }
         }
 
+        // Tier 1b: Apple Peer-to-Peer Wi-Fi (AWDL) — works even on client-isolated campus Wi-Fi
+        if accepted == nil, let awdl = awdlTransport, awdl.hasPeer(parsed.deviceId) {
+            do {
+                let r = try awdl.httpRequestBlocking(
+                    deviceId: parsed.deviceId,
+                    method: "POST",
+                    path: "/mesh/pair/accept",
+                    headers: ["content-type": "application/json"],
+                    body: bodyBytes,
+                    timeoutMs: 3500
+                )
+                let j = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
+                if r.status >= 200 && r.status < 300 && (j["ok"] as? Bool) == true {
+                    accepted = j; usedAddr = "awdl"
+                } else {
+                    let err = MeshProtocolError.message((j["error"] as? String) ?? "AWDL pairing rejected (\(r.status))")
+                    if [400, 401, 403].contains(r.status) { throw err }
+                    lastErr = err
+                }
+            } catch let e as MeshProtocolError {
+                if e.localizedDescription.lowercased().contains("expired") { throw e }
+                lastErr = e
+            } catch {
+                lastErr = error
+            }
+        }
+
         // Tier 2: Built-In Zero-Config E2EE Cloud TLS Relay (instant across 5G / Campus Wi-Fi / Firewalls!)
         if accepted == nil, let cloud = cloudRelay {
             do {
@@ -1765,7 +1934,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
 
         let host = (respJson["host"] as? [String: Any]) ?? [:]
         var lanSet = [String]()
-        if !usedAddr.isEmpty && !["relay", "p2p", "cloud"].contains(usedAddr) { lanSet.append(usedAddr) }
+        if !usedAddr.isEmpty && !["relay", "p2p", "cloud", "awdl"].contains(usedAddr) { lanSet.append(usedAddr) }
         if let hLans = host["lanAddresses"] as? [String] {
             for a in hLans where !a.isEmpty && !lanSet.contains(a) { lanSet.append(a) }
         }
@@ -1774,7 +1943,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         let peerId = (host["deviceId"] as? String) ?? parsed.deviceId
         let savedUdp = !punchedUdpAddr.isEmpty ? punchedUdpAddr : ((host["publicUdpAddress"] as? String) ?? parsed.publicUdpAddress)
         let now = MeshProtocol.nowMs()
-        let savedTransport = usedAddr == "cloud" ? "cloud" : (usedAddr == "p2p" ? "p2p" : (usedAddr == "relay" ? "relay" : "lan"))
+        let savedTransport = usedAddr == "awdl" ? "awdl" : (usedAddr == "cloud" ? "cloud" : (usedAddr == "p2p" ? "p2p" : (usedAddr == "relay" ? "relay" : "lan")))
 
         let saved = PairedDeviceInfo(
             deviceId: peerId,
@@ -1797,7 +1966,9 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         meshSecret = parsed.meshSecret
         if !parsed.relayUrl.isEmpty && relayUrl.isEmpty { relayUrl = parsed.relayUrl }
         peerMap[peerId] = saved
-        if usedAddr == "cloud" {
+        if usedAddr == "awdl" {
+            activeRoutes[peerId] = PeerRoute(transport: "awdl", address: "awdl", rttMs: 3, hostSupportsTranscode: false, verifiedAt: now)
+        } else if usedAddr == "cloud" {
             activeRoutes[peerId] = PeerRoute(transport: "cloud", address: "cloud", rttMs: 160, hostSupportsTranscode: false, verifiedAt: now)
         } else if usedAddr == "p2p" && !savedUdp.isEmpty {
             activeRoutes[peerId] = PeerRoute(transport: "p2p", address: savedUdp, rttMs: 35, hostSupportsTranscode: false, verifiedAt: now)
@@ -1898,9 +2069,10 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             lock.lock()
             let nb = nearbyPeers[targetDeviceId].flatMap { now - $0.lastSeenAt < 15_000 ? $0 : nil }
             let punched = p2pUdp?.getPunchedPeer(targetDeviceId)
-            existing.online = (nb != nil || punched != nil)
-            existing.transport = nb?.transport ?? (punched != nil ? "p2p" : "offline")
-            existing.rttMs = nb != nil ? 2 : punched?.rttMs
+            let hasAwdl = awdlTransport?.hasPeer(targetDeviceId) == true
+            existing.online = (nb != nil || hasAwdl || punched != nil)
+            existing.transport = nb?.transport ?? (hasAwdl ? "awdl" : (punched != nil ? "p2p" : "offline"))
+            existing.rttMs = nb != nil ? 2 : (hasAwdl ? 3 : punched?.rttMs)
             peerMap[targetDeviceId] = existing
             lock.unlock()
         }
@@ -1958,6 +2130,93 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         lock.unlock()
 
         let route = try resolveBestRouteBlocking(targetDeviceId: targetDeviceId, forceRefresh: true)
+        let sessionId = MeshProtocol.randomHex(12)
+
+        func fetchFirstSubtitle() -> String? {
+            guard let firstSub = item.subtitles.first,
+                  let sr = try? requestPeerBlocking(targetDeviceId: targetDeviceId, method: "GET", path: "/mesh/media/\(itemId)/subtitle/\(firstSub.index)", timeoutMs: 6000),
+                  sr.status == 200, !sr.body.isEmpty else { return nil }
+            let safeExt = Self.subExts.contains(firstSub.ext) ? firstSub.ext : ".srt"
+            let subUrl = streamCacheDirectory.appendingPathComponent("\(sessionId)\(safeExt)")
+            try? sr.body.write(to: subUrl)
+            return subUrl.path
+        }
+
+        // Zero-Copy Direct Stream fast-path for local LAN / Hotspot / USB and Apple Peer-to-Peer Wi-Fi (AWDL):
+        // Mints a 256-bit local stream token so VLC/Infuse streams directly at native full bitrate
+        // with 0-second startup wait, zero disk caching, and zero buffering!
+        if ["lan", "hotspot", "usb", "awdl"].contains(route.transport) && (quality == "original" || quality == "auto") {
+            let tokenBody = try? JSONSerialization.data(withJSONObject: ["itemId": itemId])
+            if let tr = try? requestPeerBlocking(
+                targetDeviceId: targetDeviceId,
+                method: "POST",
+                path: "/mesh/direct/token",
+                extraHeaders: ["content-type": "application/json"],
+                body: tokenBody,
+                timeoutMs: 5000
+            ),
+            tr.status == 200,
+            let tj = try? JSONSerialization.jsonObject(with: tr.body) as? [String: Any],
+            let directPath = tj["path"] as? String,
+            directPath.hasPrefix("/mesh/direct/") {
+                let subPath = fetchFirstSubtitle()
+                let directPlan = MeshStreamPlan(
+                    mode: "direct-lan",
+                    preset: "original",
+                    targetBitrateKbps: 0,
+                    isLocal: true,
+                    transport: route.transport,
+                    concurrency: 1,
+                    chunkSize: 256 * 1024,
+                    prebufferBytes: 0,
+                    prebufferSeconds: 0,
+                    recommendation: route.transport == "awdl"
+                        ? "Direct AirDrop P2P (AWDL) zero-copy stream"
+                        : "Direct local \(route.transport.uppercased()) zero-copy stream"
+                )
+                let cacheUrl = streamCacheDirectory.appendingPathComponent("\(sessionId).cache")
+                if route.transport == "awdl" {
+                    let sess = try LocalProxySession(
+                        sessionId: sessionId,
+                        deviceId: targetDeviceId,
+                        deviceName: peer.deviceName,
+                        item: item,
+                        plan: directPlan,
+                        cacheUrl: cacheUrl,
+                        subtitlePath: subPath,
+                        startTimeSec: startTimeSec,
+                        directAwdlPath: directPath,
+                        directExternalUrl: nil,
+                        usesKeepAlive: true
+                    )
+                    BackgroundKeepAlive.shared.acquire()
+                    sess.stateLock.lock(); sess.status = "ready"; sess.stateLock.unlock()
+                    lock.lock(); proxySessions[sessionId] = sess; lock.unlock()
+                    publishState()
+                    return sessionToState(sess)
+                } else if let ep = MeshProtocol.parseSafeEndpoint(route.address) {
+                    let directUrl = "\(ep.origin)\(directPath)"
+                    let sess = try LocalProxySession(
+                        sessionId: sessionId,
+                        deviceId: targetDeviceId,
+                        deviceName: peer.deviceName,
+                        item: item,
+                        plan: directPlan,
+                        cacheUrl: cacheUrl,
+                        subtitlePath: subPath,
+                        startTimeSec: startTimeSec,
+                        directAwdlPath: nil,
+                        directExternalUrl: directUrl,
+                        usesKeepAlive: false
+                    )
+                    sess.stateLock.lock(); sess.status = "ready"; sess.stateLock.unlock()
+                    lock.lock(); proxySessions[sessionId] = sess; lock.unlock()
+                    publishState()
+                    return sessionToState(sess)
+                }
+            }
+        }
+
         let probe = probeBandwidthBlocking(targetDeviceId: targetDeviceId, route: route)
         let plan = MeshProtocol.computeStreamPlan(
             fileSize: item.size,
@@ -1967,17 +2226,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             requestedQuality: quality
         )
 
-        let sessionId = MeshProtocol.randomHex(12)
-        var subPath: String?
-        if let firstSub = item.subtitles.first,
-           let sr = try? requestPeerBlocking(targetDeviceId: targetDeviceId, method: "GET", path: "/mesh/media/\(itemId)/subtitle/\(firstSub.index)", timeoutMs: 6000),
-           sr.status == 200, !sr.body.isEmpty {
-            let safeExt = Self.subExts.contains(firstSub.ext) ? firstSub.ext : ".srt"
-            let subUrl = streamCacheDirectory.appendingPathComponent("\(sessionId)\(safeExt)")
-            try? sr.body.write(to: subUrl)
-            subPath = subUrl.path
-        }
-
+        let subPath = fetchFirstSubtitle()
         let cacheUrl = streamCacheDirectory.appendingPathComponent("\(sessionId).cache")
         let sess = try LocalProxySession(sessionId: sessionId, deviceId: targetDeviceId, deviceName: peer.deviceName, item: item, plan: plan, cacheUrl: cacheUrl, subtitlePath: subPath, startTimeSec: startTimeSec)
         BackgroundKeepAlive.shared.acquire()
@@ -2315,9 +2564,14 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let hlsStem = (baseTitle.isEmpty ? "stream" : baseTitle)
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "index"
-        let url = s.plan.mode == "hls-transcode"
-            ? "http://127.0.0.1:\(pPort)/proxy/\(s.sessionId)/hls/\(hlsStem).m3u8"
-            : "http://127.0.0.1:\(pPort)/proxy/\(s.sessionId)/\(safeName)"
+        let url: String
+        if let extUrl = s.directExternalUrl {
+            url = extUrl
+        } else if s.plan.mode == "hls-transcode" {
+            url = "http://127.0.0.1:\(pPort)/proxy/\(s.sessionId)/hls/\(hlsStem).m3u8"
+        } else {
+            url = "http://127.0.0.1:\(pPort)/proxy/\(s.sessionId)/\(safeName)"
+        }
         s.stateLock.lock()
         let tr = s.activeTransport; let st = s.status; let spd = s.speedBytesPerSec
         s.stateLock.unlock()
@@ -2335,13 +2589,14 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         let lans = collectLocalLanAddresses()
         let pubUdp = p2pUdp?.getPublicAddressString() ?? ""
         let cloudOk = cloudRelay?.isConnected() == true
+        let awdlOk = awdlTransport?.isActive() == true
 
         lock.lock()
         let localState = MeshLocalDeviceState(
             deviceId: deviceId, deviceName: deviceName, platform: "ios",
             meshId: meshId, meshPort: meshPort, lanAddresses: lans,
             publicUdpAddress: pubUdp, relayUrl: relayUrl, remoteEndpoint: remoteEndpoint,
-            relayConnected: false, cloudRelayConnected: cloudOk, localItems: localItems
+            relayConnected: false, cloudRelayConnected: cloudOk, awdlReady: awdlOk, localItems: localItems
         )
         let rawPeers = Array(peerMap.values)
         let activeSess = proxySessions.values.filter { s in s.stateLock.lock(); defer { s.stateLock.unlock() }; return !s.closed }
@@ -2358,7 +2613,11 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                 }
                 return it
             }
-            if !copy.online, let punched = p2pUdp?.getPunchedPeer(copy.deviceId) {
+            if !copy.online, awdlTransport?.hasPeer(copy.deviceId) == true {
+                copy.online = true
+                copy.transport = "awdl"
+                copy.rttMs = 3
+            } else if !copy.online, let punched = p2pUdp?.getPunchedPeer(copy.deviceId) {
                 copy.online = true
                 copy.transport = "p2p"
                 copy.rttMs = punched.rttMs

@@ -165,10 +165,11 @@ object MeshManager {
         val plan: MeshStreamPlan,
         val cacheFile: File,
         val subtitlePath: String?,
-        val startTimeSec: Int
+        val startTimeSec: Int,
+        val directExternalUrl: String? = null
     ) {
-        val raf = RandomAccessFile(cacheFile, "rw")
-        val totalChunks: Int = max(1, ceil(item.size.toDouble() / plan.chunkSize.toDouble()).toInt())
+        val raf: RandomAccessFile? = if (directExternalUrl == null) RandomAccessFile(cacheFile, "rw") else null
+        val totalChunks: Int = if (directExternalUrl != null) 1 else max(1, ceil(item.size.toDouble() / plan.chunkSize.toDouble()).toInt())
         val chunkState = IntArray(totalChunks) // 0=missing, 1=fetching, 2=ready
         val chunkLocks = ConcurrentHashMap<Int, Any>()
         val hlsCache = ConcurrentHashMap<Int, ByteArray>()
@@ -204,8 +205,10 @@ object MeshManager {
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             status = "closed"
-            runCatching { raf.close() }
-            runCatching { if (cacheFile.exists()) cacheFile.delete() }
+            runCatching { raf?.close() }
+            if (directExternalUrl == null) {
+                runCatching { if (cacheFile.exists()) cacheFile.delete() }
+            }
             subtitlePath?.let { p -> runCatching { File(p).delete() } }
             hlsCache.clear()
         }
@@ -1220,9 +1223,10 @@ object MeshManager {
                         timeoutMs = 20_000
                     )
                     if (r.status != 206 && r.status != 200) throw IllegalStateException("Range HTTP ${r.status}")
-                    synchronized(sess.raf) {
-                        sess.raf.seek(start)
-                        sess.raf.write(r.body)
+                    val raf = sess.raf ?: throw IllegalStateException("Direct session has no disk cache")
+                    synchronized(raf) {
+                        raf.seek(start)
+                        raf.write(r.body)
                     }
                     val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
                     sess.speedBytesPerSec = (r.body.size.toLong() * 1000L) / elapsedMs
@@ -1249,9 +1253,10 @@ object MeshManager {
         }
         val len = (end - start + 1L).toInt()
         val buf = ByteArray(len)
-        synchronized(sess.raf) {
-            sess.raf.seek(start)
-            sess.raf.readFully(buf)
+        val raf = sess.raf ?: throw IllegalStateException("Direct session has no disk cache")
+        synchronized(raf) {
+            raf.seek(start)
+            raf.readFully(buf)
         }
 
         // Bounded parallel background read-ahead ahead of VLC's playhead (keeps up to 64 MB cached ahead)
@@ -2246,6 +2251,72 @@ object MeshManager {
         val item = peer.items.find { it.itemId == itemId } ?: throw IllegalStateException("Media item not found")
 
         val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true)
+        val sessionId = MeshProtocol.randomHex(12)
+
+        fun fetchFirstSubtitle(): String? {
+            if (item.subtitles.isEmpty()) return null
+            return runCatching {
+                val sub = item.subtitles.first()
+                val sr = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/subtitle/${sub.index}", timeoutMs = 6000)
+                if (sr.status == 200 && sr.body.isNotEmpty()) {
+                    val safeExt = if (sub.ext in SUB_EXTENSIONS) sub.ext else ".srt"
+                    val f = File(streamCacheDir, "$sessionId$safeExt")
+                    f.writeBytes(sr.body)
+                    f.absolutePath
+                } else null
+            }.getOrNull()
+        }
+
+        // Zero-Copy Direct LAN fast-path: mints a 256-bit local stream token so VLC plays
+        // directly from the host over LAN/Hotspot at full native bitrate with zero proxy overhead
+        if (route.transport in setOf("lan", "hotspot", "usb") && (quality == "original" || quality == "auto")) {
+            val tokenRes = runCatching {
+                val body = JSONObject().put("itemId", itemId).toString().toByteArray(Charsets.UTF_8)
+                requestPeerBlocking(
+                    targetDeviceId,
+                    "POST",
+                    "/mesh/direct/token",
+                    extraHeaders = mapOf("content-type" to "application/json"),
+                    body = body,
+                    timeoutMs = 5000
+                )
+            }.getOrNull()
+            if (tokenRes != null && tokenRes.status == 200) {
+                val tj = runCatching { JSONObject(String(tokenRes.body, Charsets.UTF_8)) }.getOrNull()
+                val directPath = tj?.optString("path", "") ?: ""
+                val ep = MeshProtocol.parseSafeEndpoint(route.address)
+                if (directPath.startsWith("/mesh/direct/") && ep != null) {
+                    val directPlan = MeshStreamPlan(
+                        mode = "direct-lan",
+                        preset = "original",
+                        targetBitrateKbps = 0,
+                        isLocal = true,
+                        transport = route.transport,
+                        concurrency = 1,
+                        chunkSize = 256 * 1024,
+                        prebufferBytes = 0L,
+                        prebufferSeconds = 0,
+                        recommendation = "Direct local ${route.transport.uppercase(Locale.US)} zero-copy stream"
+                    )
+                    val sess = LocalProxySession(
+                        sessionId = sessionId,
+                        deviceId = targetDeviceId,
+                        deviceName = peer.deviceName,
+                        item = item,
+                        plan = directPlan,
+                        cacheFile = File(streamCacheDir, "$sessionId.cache"),
+                        subtitlePath = fetchFirstSubtitle(),
+                        startTimeSec = startTimeSec,
+                        directExternalUrl = "${ep.origin}$directPath"
+                    )
+                    sess.status = "ready"
+                    proxySessions[sessionId] = sess
+                    publishState()
+                    return@withContext sessionToUiState(sess)
+                }
+            }
+        }
+
         // Quick bandwidth & jitter probe
         val probe = probeBandwidthBlocking(targetDeviceId, route)
         val plan = MeshProtocol.computeStreamPlan(
@@ -2256,22 +2327,7 @@ object MeshManager {
             requestedQuality = quality
         )
 
-        val sessionId = MeshProtocol.randomHex(12)
-        // Download first sidecar subtitle if present
-        var subPath: String? = null
-        if (item.subtitles.isNotEmpty()) {
-            runCatching {
-                val sub = item.subtitles.first()
-                val sr = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/subtitle/${sub.index}", timeoutMs = 6000)
-                if (sr.status == 200 && sr.body.isNotEmpty()) {
-                    val safeExt = if (sub.ext in SUB_EXTENSIONS) sub.ext else ".srt"
-                    val f = File(streamCacheDir, "$sessionId$safeExt")
-                    f.writeBytes(sr.body)
-                    subPath = f.absolutePath
-                }
-            }
-        }
-
+        val subPath = fetchFirstSubtitle()
         val cacheFile = File(streamCacheDir, "$sessionId.cache")
         val sess = LocalProxySession(
             sessionId = sessionId,
@@ -2575,7 +2631,7 @@ object MeshManager {
         val safeName = URLEncoder.encode(s.item.fileName, "UTF-8").replace("+", "%20")
         val stem = s.item.fileName.substringBeforeLast('.').replace('/', ' ').trim().ifEmpty { "stream" }
         val hlsName = URLEncoder.encode(stem, "UTF-8").replace("+", "%20")
-        val url = if (s.plan.mode == "hls-transcode") {
+        val url = s.directExternalUrl ?: if (s.plan.mode == "hls-transcode") {
             "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/hls/$hlsName.m3u8"
         } else {
             "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/$safeName"

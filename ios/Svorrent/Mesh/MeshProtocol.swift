@@ -168,6 +168,7 @@ struct MeshLocalDeviceState {
     var remoteEndpoint: String = ""
     var relayConnected: Bool = false
     var cloudRelayConnected: Bool = false
+    var awdlReady: Bool = false
     var localItems: [MeshMediaItem] = []
 }
 
@@ -533,7 +534,7 @@ enum MeshProtocol {
         probe: MeshBandwidthProbe,
         requestedQuality: String = "auto"
     ) -> MeshStreamPlan {
-        let isLocal = ["lan", "hotspot", "usb"].contains(probe.transport)
+        let isLocal = ["awdl", "lan", "hotspot", "usb"].contains(probe.transport)
         let measured = max(64_000, probe.bitsPerSec)
         let movieBps = max(250_000, mediaBitrateBps)
         let dur = max(10, durationSec)

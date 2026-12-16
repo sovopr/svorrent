@@ -178,6 +178,7 @@ data class MeshLocalDeviceState(
     val relayUrl: String = "",
     val remoteEndpoint: String = "",
     val relayConnected: Boolean = false,
+    val cloudRelayConnected: Boolean = false,
     val localItems: List<MeshMediaItem> = emptyList()
 )
 
@@ -487,8 +488,8 @@ object MeshProtocol {
                 targetBitrateKbps = presetKbps,
                 isLocal = isLocal,
                 transport = probe.transport,
-                concurrency = if (isLocal) 2 else 4,
-                chunkSize = if (probe.transport == "p2p" || fileSize < 2 * 1024 * 1024) 256 * 1024 else 1024 * 1024,
+                concurrency = if (probe.transport == "cloud") 3 else if (isLocal) 2 else 4,
+                chunkSize = if (probe.transport == "cloud") 192 * 1024 else if (probe.transport == "p2p" || fileSize < 2 * 1024 * 1024) 256 * 1024 else 1024 * 1024,
                 prebufferBytes = min(fileSize, if (isLocal) 1024 * 1024L else 4 * 1024 * 1024L),
                 prebufferSeconds = if (isLocal) 2 else 6,
                 recommendation = if (probe.hostSupportsTranscode) "Transcoding to $requestedQuality HLS" else "Buffered original stream"
@@ -530,8 +531,8 @@ object MeshProtocol {
                 targetBitrateKbps = min(cap, safeKbps),
                 isLocal = false,
                 transport = probe.transport,
-                concurrency = 4,
-                chunkSize = if (probe.transport == "p2p") 256 * 1024 else 1024 * 1024,
+                concurrency = if (probe.transport == "cloud") 3 else 4,
+                chunkSize = if (probe.transport == "cloud") 192 * 1024 else if (probe.transport == "p2p") 256 * 1024 else 1024 * 1024,
                 prebufferBytes = min(fileSize, 4 * 1024 * 1024L),
                 prebufferSeconds = 8,
                 recommendation = "Auto-fitted to $chosen HLS for bufferless remote playback"
@@ -544,7 +545,11 @@ object MeshProtocol {
             val deficit = max(0.05, 1.0 - (measured.toDouble() / movieBps.toDouble()) * 0.9)
             (dur * deficit).roundToInt().coerceIn(20, max(20, (dur * 0.45).roundToInt()))
         }
-        val chunkSize = if (probe.transport == "p2p" || fileSize < 2 * 1024 * 1024) 256 * 1024 else 1024 * 1024
+        val chunkSize = when {
+            probe.transport == "cloud" -> 192 * 1024
+            probe.transport == "p2p" || fileSize < 2 * 1024 * 1024 -> 256 * 1024
+            else -> 1024 * 1024
+        }
         val rawPrebuf = ((movieBps / 8.0) * bufferSec).roundToLong()
         val maxCushion = min(fileSize, if (headroom >= 1.15) 48 * 1024 * 1024L else 256 * 1024 * 1024L)
         val prebuf = min(fileSize, max(min(fileSize, chunkSize.toLong()), min(maxCushion, rawPrebuf)))
@@ -588,11 +593,11 @@ object MeshProtocol {
     ): String {
         val targetAddr = targetLanAddresses.firstOrNull() ?: "host"
         if (localLanAddresses.isEmpty() && !hasRelayConfigured) {
-            return "Could not reach $targetDeviceName ($targetAddr) via mobile data or Direct P2P UDP. Make sure Svorrent is updated & open on $targetDeviceName, or try the same Wi-Fi / Hotspot."
+            return "Could not reach $targetDeviceName ($targetAddr) via mobile data, Cloud E2EE Relay, or Direct P2P UDP. Make sure Svorrent is updated & open with the QR screen visible on $targetDeviceName."
         }
         if (localLanAddresses.isNotEmpty() && !hasRelayConfigured) {
             val localIp = localLanAddresses.first().substringBefore(":")
-            return "Could not reach $targetDeviceName ($targetAddr) from $localIp over Wi-Fi or Direct P2P UDP. Keep the QR open on $targetDeviceName, update both apps, or use your phone's Hotspot."
+            return "Could not reach $targetDeviceName ($targetAddr) from $localIp over Wi-Fi, Cloud E2EE Relay, or Direct P2P UDP. Keep the QR open on $targetDeviceName, update both apps, or use your phone's Hotspot."
         }
         val detail = rawCause?.take(120)?.ifBlank { null }
         return if (detail != null) {

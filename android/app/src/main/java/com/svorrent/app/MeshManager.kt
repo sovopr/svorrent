@@ -90,6 +90,7 @@ object MeshManager {
     private var localProxySocket: ServerSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var p2pUdp: MeshP2pUdp? = null
+    private var cloudRelay: MeshCloudRelay? = null
 
     private val peers = ConcurrentHashMap<String, PairedDeviceInfo>()
     private val pairingTokens = ConcurrentHashMap<String, Long>()
@@ -233,8 +234,19 @@ object MeshManager {
             },
             preferredPort = PREFERRED_MESH_PORT + 4
         )
+        cloudRelay = MeshCloudRelay(
+            getLocalDeviceId = { deviceId },
+            getLocalMeshSecret = { meshSecret },
+            getPeerSecrets = { peers.values.map { it.meshSecret } },
+            resolvePeerSecret = ::resolvePeerSecret,
+            onVirtualRequest = { m, p, h, b, ip ->
+                val resp = handleVirtualMeshRequest(m, p, h, b, ip)
+                RudpVirtualResponse(resp.status, resp.headers, resp.body)
+            }
+        )
         startPeerHttpServer()
         scope.launch { runCatching { p2pUdp?.start() } }
+        scope.launch { runCatching { cloudRelay?.start() } }
         startLocalProxyServer()
         startDiscoveryLoop()
         startRelayLoop()
@@ -774,7 +786,7 @@ object MeshManager {
             val cleanRemoteIp = if (isP2pRemote) "" else remoteIp
             val lanList = ArrayList<String>()
             val callerPort = req.optInt("meshPort", 0)
-            if (cleanRemoteIp.isNotBlank() && cleanRemoteIp != "relay" && callerPort in 1..65535) {
+            if (cleanRemoteIp.isNotBlank() && cleanRemoteIp != "relay" && cleanRemoteIp != "cloud" && callerPort in 1..65535) {
                 lanList.add("$cleanRemoteIp:$callerPort")
             }
             val reqLans = req.optJSONArray("lanAddresses") ?: JSONArray()
@@ -798,6 +810,7 @@ object MeshManager {
                 online = true,
                 transport = when {
                     remoteIp == "relay" -> "relay"
+                    remoteIp == "cloud" -> "cloud"
                     isP2pRemote -> "p2p"
                     else -> "lan"
                 }
@@ -855,6 +868,32 @@ object MeshManager {
                     put("remotePlay", true)
                 })
             })
+        }
+
+        if (method == "POST" && pathname == "/mesh/p2p/signal") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val callerUdp = MeshProtocol.parseSafeEndpoint(req.optString("publicUdpAddress", ""))?.address ?: ""
+            val udp = p2pUdp
+            if (udp != null) {
+                if (udp.getPublicAddressString().isBlank()) runCatching { udp.refreshStun() }
+                val peerSec = resolvePeerSecret(authResult)
+                if (callerUdp.isNotBlank() && peerSec != null) {
+                    peers[authResult]?.let { existing ->
+                        peers[authResult] = existing.copy(publicUdpAddress = callerUdp)
+                    }
+                    scope.launch {
+                        runCatching {
+                            udp.punchToPeerBlocking(
+                                targetDeviceId = authResult,
+                                secret = peerSec,
+                                directEndpoints = listOf(callerUdp),
+                                timeoutMs = 4500L
+                            )
+                        }
+                    }
+                }
+            }
+            return json(200, JSONObject().put("ok", true).put("publicUdpAddress", udp?.getPublicAddressString() ?: ""))
         }
 
         if (method == "GET" && pathname == "/mesh/catalog") {
@@ -1611,40 +1650,59 @@ object MeshManager {
             }
         }
 
-        // Tier 2: Direct P2P UDP Hole-Punching (works across different Wi-Fi & 5G <-> Wi-Fi!)
+        // Tier 2: Direct P2P UDP Hole-Punching (prefer if already punched; avoid 3.5s stall when Cloud E2EE is online!)
         val udp = p2pUdp
+        val cloud = cloudRelay
+        val cloudReady = cloud?.isConnected() == true
         if (udp != null) {
             try {
-                val punched = udp.getPunchedPeer(targetDeviceId) ?: udp.punchToPeerBlocking(
-                    targetDeviceId = targetDeviceId,
-                    secret = secret,
-                    directEndpoints = if (peer.publicUdpAddress.isNotBlank()) listOf(peer.publicUdpAddress) else emptyList(),
-                    rendezvousHash = MeshP2pUdp.deriveRendezvousHash("mesh-p2p", secret),
-                    timeoutMs = 3500L
-                )
-                val t0 = System.currentTimeMillis()
-                val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
-                val r = udp.requestPeerBlocking(
-                    targetDeviceId = targetDeviceId,
-                    secret = secret,
-                    endpoint = punched,
-                    method = "GET",
-                    path = "/mesh/ping",
-                    headers = auth,
-                    timeoutMs = 4000L
-                )
-                if (r.status == 200) {
-                    val json = JSONObject(String(r.body, Charsets.UTF_8))
-                    val caps = json.optJSONObject("capabilities")
-                    val p2pRoute = PeerRoute(
-                        transport = "p2p",
-                        address = punched.address,
-                        rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
-                        hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
-                        verifiedAt = System.currentTimeMillis()
+                var punched = udp.getPunchedPeer(targetDeviceId)
+                if (punched == null && !cloudReady) {
+                    punched = udp.punchToPeerBlocking(
+                        targetDeviceId = targetDeviceId,
+                        secret = secret,
+                        directEndpoints = if (peer.publicUdpAddress.isNotBlank()) listOf(peer.publicUdpAddress) else emptyList(),
+                        rendezvousHash = MeshP2pUdp.deriveRendezvousHash("mesh-p2p", secret),
+                        timeoutMs = 3500L
                     )
-                    activeRoutes[targetDeviceId] = p2pRoute
-                    return p2pRoute
+                } else if (punched == null && cloudReady) {
+                    scope.launch {
+                        runCatching {
+                            udp.punchToPeerBlocking(
+                                targetDeviceId = targetDeviceId,
+                                secret = secret,
+                                directEndpoints = if (peer.publicUdpAddress.isNotBlank()) listOf(peer.publicUdpAddress) else emptyList(),
+                                rendezvousHash = MeshP2pUdp.deriveRendezvousHash("mesh-p2p", secret),
+                                timeoutMs = 4000L
+                            )
+                        }
+                    }
+                }
+                if (punched != null) {
+                    val t0 = System.currentTimeMillis()
+                    val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+                    val r = udp.requestPeerBlocking(
+                        targetDeviceId = targetDeviceId,
+                        secret = secret,
+                        endpoint = punched,
+                        method = "GET",
+                        path = "/mesh/ping",
+                        headers = auth,
+                        timeoutMs = 3500L
+                    )
+                    if (r.status == 200) {
+                        val json = JSONObject(String(r.body, Charsets.UTF_8))
+                        val caps = json.optJSONObject("capabilities")
+                        val p2pRoute = PeerRoute(
+                            transport = "p2p",
+                            address = punched.address,
+                            rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                            hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                            verifiedAt = System.currentTimeMillis()
+                        )
+                        activeRoutes[targetDeviceId] = p2pRoute
+                        return p2pRoute
+                    }
                 }
             } catch (_: Throwable) {
             }
@@ -1659,29 +1717,106 @@ object MeshManager {
             }
         }
 
-        // Tier 4: E2EE Relay
+        // Tier 4: Self-Hosted E2EE Relay
         val rUrl = peer.relayUrl.ifBlank { relayUrl }
         if (rUrl.isNotBlank()) {
-            val t0 = System.currentTimeMillis()
-            val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
-            val r = requestViaRelay(targetDeviceId, secret, "GET", "/mesh/ping", auth, ByteArray(0), rUrl, 5000)
-            if (r.status == 200) {
-                val json = JSONObject(String(r.body, Charsets.UTF_8))
-                val caps = json.optJSONObject("capabilities")
-                val route = PeerRoute(
-                    transport = "relay",
-                    address = rUrl,
-                    rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
-                    hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
-                    verifiedAt = System.currentTimeMillis()
+            try {
+                val t0 = System.currentTimeMillis()
+                val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+                val r = requestViaRelay(targetDeviceId, secret, "GET", "/mesh/ping", auth, ByteArray(0), rUrl, 5000)
+                if (r.status == 200) {
+                    val json = JSONObject(String(r.body, Charsets.UTF_8))
+                    val caps = json.optJSONObject("capabilities")
+                    val route = PeerRoute(
+                        transport = "relay",
+                        address = rUrl,
+                        rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                        hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                        verifiedAt = System.currentTimeMillis()
+                    )
+                    activeRoutes[targetDeviceId] = route
+                    return route
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // Tier 5: Built-In Zero-Config E2EE Cloud TLS Relay (works on 5G CGNAT, Campus Wi-Fi, Firewalls!)
+        if (cloud != null) {
+            try {
+                val t0 = System.currentTimeMillis()
+                val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+                val r = cloud.requestPeerBlocking(
+                    targetDeviceId = targetDeviceId,
+                    secret = secret,
+                    method = "GET",
+                    path = "/mesh/ping",
+                    headers = auth,
+                    timeoutMs = 5500L
                 )
-                activeRoutes[targetDeviceId] = route
-                return route
+                if (r.status == 200) {
+                    val json = JSONObject(String(r.body, Charsets.UTF_8))
+                    val caps = json.optJSONObject("capabilities")
+                    val cloudRoute = PeerRoute(
+                        transport = "cloud",
+                        address = "cloud",
+                        rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                        hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                        verifiedAt = System.currentTimeMillis()
+                    )
+                    activeRoutes[targetDeviceId] = cloudRoute
+                    scope.launch { runCatching { attemptIceP2pUpgrade(targetDeviceId, secret) } }
+                    return cloudRoute
+                }
+            } catch (_: Throwable) {
             }
         }
 
         activeRoutes.remove(targetDeviceId)
         throw IllegalStateException("Device \"${peer.deviceName}\" is currently unreachable")
+    }
+
+    private fun attemptIceP2pUpgrade(targetDeviceId: String, secret: String) {
+        val udp = p2pUdp ?: return
+        val cloud = cloudRelay ?: return
+        if (!cloud.isConnected() || udp.getPunchedPeer(targetDeviceId) != null) return
+        if (udp.getPublicAddressString().isBlank()) runCatching { udp.refreshStun() }
+        val myUdp = udp.getPublicAddressString()
+        if (myUdp.isBlank()) return
+
+        val auth = MeshProtocol.createAuthHeaders(secret, "POST", "/mesh/p2p/signal", deviceId)
+        val headers = LinkedHashMap<String, String>(auth).apply { put("content-type", "application/json") }
+        val body = JSONObject().put("publicUdpAddress", myUdp).toString().toByteArray(Charsets.UTF_8)
+        val res = cloud.requestPeerBlocking(
+            targetDeviceId = targetDeviceId,
+            secret = secret,
+            method = "POST",
+            path = "/mesh/p2p/signal",
+            headers = headers,
+            body = body,
+            timeoutMs = 4000L
+        )
+        if (res.status != 200) return
+        val json = runCatching { JSONObject(String(res.body, Charsets.UTF_8)) }.getOrNull() ?: return
+        val remoteUdp = MeshProtocol.parseSafeEndpoint(json.optString("publicUdpAddress", ""))?.address ?: return
+        peers[targetDeviceId]?.let { existing ->
+            peers[targetDeviceId] = existing.copy(publicUdpAddress = remoteUdp)
+        }
+        val punched = udp.punchToPeerBlocking(
+            targetDeviceId = targetDeviceId,
+            secret = secret,
+            directEndpoints = listOf(remoteUdp),
+            timeoutMs = 4500L
+        )
+        val prevCaps = activeRoutes[targetDeviceId]?.hostSupportsTranscode == true
+        activeRoutes[targetDeviceId] = PeerRoute(
+            transport = "p2p",
+            address = punched.address,
+            rttMs = punched.rttMs,
+            hostSupportsTranscode = prevCaps,
+            verifiedAt = System.currentTimeMillis()
+        )
+        publishState()
     }
 
     private fun requestPeerBlocking(
@@ -1702,6 +1837,19 @@ object MeshManager {
                 putAll(auth)
             }
             return when (route.transport) {
+                "cloud" -> {
+                    val cloud = cloudRelay ?: throw IllegalStateException("Cloud E2EE relay unavailable")
+                    val r = cloud.requestPeerBlocking(
+                        targetDeviceId = targetDeviceId,
+                        secret = secret,
+                        method = method,
+                        path = path,
+                        headers = merged,
+                        body = body,
+                        timeoutMs = timeoutMs.toLong()
+                    )
+                    HttpResp(r.status, r.headers, r.body)
+                }
                 "p2p" -> {
                     val udp = p2pUdp ?: throw IllegalStateException("P2P UDP transport unavailable")
                     val ep = MeshProtocol.parseSafeEndpoint(route.address)?.let {
@@ -1759,6 +1907,7 @@ object MeshManager {
         if (relayUrl.isNotBlank()) sb.append("&r=").append(URLEncoder.encode(relayUrl, "UTF-8"))
 
         p2pUdp?.startPairingRendezvous(token, meshSecret, PAIRING_TTL_MS)
+        cloudRelay?.startPairingListener(token, meshSecret, PAIRING_TTL_MS)
 
         val uri = sb.toString()
         val code = "SV1-" + Base64.getUrlEncoder().withoutPadding().encodeToString(uri.toByteArray(Charsets.UTF_8))
@@ -1812,7 +1961,32 @@ object MeshManager {
             }
         }
 
-        // Tier 2: Direct P2P UDP Hole-Punching (5G <-> Wi-Fi or different Wi-Fi networks, zero server!)
+        // Tier 2: Built-In Zero-Config E2EE Cloud TLS Relay (instant across 5G / Campus Wi-Fi / Firewalls!)
+        val cloud = cloudRelay
+        if (responseJson == null && cloud != null) {
+            try {
+                val r = cloud.pairOverCloudBlocking(
+                    pairToken = parsed.pairToken,
+                    secret = parsed.meshSecret,
+                    bodyBytes = bodyBytes,
+                    timeoutMs = 8500L
+                )
+                val j = runCatching { JSONObject(String(r.body, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+                if (r.status in 200..299 && j.optBoolean("ok", false)) {
+                    responseJson = j
+                    usedAddr = "cloud"
+                } else {
+                    val err = IllegalStateException(j.optString("error", "Cloud pairing rejected (${r.status})"))
+                    if (r.status in listOf(400, 401, 403)) throw err
+                    lastErr = err
+                }
+            } catch (t: Throwable) {
+                if (t is IllegalStateException && t.message?.contains("expired", ignoreCase = true) == true) throw t
+                lastErr = t
+            }
+        }
+
+        // Tier 3: Direct P2P UDP Hole-Punching (fallback if cloud relay unreachable)
         val udp = p2pUdp
         if (responseJson == null && udp != null) {
             try {
@@ -1886,7 +2060,7 @@ object MeshManager {
 
         val host = accepted.optJSONObject("host") ?: JSONObject()
         val lanList = LinkedHashSet<String>()
-        if (usedAddr.isNotBlank() && usedAddr != "relay" && usedAddr != "p2p") lanList.add(usedAddr)
+        if (usedAddr.isNotBlank() && usedAddr != "relay" && usedAddr != "p2p" && usedAddr != "cloud") lanList.add(usedAddr)
         host.optJSONArray("lanAddresses")?.let { arr ->
             for (i in 0 until arr.length()) arr.optString(i, "").takeIf { it.isNotBlank() }?.let { lanList.add(it) }
         }
@@ -1909,15 +2083,19 @@ object MeshManager {
             online = true,
             transport = when (usedAddr) {
                 "relay" -> "relay"
+                "cloud" -> "cloud"
                 "p2p" -> "p2p"
                 else -> "lan"
             }
         )
         peers[peerId] = saved
-        if (usedAddr == "p2p" && savedUdpAddr.isNotBlank()) {
+        if (usedAddr == "cloud") {
+            activeRoutes[peerId] = PeerRoute("cloud", "cloud", 160, false, System.currentTimeMillis())
+        } else if (usedAddr == "p2p" && savedUdpAddr.isNotBlank()) {
             activeRoutes[peerId] = PeerRoute("p2p", savedUdpAddr, 35, false, System.currentTimeMillis())
         }
         persistIdentityAndPeers()
+        cloudRelay?.refreshSubscriptions()
         scope.launch { runCatching { p2pUdp?.announceMeshRendezvous() } }
         runCatching { syncPeer(peerId) }
         publishState()
@@ -1965,6 +2143,7 @@ object MeshManager {
             MeshProtocol.parseSafeEndpoint(r)?.origin?.let { relayUrl = it }
         }
         persistIdentityAndPeers()
+        cloudRelay?.refreshSubscriptions()
         publishState()
     }
 
@@ -2089,7 +2268,11 @@ object MeshManager {
 
     private fun probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute): MeshBandwidthProbe {
         val speeds = ArrayList<Double>()
-        val probeSizes = if (route.transport == "p2p") listOf(128 * 1024, 256 * 1024) else listOf(256 * 1024, 512 * 1024)
+        val probeSizes = when (route.transport) {
+            "cloud" -> listOf(64 * 1024, 128 * 1024)
+            "p2p" -> listOf(128 * 1024, 256 * 1024)
+            else -> listOf(256 * 1024, 512 * 1024)
+        }
         for (sz in probeSizes) {
             val t0 = System.nanoTime()
             val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sz", timeoutMs = 8000)
@@ -2161,7 +2344,11 @@ object MeshManager {
                             return@launch
                         }
                         val activeTr = activeRoutes[targetDeviceId]?.transport ?: peer.transport
-                        val chunkBytes = if (activeTr == "p2p") 256L * 1024L else 2L * 1024L * 1024L
+                        val chunkBytes = when (activeTr) {
+                            "cloud" -> 192L * 1024L
+                            "p2p" -> 256L * 1024L
+                            else -> 2L * 1024L * 1024L
+                        }
                         val end = min(item.size - 1L, offset + chunkBytes - 1L)
                         val r = requestPeerBlocking(
                             targetDeviceId,
@@ -2320,6 +2507,7 @@ object MeshManager {
                 relayUrl = relayUrl,
                 remoteEndpoint = remoteEndpoint,
                 relayConnected = relayConnected,
+                cloudRelayConnected = cloudRelay?.isConnected() == true,
                 localItems = localItems
             ),
             peers = enrichedPeers,

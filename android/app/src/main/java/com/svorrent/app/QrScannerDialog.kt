@@ -3,6 +3,7 @@ package com.svorrent.app
 import android.content.Context
 import android.content.ContextWrapper
 import android.util.Size as AndroidSize
+import androidx.activity.compose.BackHandler
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -41,8 +42,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import java.util.concurrent.Executors
@@ -92,22 +91,13 @@ fun QrScannerDialog(
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-            dismissOnBackPress = true,
-            dismissOnClickOutside = false
-        )
+    BackHandler(onBack = onDismiss)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF121314))
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0xFF121314))
-                .statusBarsPadding()
-                .navigationBarsPadding()
-        ) {
             // Zone 1: Clean top bar
             Row(
                 modifier = Modifier
@@ -289,12 +279,12 @@ fun QrScannerDialog(
                 }
             }
 
-            // Zone 3: Solid dark bottom panel with guaranteed clearance above Android nav bar
+            // Zone 3: Solid dark bottom panel cleanly inside Scaffold's safe area (above Android 3-button nav bar)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xFF121314))
-                    .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 36.dp),
+                    .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (errorMessage != null) {
@@ -352,7 +342,7 @@ fun QrScannerDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (isLinking) "QR detected — connecting via Wi-Fi or Direct P2P…" else hintText,
+                            text = if (isLinking) "QR detected — linking device…" else hintText,
                             color = Color(0xFFA3A4A8),
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center
@@ -387,7 +377,6 @@ fun QrScannerDialog(
                 }
             }
         }
-    }
 }
 
 private fun analyzeQrImage(

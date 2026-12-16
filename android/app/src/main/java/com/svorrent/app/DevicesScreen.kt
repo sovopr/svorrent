@@ -81,6 +81,7 @@ private fun formatMeshTransport(transport: String, online: Boolean): String {
         "hotspot" -> "Nearby · Hotspot"
         "usb" -> "Nearby · USB"
         "p2p" -> "Online · Direct P2P"
+        "cloud" -> "Online · Cloud E2EE"
         "wan" -> "Online · Direct"
         "relay" -> "Online · Relay"
         else -> "Online"
@@ -159,13 +160,18 @@ fun DevicesScreen(
         targets.flatMap { peer -> peer.items.map { item -> peer to item } }
     }
 
-    LazyColumn(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MeshBgDark),
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .background(MeshBgDark)
     ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MeshBgDark),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
         // Header & Actions
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -259,9 +265,11 @@ fun DevicesScreen(
                     if (state.local.lanAddresses.isNotEmpty()) {
                         MeshChip(state.local.lanAddresses.first())
                     } else {
-                        MeshChip("Mobile data · Direct P2P")
+                        MeshChip("Mobile data")
                     }
-                    if (state.local.publicUdpAddress.isNotBlank()) {
+                    if (state.local.cloudRelayConnected) {
+                        MeshChip("Cloud E2EE ready")
+                    } else if (state.local.publicUdpAddress.isNotBlank()) {
                         MeshChip("P2P ready")
                     }
                     if (state.local.relayUrl.isNotBlank()) {
@@ -653,41 +661,42 @@ fun DevicesScreen(
         }
     }
 
-    if (showQrScanner) {
-        QrScannerDialog(
-            isLinking = pairingBusy,
-            errorMessage = scannerError,
-            onClearError = { scannerError = null },
-            onQrScanned = { rawQr ->
-                if (!pairingBusy) {
-                    scannerError = null
-                    pairingBusy = true
-                    scope.launch {
-                        try {
-                            val paired = MeshManager.pairWithCode(rawQr)
-                            Toast.makeText(context, "Linked ${paired.deviceName}", Toast.LENGTH_SHORT).show()
-                            showQrScanner = false
-                        } catch (t: Throwable) {
-                            scannerError = t.message ?: "Pairing failed"
-                        } finally {
-                            pairingBusy = false
+        if (showQrScanner) {
+            QrScannerDialog(
+                isLinking = pairingBusy,
+                errorMessage = scannerError,
+                onClearError = { scannerError = null },
+                onQrScanned = { rawQr ->
+                    if (!pairingBusy) {
+                        scannerError = null
+                        pairingBusy = true
+                        scope.launch {
+                            try {
+                                val paired = MeshManager.pairWithCode(rawQr)
+                                Toast.makeText(context, "Linked ${paired.deviceName}", Toast.LENGTH_SHORT).show()
+                                showQrScanner = false
+                            } catch (t: Throwable) {
+                                scannerError = t.message ?: "Pairing failed"
+                            } finally {
+                                pairingBusy = false
+                            }
                         }
                     }
+                },
+                onSwitchToManual = {
+                    scannerError = null
+                    showQrScanner = false
+                    pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
+                    linkTab = "enter"
+                    pairCodeInput = ""
+                    showLinkDialog = true
+                },
+                onDismiss = {
+                    scannerError = null
+                    showQrScanner = false
                 }
-            },
-            onSwitchToManual = {
-                scannerError = null
-                showQrScanner = false
-                pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
-                linkTab = "enter"
-                pairCodeInput = ""
-                showLinkDialog = true
-            },
-            onDismiss = {
-                scannerError = null
-                showQrScanner = false
-            }
-        )
+            )
+        }
     }
 
     if (showLinkDialog) {

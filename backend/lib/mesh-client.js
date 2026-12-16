@@ -78,13 +78,14 @@ export function httpRequestRaw(endpoint, { method = 'GET', path: reqPath = '/mes
 }
 
 export class MeshClient {
-  constructor({ identityStore, discovery = null, getP2pUdp = null, getRelayClient = null, getMeshPort = null }) {
+  constructor({ identityStore, discovery = null, getP2pUdp = null, getCloudRelay = null, getRelayClient = null, getMeshPort = null }) {
     this.identityStore = identityStore;
     this.discovery = discovery;
     this.getP2pUdp = getP2pUdp;
+    this.getCloudRelay = getCloudRelay;
     this.getRelayClient = getRelayClient;
     this.getMeshPort = getMeshPort;
-    // Cached best active route per peer: deviceId -> { transport: 'lan'|'hotspot'|'usb'|'p2p'|'wan'|'relay', address, rttMs, verifiedAt }
+    // Cached best active route per peer: deviceId -> { transport: 'lan'|'hotspot'|'usb'|'p2p'|'wan'|'relay'|'cloud', address, rttMs, verifiedAt }
     this.activeRoutes = new Map();
   }
 
@@ -149,7 +150,31 @@ export class MeshClient {
       }
     }
 
-    // Tier 2: Direct P2P UDP Hole-Punching across different Wi-Fi / 5G networks (zero server!)
+    // Tier 2: Built-in Zero-Config E2EE Cloud TLS Relay (instant across 5G / Campus Wi-Fi / Firewall!)
+    const cloudRelay = this.getCloudRelay?.();
+    if (!responseData && cloudRelay && !cloudRelay.disabled) {
+      try {
+        const cloudRes = await cloudRelay.pairOverCloud({
+          pairToken: parsed.pairToken,
+          secret: parsed.meshSecret,
+          bodyBuf: Buffer.from(JSON.stringify(body), 'utf8'),
+          timeoutMs: 8500,
+        });
+        const json = JSON.parse(cloudRes.body.toString('utf8') || '{}');
+        if (cloudRes.status >= 200 && cloudRes.status < 300 && json.ok) {
+          responseData = json;
+          usedAddr = 'cloud';
+        } else {
+          lastErr = new Error(json.error || `Cloud pairing rejected (${cloudRes.status})`);
+          if (cloudRes.status === 400 || cloudRes.status === 401 || cloudRes.status === 403) throw lastErr;
+        }
+      } catch (err) {
+        if (err === lastErr) throw err;
+        lastErr = err;
+      }
+    }
+
+    // Tier 3: Direct P2P UDP Hole-Punching across different Wi-Fi / 5G networks (zero server!)
     let punchedUdpAddr = '';
     if (!responseData && p2pUdp) {
       try {
@@ -230,10 +255,10 @@ export class MeshClient {
       meshId: parsed.meshId,
       meshSecret: parsed.meshSecret,
       lanAddresses: [
-        ...(usedAddr && usedAddr !== 'relay' && usedAddr !== 'p2p' ? [usedAddr] : []),
+        ...(usedAddr && usedAddr !== 'relay' && usedAddr !== 'p2p' && usedAddr !== 'cloud' ? [usedAddr] : []),
         ...(host.lanAddresses || parsed.lanAddresses || []),
       ],
-      publicUdpAddress: punchedUdpAddr || parsed.publicUdpAddress || '',
+      publicUdpAddress: punchedUdpAddr || host.publicUdpAddress || parsed.publicUdpAddress || '',
       remoteEndpoint: host.remoteEndpoint || parsed.remoteEndpoint || '',
       relayUrl: host.relayUrl || parsed.relayUrl || '',
       lastSeenAt: Date.now(),
@@ -253,13 +278,20 @@ export class MeshClient {
     }
 
     if (usedAddr) {
-      const safe = (usedAddr === 'relay' || usedAddr === 'p2p') ? null : parseSafeEndpoint(usedAddr);
+      const isSpecial = usedAddr === 'relay' || usedAddr === 'p2p' || usedAddr === 'cloud';
+      const safe = isSpecial ? null : parseSafeEndpoint(usedAddr);
       this.activeRoutes.set(peer.deviceId, {
-        transport: usedAddr === 'relay' ? 'relay' : (usedAddr === 'p2p' ? 'p2p' : (safe?.isPrivateLan ? 'lan' : 'wan')),
+        transport: usedAddr === 'relay'
+          ? 'relay'
+          : (usedAddr === 'cloud' ? 'cloud' : (usedAddr === 'p2p' ? 'p2p' : (safe?.isPrivateLan ? 'lan' : 'wan'))),
         address: usedAddr === 'p2p' ? (punchedUdpAddr || parsed.publicUdpAddress) : usedAddr,
-        rttMs: usedAddr === 'p2p' ? 35 : 5,
+        rttMs: usedAddr === 'cloud' ? 160 : (usedAddr === 'p2p' ? 35 : 5),
         verifiedAt: Date.now(),
       });
+    }
+
+    if (cloudRelay && !cloudRelay.disabled) {
+      cloudRelay.refreshSubscriptions();
     }
 
     return peer;
@@ -323,12 +355,14 @@ export class MeshClient {
       } catch {}
     }
 
-    // Tier 2: Direct P2P UDP Hole-Punched Tunnel (works across different Wi-Fi & 5G <-> Wi-Fi with zero server!)
+    // Tier 2: Direct P2P UDP Hole-Punched Tunnel (prefer if warm; when cloud relay is active, punch in background to avoid 3.5s stall on Symmetric CGNAT!)
     const p2pUdp = this.getP2pUdp?.();
+    const cloudRelay = this.getCloudRelay?.();
+    const cloudAvailable = Boolean(cloudRelay && !cloudRelay.disabled && cloudRelay.isConnected());
     if (p2pUdp) {
       try {
         let udpTarget = p2pUdp.getPunchedPeer(deviceId);
-        if (!udpTarget) {
+        if (!udpTarget && !cloudAvailable) {
           udpTarget = await p2pUdp.punchToPeer({
             targetDeviceId: deviceId,
             secret,
@@ -336,29 +370,40 @@ export class MeshClient {
             rendezvousHash: deriveRendezvousHash('mesh-p2p', secret),
             timeoutMs: 3500,
           });
+        } else if (!udpTarget && cloudAvailable) {
+          // Non-blocking background punch so Cone NATs upgrade to direct P2P without stalling 5G CGNAT
+          p2pUdp.punchToPeer({
+            targetDeviceId: deviceId,
+            secret,
+            directEndpoints: peer.publicUdpAddress ? [peer.publicUdpAddress] : [],
+            rendezvousHash: deriveRendezvousHash('mesh-p2p', secret),
+            timeoutMs: 4000,
+          }).catch(() => {});
         }
-        const t0 = Date.now();
-        const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
-        const res = await p2pUdp.requestPeer({
-          targetDeviceId: deviceId,
-          secret,
-          endpoint: udpTarget,
-          method: 'GET',
-          path: '/mesh/ping',
-          headers,
-          timeoutMs: 4000,
-        });
-        if (res.status === 200) {
-          const json = JSON.parse(res.body.toString('utf8') || '{}');
-          const p2pRoute = {
-            transport: 'p2p',
-            address: udpTarget.address,
-            rttMs: Math.max(1, Date.now() - t0),
-            capabilities: json.capabilities || {},
-            verifiedAt: Date.now(),
-          };
-          this.activeRoutes.set(deviceId, p2pRoute);
-          return p2pRoute;
+        if (udpTarget) {
+          const t0 = Date.now();
+          const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
+          const res = await p2pUdp.requestPeer({
+            targetDeviceId: deviceId,
+            secret,
+            endpoint: udpTarget,
+            method: 'GET',
+            path: '/mesh/ping',
+            headers,
+            timeoutMs: 3500,
+          });
+          if (res.status === 200) {
+            const json = JSON.parse(res.body.toString('utf8') || '{}');
+            const p2pRoute = {
+              transport: 'p2p',
+              address: udpTarget.address,
+              rttMs: Math.max(1, Date.now() - t0),
+              capabilities: json.capabilities || {},
+              verifiedAt: Date.now(),
+            };
+            this.activeRoutes.set(deviceId, p2pRoute);
+            return p2pRoute;
+          }
         }
       } catch {}
     }
@@ -372,37 +417,116 @@ export class MeshClient {
       } catch {}
     }
 
-    // Tier 3: End-to-End Encrypted Relay Tunnel
+    // Tier 4: Self-Hosted End-to-End Encrypted Relay Tunnel
     const relayClient = this.getRelayClient?.();
     const relayUrl = peer.relayUrl || this.identityStore.state.relayUrl;
     if (relayClient && relayUrl) {
-      const t0 = Date.now();
-      const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
-      const res = await relayClient.requestPeer({
-        targetDeviceId: deviceId,
-        meshSecret: secret,
-        method: 'GET',
-        path: '/mesh/ping',
-        headers,
-        timeoutMs: 4500,
-        overrideRelayUrl: relayUrl,
-      });
-      if (res.status === 200) {
-        const json = JSON.parse(res.body.toString('utf8') || '{}');
-        const relayRoute = {
-          transport: 'relay',
-          address: relayUrl,
-          rttMs: Math.max(1, Date.now() - t0),
-          capabilities: json.capabilities || {},
-          verifiedAt: Date.now(),
-        };
-        this.activeRoutes.set(deviceId, relayRoute);
-        return relayRoute;
-      }
+      try {
+        const t0 = Date.now();
+        const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
+        const res = await relayClient.requestPeer({
+          targetDeviceId: deviceId,
+          meshSecret: secret,
+          method: 'GET',
+          path: '/mesh/ping',
+          headers,
+          timeoutMs: 4500,
+          overrideRelayUrl: relayUrl,
+        });
+        if (res.status === 200) {
+          const json = JSON.parse(res.body.toString('utf8') || '{}');
+          const relayRoute = {
+            transport: 'relay',
+            address: relayUrl,
+            rttMs: Math.max(1, Date.now() - t0),
+            capabilities: json.capabilities || {},
+            verifiedAt: Date.now(),
+          };
+          this.activeRoutes.set(deviceId, relayRoute);
+          return relayRoute;
+        }
+      } catch {}
+    }
+
+    // Tier 5: Built-In Zero-Config E2EE Cloud TLS Relay (works across 5G CGNAT, Campus Wi-Fi & Firewalls)
+    if (cloudRelay && !cloudRelay.disabled) {
+      try {
+        const t0 = Date.now();
+        const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
+        const res = await cloudRelay.requestPeer({
+          targetDeviceId: deviceId,
+          secret,
+          method: 'GET',
+          path: '/mesh/ping',
+          headers,
+          timeoutMs: 5500,
+        });
+        if (res.status === 200) {
+          const json = JSON.parse(res.body.toString('utf8') || '{}');
+          const cloudRoute = {
+            transport: 'cloud',
+            address: 'cloud',
+            rttMs: Math.max(1, Date.now() - t0),
+            capabilities: json.capabilities || {},
+            verifiedAt: Date.now(),
+          };
+          this.activeRoutes.set(deviceId, cloudRoute);
+          // Fire-and-forget ICE-style simultaneous UDP hole-punch signaling over Cloud TLS
+          this._attemptIceP2pUpgrade(deviceId, secret).catch(() => {});
+          return cloudRoute;
+        }
+      } catch {}
     }
 
     this.activeRoutes.delete(deviceId);
     throw new Error(`Device "${peer.deviceName}" is currently unreachable`);
+  }
+
+  async _attemptIceP2pUpgrade(deviceId, secret) {
+    const p2pUdp = this.getP2pUdp?.();
+    const cloudRelay = this.getCloudRelay?.();
+    if (!p2pUdp || !cloudRelay || cloudRelay.disabled || p2pUdp.disablePublicRendezvous) return;
+    if (p2pUdp.getPunchedPeer(deviceId)) return;
+    if (!p2pUdp.getPublicAddressString()) {
+      await p2pUdp.refreshStun().catch(() => {});
+    }
+    const myUdp = p2pUdp.getPublicAddressString();
+    if (!myUdp) return;
+    const localId = this.identityStore.state.deviceId;
+    const headers = {
+      'content-type': 'application/json',
+      ...createAuthHeaders(secret, { method: 'POST', path: '/mesh/p2p/signal', deviceId: localId }),
+    };
+    const res = await cloudRelay.requestPeer({
+      targetDeviceId: deviceId,
+      secret,
+      method: 'POST',
+      path: '/mesh/p2p/signal',
+      headers,
+      body: Buffer.from(JSON.stringify({ publicUdpAddress: myUdp }), 'utf8'),
+      timeoutMs: 4000,
+    });
+    if (res.status !== 200) return;
+    const data = JSON.parse(res.body.toString('utf8') || '{}');
+    const remoteUdp = data.publicUdpAddress || '';
+    if (!remoteUdp) return;
+    this.identityStore.upsertPeer({ deviceId, publicUdpAddress: remoteUdp });
+    const punched = await p2pUdp.punchToPeer({
+      targetDeviceId: deviceId,
+      secret,
+      directEndpoints: [remoteUdp],
+      timeoutMs: 4500,
+    });
+    if (punched) {
+      // Upgrade active route seamlessly from Cloud E2EE to Direct P2P UDP!
+      this.activeRoutes.set(deviceId, {
+        transport: 'p2p',
+        address: punched.address,
+        rttMs: punched.rttMs,
+        capabilities: this.activeRoutes.get(deviceId)?.capabilities || {},
+        verifiedAt: Date.now(),
+      });
+    }
   }
 
   async requestPeer(deviceId, { method = 'GET', path: reqPath, headers = {}, body = null, timeoutMs = 15000, signal = null, retryFailover = true } = {}) {
@@ -415,6 +539,24 @@ export class MeshClient {
     const attempt = async (route) => {
       const authHeaders = createAuthHeaders(secret, { method, path: safePath, deviceId: localId });
       const mergedHeaders = { ...headers, ...authHeaders };
+
+      if (route.transport === 'cloud') {
+        const cloudRelay = this.getCloudRelay?.();
+        if (!cloudRelay) throw new Error('Cloud relay unavailable');
+        const bodyBuf = body === null || body === undefined
+          ? null
+          : (Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8'));
+        return cloudRelay.requestPeer({
+          targetDeviceId: deviceId,
+          secret,
+          method,
+          path: safePath,
+          headers: mergedHeaders,
+          body: bodyBuf,
+          timeoutMs,
+          signal,
+        });
+      }
 
       if (route.transport === 'p2p') {
         const p2pUdp = this.getP2pUdp?.();
@@ -524,8 +666,12 @@ export class MeshClient {
   async probeBandwidth(deviceId, { probeBytes = 512 * 1024 } = {}) {
     const route = await this.resolveBestRoute(deviceId, { forceRefresh: true });
     const samples = [];
-    const maxSlice = route.transport === 'p2p' ? Math.min(256 * 1024, probeBytes) : probeBytes;
-    const sliceSizes = [Math.min(128 * 1024, maxSlice), maxSlice];
+    const maxSlice = route.transport === 'cloud'
+      ? Math.min(128 * 1024, probeBytes)
+      : (route.transport === 'p2p' ? Math.min(256 * 1024, probeBytes) : probeBytes);
+    const sliceSizes = route.transport === 'cloud'
+      ? [64 * 1024, maxSlice]
+      : [Math.min(128 * 1024, maxSlice), maxSlice];
 
     for (const bytes of sliceSizes) {
       const t0 = performance.now();

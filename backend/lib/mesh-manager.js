@@ -5,6 +5,7 @@ import { MeshResumeStore } from './mesh-resume.js';
 import { MeshTranscoder } from './mesh-transcode.js';
 import { MeshPeerServer } from './mesh-server.js';
 import { MeshP2pUdp } from './mesh-p2p-udp.js';
+import { MeshCloudRelay } from './mesh-cloud-relay.js';
 import { MeshRelayClient } from './mesh-relay.js';
 import { MeshClient } from './mesh-client.js';
 import { MeshStreamProxyManager, QUALITY_PRESETS } from './mesh-stream-proxy.js';
@@ -53,6 +54,24 @@ export class MeshManager {
       onPeerPaired: () => {
         this.discovery?.broadcastBeacon();
       },
+      onP2pSignal: async ({ callerDeviceId, publicUdpAddress }) => {
+        const secret = this.identityStore.resolvePeerSecret(callerDeviceId);
+        if (!secret || !this.p2pUdp) return { publicUdpAddress: '' };
+        if (!this.p2pUdp.getPublicAddressString() && !this.disableStun) {
+          await this.p2pUdp.refreshStun().catch(() => {});
+        }
+        if (publicUdpAddress) {
+          this.identityStore.upsertPeer({ deviceId: callerDeviceId, publicUdpAddress });
+          // Simultaneous punch back at the caller's live STUN endpoint (ICE-style direct P2P upgrade)
+          this.p2pUdp.punchToPeer({
+            targetDeviceId: callerDeviceId,
+            secret,
+            directEndpoints: [publicUdpAddress],
+            timeoutMs: 4500,
+          }).catch(() => {});
+        }
+        return { publicUdpAddress: this.p2pUdp.getPublicAddressString() };
+      },
     });
 
     this.discovery = new MeshDiscovery({
@@ -73,10 +92,17 @@ export class MeshManager {
       disablePublicRendezvous: disableStun,
     });
 
+    this.cloudRelay = new MeshCloudRelay({
+      identityStore: this.identityStore,
+      peerServer: this.peerServer,
+      disabled: disableStun,
+    });
+
     this.meshClient = new MeshClient({
       identityStore: this.identityStore,
       discovery: this.discovery,
       getP2pUdp: () => this.p2pUdp,
+      getCloudRelay: () => this.cloudRelay,
       getRelayClient: () => this.relayClient,
       getMeshPort: () => this.peerServer.port,
     });
@@ -102,6 +128,7 @@ export class MeshManager {
   async start() {
     const boundPort = await this.peerServer.start();
     await this.p2pUdp.start().catch((err) => console.warn('[mesh] P2P UDP start error:', err.message));
+    this.cloudRelay.start();
     this.discovery.start();
     this.relayClient.start();
 
@@ -139,6 +166,7 @@ export class MeshManager {
     }
     this.discovery.stop();
     this.p2pUdp.stop();
+    this.cloudRelay.stop();
     this.relayClient.stop();
     this.streamProxy.closeAll();
     this.transcoder.shutdown();
@@ -169,14 +197,16 @@ export class MeshManager {
     const session = this.identityStore.createPairingSession(this.peerServer.port, {
       publicUdpAddress: this.p2pUdp.getPublicAddressString(),
     });
-    // Start temporary BEP-15 UDP rendezvous so phones on 5G / other Wi-Fi can punch straight in!
+    // Start temporary BEP-15 UDP rendezvous + zero-config E2EE cloud TLS listener so 5G / other Wi-Fi devices pair instantly!
     this.p2pUdp.startPairingRendezvous(session.pairToken, this.identityStore.getMeshSecret(), session.ttlMs);
+    this.cloudRelay.startPairingListener(session.pairToken, this.identityStore.getMeshSecret(), session.ttlMs);
     return session;
   }
 
   async pairWithCode(code) {
     const parsed = parsePairingInput(code);
     const peer = await this.meshClient.pairWithPayload(parsed);
+    this.cloudRelay.refreshSubscriptions();
     this.relayClient.restart();
     // Immediately pull initial catalog & resume positions
     try {
@@ -209,6 +239,7 @@ export class MeshManager {
 
   importRecoveryKey(code) {
     const out = this.identityStore.importRecoveryKey(code);
+    this.cloudRelay.refreshSubscriptions();
     this.relayClient.restart();
     this.discovery.broadcastBeacon();
     return out;
@@ -413,6 +444,8 @@ export class MeshManager {
         items: localItems,
         transcode: transcodeCaps,
         relayConnected: this.relayClient.connected,
+        cloudRelayConnected: this.cloudRelay.isConnected(),
+        cloudRelayBrokers: this.cloudRelay.getConnectedBrokers(),
         publicStunAddress: this.p2pUdp.publicEndpoint || this.publicStunAddress,
         publicUdpAddress: this.p2pUdp.getPublicAddressString(),
       },

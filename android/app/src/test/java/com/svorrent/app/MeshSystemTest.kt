@@ -330,4 +330,184 @@ class MeshSystemTest {
             host.stop()
         }
     }
+
+    @Test
+    fun cloudRelayEncodesMultiChunkFramesAndTransfersEndToEndEncrypted() {
+        val secret = "9".repeat(64)
+        val topicHash = MeshCloudRelay.deriveTopicHash("pair", "tok_123")
+        assertEquals(24, topicHash.length)
+
+        // Verify multi-chunk SVC1 frame encode/decode across 220 KB ciphertext (> 2 x 96 KB slices)
+        val reqId = ByteArray(8) { (it + 10).toByte() }
+        val rawCipher = ByteArray(220 * 1024) { ((it * 13 + 7) and 0xFF).toByte() }
+        val frames = MeshCloudRelay.encodeCloudFrames(0x02, reqId, "dev_mac_01", rawCipher)
+        assertEquals(3, frames.size)
+        val reassembled = java.io.ByteArrayOutputStream()
+        for (i in frames.indices) {
+            val dec = MeshCloudRelay.decodeCloudFrame(frames[i])
+            assertNotNull(dec)
+            assertEquals(i, dec!!.chunkIdx)
+            assertEquals(3, dec.totalChunks)
+            assertEquals("dev_mac_01", dec.fromDeviceId)
+            reassembled.write(dec.payload)
+        }
+        assertArrayEquals(rawCipher, reassembled.toByteArray())
+
+        // Verify full loopback MQTT 3.1.1 broker E2EE pairing + 200 KB binary range transfer
+        val brokerServer = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val brokerPort = brokerServer.localPort
+        val brokerPool = java.util.concurrent.Executors.newCachedThreadPool()
+        val subsBySocket = java.util.concurrent.ConcurrentHashMap<java.net.Socket, MutableSet<String>>()
+        val brokerRunning = java.util.concurrent.atomic.AtomicBoolean(true)
+
+        fun encodeVarInt(n: Int): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            var v = n
+            do {
+                var b = v % 128
+                v /= 128
+                if (v > 0) b = b or 128
+                out.write(b)
+            } while (v > 0)
+            return out.toByteArray()
+        }
+
+        brokerPool.execute {
+            while (brokerRunning.get()) {
+                val sock = try { brokerServer.accept() } catch (_: Exception) { break }
+                subsBySocket[sock] = java.util.concurrent.ConcurrentHashMap.newKeySet()
+                brokerPool.execute {
+                    try {
+                        val inp = java.io.BufferedInputStream(sock.getInputStream())
+                        val out = sock.getOutputStream()
+                        while (brokerRunning.get() && !sock.isClosed) {
+                            val hdr = inp.read()
+                            if (hdr == -1) break
+                            var mult = 1
+                            var remLen = 0
+                            var eof = false
+                            while (true) {
+                                val b = inp.read()
+                                if (b == -1) { eof = true; break }
+                                remLen += (b and 127) * mult
+                                if ((b and 128) == 0) break
+                                mult *= 128
+                            }
+                            if (eof) break
+                            val body = ByteArray(remLen)
+                            var off = 0
+                            while (off < remLen) {
+                                val n = inp.read(body, off, remLen - off)
+                                if (n <= 0) { eof = true; break }
+                                off += n
+                            }
+                            if (eof) break
+                            val type = (hdr ushr 4) and 0x0F
+                            if (type == 1) {
+                                synchronized(out) { out.write(byteArrayOf(0x20, 0x02, 0x00, 0x00)); out.flush() }
+                            } else if (type == 8) {
+                                val tLen = ((body[2].toInt() and 0xFF) shl 8) or (body[3].toInt() and 0xFF)
+                                val topic = String(body, 4, tLen, Charsets.UTF_8)
+                                subsBySocket[sock]?.add(topic)
+                                synchronized(out) { out.write(byteArrayOf(0x90.toByte(), 0x03, body[0], body[1], 0x00)); out.flush() }
+                            } else if (type == 10) {
+                                val tLen = ((body[2].toInt() and 0xFF) shl 8) or (body[3].toInt() and 0xFF)
+                                val topic = String(body, 4, tLen, Charsets.UTF_8)
+                                subsBySocket[sock]?.remove(topic)
+                                synchronized(out) { out.write(byteArrayOf(0xB0.toByte(), 0x02, body[0], body[1])); out.flush() }
+                            } else if (type == 3) {
+                                val tLen = ((body[0].toInt() and 0xFF) shl 8) or (body[1].toInt() and 0xFF)
+                                val topic = String(body, 2, tLen, Charsets.UTF_8)
+                                val varLen = encodeVarInt(body.size)
+                                val pkt = ByteArray(1 + varLen.size + body.size)
+                                pkt[0] = 0x30
+                                System.arraycopy(varLen, 0, pkt, 1, varLen.size)
+                                System.arraycopy(body, 0, pkt, 1 + varLen.size, body.size)
+                                for ((s, topics) in subsBySocket) {
+                                    if (topic in topics && !s.isClosed) {
+                                        runCatching {
+                                            val so = s.getOutputStream()
+                                            synchronized(so) { so.write(pkt); so.flush() }
+                                        }
+                                    }
+                                }
+                            } else if (type == 12) {
+                                synchronized(out) { out.write(byteArrayOf(0xD0.toByte(), 0x00)); out.flush() }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        subsBySocket.remove(sock)
+                        runCatching { sock.close() }
+                    }
+                }
+            }
+        }
+
+        val payload = ByteArray(200 * 1024) { ((it * 19 + 3) and 0xFF).toByte() }
+        val mockSpecs = listOf(CloudBrokerSpec("mock", "127.0.0.1", brokerPort))
+        val plainSocket: (String, Int) -> java.net.Socket = { h, p -> java.net.Socket(h, p) }
+
+        val host = MeshCloudRelay(
+            getLocalDeviceId = { "dev_mac_host" },
+            getLocalMeshSecret = { secret },
+            getPeerSecrets = { listOf(secret) },
+            resolvePeerSecret = { secret },
+            onVirtualRequest = { method, path, _, _, _ ->
+                if (method == "POST" && path == "/mesh/pair/accept") {
+                    RudpVirtualResponse(200, mapOf("content-type" to "application/json"), """{"ok":true}""".toByteArray())
+                } else if (method == "GET" && path == "/mesh/media/movie1") {
+                    RudpVirtualResponse(206, mapOf("content-type" to "application/octet-stream"), payload)
+                } else {
+                    RudpVirtualResponse(404, emptyMap(), ByteArray(0))
+                }
+            },
+            brokers = mockSpecs,
+            customSocketFactory = plainSocket
+        )
+        val client = MeshCloudRelay(
+            getLocalDeviceId = { "dev_android_phone" },
+            getLocalMeshSecret = { secret },
+            getPeerSecrets = { listOf(secret) },
+            resolvePeerSecret = { secret },
+            brokers = mockSpecs,
+            customSocketFactory = plainSocket
+        )
+
+        try {
+            host.start()
+            client.start()
+            Thread.sleep(300L)
+            assertTrue(host.isConnected())
+            assertTrue(client.isConnected())
+
+            host.startPairingListener("pair_tok_xyz", secret, 60_000L)
+            Thread.sleep(150L)
+
+            val pairResp = client.pairOverCloudBlocking(
+                pairToken = "pair_tok_xyz",
+                secret = secret,
+                bodyBytes = """{"pairToken":"pair_tok_xyz"}""".toByteArray(),
+                timeoutMs = 5000L
+            )
+            assertEquals(200, pairResp.status)
+            assertTrue(String(pairResp.body, Charsets.UTF_8).contains("\"ok\":true"))
+
+            val mediaResp = client.requestPeerBlocking(
+                targetDeviceId = "dev_mac_host",
+                secret = secret,
+                method = "GET",
+                path = "/mesh/media/movie1",
+                timeoutMs = 8000L
+            )
+            assertEquals(206, mediaResp.status)
+            assertArrayEquals(payload, mediaResp.body)
+        } finally {
+            client.stop()
+            host.stop()
+            brokerRunning.set(false)
+            runCatching { brokerServer.close() }
+            runCatching { brokerPool.shutdownNow() }
+        }
+    }
 }

@@ -12,12 +12,16 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ios-main-ipa
+  cancel-in-progress: true
+
 jobs:
   build-ios-ipa:
     name: Build & Publish Rolling iOS IPA
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install xcodegen
         run: brew install xcodegen
@@ -28,29 +32,52 @@ jobs:
 
       - name: Run iOS XCTest Unit Suite
         run: |
-          DEST=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([A-F0-9-]+)\).*/id=\1/')
-          xcodebuild test \
-            -project ios/Svorrent.xcodeproj \
-            -scheme Svorrent \
-            -sdk iphonesimulator \
-            -destination "platform=iOS Simulator,$DEST" \
-            CODE_SIGNING_ALLOWED=NO
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([A-F0-9-]+)\).*/\1/')
+          if [ -n "$SIM_ID" ]; then
+            xcodebuild test \
+              -project ios/Svorrent.xcodeproj \
+              -scheme Svorrent \
+              -sdk iphonesimulator \
+              -destination "platform=iOS Simulator,id=$SIM_ID" \
+              -derivedDataPath dist-ios/TestDerivedData \
+              CODE_SIGNING_ALLOWED=NO
+          else
+            xcodebuild build-for-testing \
+              -project ios/Svorrent.xcodeproj \
+              -scheme Svorrent \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath dist-ios/TestDerivedData \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" AD_HOC_CODE_SIGNING_ALLOWED=NO
+          fi
 
       - name: Build Unsigned Sideloadable IPA
         run: bash scripts/build-ipa.sh
 
       - name: Publish Rolling iOS IPA Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          SHA_SHORT="${GITHUB_SHA::7}"
-          NOTES="Unsigned iOS IPA built from main (${SHA_SHORT}). Ready for SideStore, AltStore, Sideloadly, or TrollStore."
-          if gh release view ios-main >/dev/null 2>&1; then
-            gh release upload ios-main dist-ios/Svorrent.ipa --clobber
-            gh release edit ios-main --notes "$NOTES"
+          set -euo pipefail
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          COMMIT_MSG="$(git log -1 --pretty=%s HEAD)"
+          NOTES="Automatic unsigned iOS IPA built from main commit ${SHORT_SHA}: ${COMMIT_MSG}. Ready for SideStore, AltStore, Sideloadly, or TrollStore."
+          git tag -f ios-main "$COMMIT_SHA"
+          git push -f origin refs/tags/ios-main
+          if gh release view ios-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload ios-main dist-ios/Svorrent.ipa --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit ios-main \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --title "iOS Rolling Main Build (${SHORT_SHA})" \
+              --notes "$NOTES"
           else
             gh release create ios-main dist-ios/Svorrent.ipa \
-              --title "Svorrent iOS (Rolling main)" \
-              --notes "$NOTES" \
-              --prerelease
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --verify-tag \
+              --title "iOS Rolling Main Build (${SHORT_SHA})" \
+              --notes "$NOTES"
           fi

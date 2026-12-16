@@ -1,9 +1,14 @@
 package com.svorrent.app
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +27,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Refresh
@@ -100,10 +106,39 @@ fun DevicesScreen(
     var busyKey by remember { mutableStateOf<String?>(null) }
 
     var showLinkDialog by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
     var linkTab by remember { mutableStateOf("show") }
     var pairSession by remember { mutableStateOf<PairingSessionUi?>(null) }
     var pairCodeInput by remember { mutableStateOf("") }
     var pairingBusy by remember { mutableStateOf(false) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showLinkDialog = false
+            showQrScanner = true
+        } else {
+            Toast.makeText(
+                context,
+                "Camera permission denied — you can still paste the pairing code manually",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun openCameraQrScanner() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            showLinkDialog = false
+            showQrScanner = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var castTargetItem by remember { mutableStateOf<Pair<String, MeshMediaItem>?>(null) }
@@ -141,13 +176,20 @@ fun DevicesScreen(
                     fontSize = 12.sp
                 )
                 Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     MeshActionButton(
-                        label = "Link device",
+                        label = "Scan QR",
                         primary = true,
-                        icon = { Icon(Icons.Outlined.QrCode2, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
+                        icon = { Icon(Icons.Outlined.PhotoCamera, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
+                        onClick = { openCameraQrScanner() }
+                    )
+                    MeshActionButton(
+                        label = "My QR / Code",
+                        primary = false,
+                        icon = { Icon(Icons.Outlined.QrCode2, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
                         onClick = {
                             pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
                             linkTab = "show"
@@ -156,13 +198,13 @@ fun DevicesScreen(
                         }
                     )
                     MeshActionButton(
-                        label = "Remote & key",
+                        label = "Remote",
                         primary = false,
                         icon = { Icon(Icons.Outlined.Settings, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
                         onClick = { showSettingsDialog = true }
                     )
                     MeshActionButton(
-                        label = if (state.isSyncing) "Scanning…" else "Scan",
+                        label = if (state.isSyncing) "Syncing…" else "Sync",
                         primary = false,
                         icon = { Icon(Icons.Outlined.Refresh, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
                         onClick = {
@@ -238,13 +280,33 @@ fun DevicesScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Outlined.QrCode2, null, tint = MeshTextMuted, modifier = Modifier.size(26.dp))
+                    Icon(Icons.Outlined.PhotoCamera, null, tint = MeshTextMuted, modifier = Modifier.size(26.dp))
                     Text("No paired devices yet", color = MeshTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        text = "Scan the QR code from Svorrent on your Mac or Windows PC (using your camera or by pasting the SV1- code) to link your devices.",
+                        text = "Tap Scan QR to point your camera at Svorrent on your Mac or Windows PC, or enter a pairing code manually.",
                         color = MeshTextSecondary,
                         fontSize = 12.sp
                     )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MeshActionButton(
+                            label = "Scan QR code",
+                            primary = true,
+                            icon = { Icon(Icons.Outlined.PhotoCamera, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
+                            onClick = { openCameraQrScanner() }
+                        )
+                        MeshActionButton(
+                            label = "Enter code",
+                            primary = false,
+                            icon = { Icon(Icons.Outlined.QrCode2, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
+                            onClick = {
+                                pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
+                                linkTab = "enter"
+                                pairCodeInput = ""
+                                showLinkDialog = true
+                            }
+                        )
+                    }
                 }
             }
         } else {
@@ -577,6 +639,36 @@ fun DevicesScreen(
         }
     }
 
+    if (showQrScanner) {
+        QrScannerDialog(
+            isLinking = pairingBusy,
+            onQrScanned = { rawQr ->
+                if (!pairingBusy) {
+                    pairingBusy = true
+                    scope.launch {
+                        try {
+                            val paired = MeshManager.pairWithCode(rawQr)
+                            Toast.makeText(context, "Linked ${paired.deviceName}", Toast.LENGTH_SHORT).show()
+                            showQrScanner = false
+                        } catch (t: Throwable) {
+                            Toast.makeText(context, t.message ?: "Pairing failed", Toast.LENGTH_LONG).show()
+                        } finally {
+                            pairingBusy = false
+                        }
+                    }
+                }
+            },
+            onSwitchToManual = {
+                showQrScanner = false
+                pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
+                linkTab = "enter"
+                pairCodeInput = ""
+                showLinkDialog = true
+            },
+            onDismiss = { showQrScanner = false }
+        )
+    }
+
     if (showLinkDialog) {
         LinkDeviceDialog(
             linkTab = linkTab,
@@ -585,6 +677,7 @@ fun DevicesScreen(
             pairCodeInput = pairCodeInput,
             onCodeChange = { pairCodeInput = it },
             pairingBusy = pairingBusy,
+            onOpenCamera = { openCameraQrScanner() },
             onCopyCode = { code ->
                 copyToClipboard(context, "Pairing code", code)
             },
@@ -725,6 +818,7 @@ private fun LinkDeviceDialog(
     pairCodeInput: String,
     onCodeChange: (String) -> Unit,
     pairingBusy: Boolean,
+    onOpenCamera: () -> Unit,
     onCopyCode: (String) -> Unit,
     onConnect: () -> Unit,
     onDismiss: () -> Unit
@@ -754,7 +848,16 @@ private fun LinkDeviceDialog(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                MeshActionButton(
+                    label = "Scan QR",
+                    primary = false,
+                    icon = { Icon(Icons.Outlined.PhotoCamera, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
+                    onClick = onOpenCamera
+                )
                 MeshActionButton("Show QR & code", primary = linkTab == "show", onClick = { onTabChange("show") })
                 MeshActionButton("Enter code", primary = linkTab == "enter", onClick = { onTabChange("enter") })
             }

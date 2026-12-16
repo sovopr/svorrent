@@ -301,14 +301,14 @@ export class MeshClient {
   // 1) Nearby LAN / Hotspot / USB discovery + saved LAN addresses (300ms head start)
   // 2) Direct WAN endpoint (Tailscale / port-forwarded / STUN-discovered)
   // 3) End-to-End Encrypted Relay tunnel
-  async resolveBestRoute(deviceId, { forceRefresh = false } = {}) {
+  async resolveBestRoute(deviceId, { forceRefresh = false, forceLocalOnly = false } = {}) {
     const peer = this.identityStore.getPeer(deviceId);
     if (!peer) throw new Error('Device is not paired');
 
     const cached = !forceRefresh ? this.getCachedRoute(deviceId) : null;
     // If cached route is WAN/relay, still check if device just appeared on local LAN!
     const nearby = this.discovery?.getNearbyPeer(deviceId) || null;
-    if (cached && (cached.transport === 'lan' || cached.transport === 'hotspot' || cached.transport === 'usb' || !nearby)) {
+    if (!forceLocalOnly && cached && (cached.transport === 'lan' || cached.transport === 'hotspot' || cached.transport === 'usb' || !nearby)) {
       return cached;
     }
 
@@ -348,11 +348,15 @@ export class MeshClient {
     if (lanCandidates.length > 0) {
       try {
         const lanWin = await Promise.any(
-          lanCandidates.map((c) => pingDirect(c.address, c.transport, 900))
+          lanCandidates.map((c) => pingDirect(c.address, c.transport, forceLocalOnly ? 1500 : 900))
         );
         this.activeRoutes.set(deviceId, lanWin);
         return lanWin;
       } catch {}
+    }
+
+    if (forceLocalOnly) {
+      throw new Error(`Force local failed: "${peer.deviceName}" is not reachable on local Wi-Fi or Hotspot.`);
     }
 
     // Tier 2: Direct P2P UDP Hole-Punched Tunnel (prefer if warm; when cloud relay is active, punch in background to avoid 3.5s stall on Symmetric CGNAT!)
@@ -663,8 +667,8 @@ export class MeshClient {
   }
 
   // Phase 2: Probe real sustained throughput (parallel burst over Cloud/P2P avoids single-RTT underestimation)
-  async probeBandwidth(deviceId, { probeBytes = 512 * 1024 } = {}) {
-    const route = await this.resolveBestRoute(deviceId, { forceRefresh: true });
+  async probeBandwidth(deviceId, { probeBytes = 512 * 1024, forceLocalOnly = false } = {}) {
+    const route = await this.resolveBestRoute(deviceId, { forceRefresh: true, forceLocalOnly });
     const samples = [];
 
     if (route.transport === 'cloud' || route.transport === 'p2p') {

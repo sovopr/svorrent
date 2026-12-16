@@ -596,14 +596,15 @@ export class MeshStreamProxyManager {
     }
   }
 
-  async prepareStream({ deviceId, deviceName, item, quality = 'auto', startTimeSec = 0 }) {
-    const probe = await this.meshClient.probeBandwidth(deviceId);
+  async prepareStream({ deviceId, deviceName, item, quality = 'auto', startTimeSec = 0, forceLocal = false }) {
+    const effectiveQuality = forceLocal ? 'original' : quality;
+    const probe = await this.meshClient.probeBandwidth(deviceId, { forceLocalOnly: forceLocal });
     const plan = computeStreamPlan({
       fileSize: item.size,
       mediaBitrateBps: item.bitrateBps,
       durationSec: item.duration,
       probe,
-      requestedQuality: quality,
+      requestedQuality: effectiveQuality,
       hostSupportsTranscode: Boolean(probe.capabilities?.hlsTranscode),
     });
 

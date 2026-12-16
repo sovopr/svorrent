@@ -286,12 +286,19 @@ final class MeshAwdlTransport: @unchecked Sendable {
         path: String,
         headers: [String: String] = [:],
         body: Data? = nil,
-        timeoutMs: Int = 8000
+        timeoutMs: Int = 8000,
+        allowDirectResolve: Bool = true
     ) throws -> MeshVirtualResponse {
         lock.lock()
-        let endpoint = discovered[deviceId]
+        let cachedEndpoint = discovered[deviceId]
         lock.unlock()
-        guard let ep = endpoint else {
+        let ep: NWEndpoint
+        if let found = cachedEndpoint {
+            ep = found
+        } else if allowDirectResolve && !deviceId.isEmpty {
+            // On-demand Bonjour resolution over awdl0 even before passive NWBrowser discovery finishes
+            ep = NWEndpoint.service(name: deviceId, type: "_svorrent._tcp", domain: "local.", interface: nil)
+        } else {
             throw MeshProtocolError.message("Peer not discovered over Apple P2P (AWDL)")
         }
 
@@ -386,9 +393,10 @@ final class MeshAwdlTransport: @unchecked Sendable {
         onBytesSent: ((Int64, Int64) -> Void)? = nil
     ) -> Bool {
         lock.lock()
-        let endpoint = discovered[deviceId]
+        let cachedEndpoint = discovered[deviceId]
         lock.unlock()
-        guard let ep = endpoint else { return false }
+        guard !deviceId.isEmpty else { return false }
+        let ep = cachedEndpoint ?? NWEndpoint.service(name: deviceId, type: "_svorrent._tcp", domain: "local.", interface: nil)
 
         let conn = NWConnection(to: ep, using: makeP2pTcpParams())
         let doneSem = DispatchSemaphore(value: 0)

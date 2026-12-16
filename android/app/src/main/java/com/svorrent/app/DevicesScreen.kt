@@ -107,6 +107,7 @@ fun DevicesScreen(
 
     var selectedDeviceId by remember { mutableStateOf("all") }
     var selectedQuality by remember { mutableStateOf("auto") }
+    var forceLocalServer by remember { mutableStateOf(false) }
     var busyKey by remember { mutableStateOf<String?>(null) }
 
     var showLinkDialog by remember { mutableStateOf(false) }
@@ -525,12 +526,32 @@ fun DevicesScreen(
         if (peers.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Available media (${mediaRows.size})",
-                        color = MeshTextPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Available media (${mediaRows.size})",
+                            color = MeshTextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(if (forceLocalServer) MeshSurface2 else MeshSurface)
+                                .border(1.dp, if (forceLocalServer) MeshBorderStrong else MeshBorder, RoundedCornerShape(4.dp))
+                                .clickable { forceLocalServer = !forceLocalServer }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                if (forceLocalServer) "Force local: On" else "Force local",
+                                color = if (forceLocalServer) MeshTextPrimary else MeshTextSecondary,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -615,9 +636,9 @@ fun DevicesScreen(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             MeshActionButton(
-                                label = if (isBuffering) "Buffering…" else "Stream",
+                                label = if (isBuffering) (if (forceLocalServer) "Connecting…" else "Buffering…") else (if (forceLocalServer) "Stream local" else "Stream"),
                                 primary = true,
-                                enabled = peer.online && !isBuffering,
+                                enabled = (peer.online || forceLocalServer) && !isBuffering,
                                 icon = { Icon(Icons.Outlined.PlayArrow, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
                                 onClick = {
                                     busyKey = streamKey
@@ -627,7 +648,8 @@ fun DevicesScreen(
                                                 targetDeviceId = peer.deviceId,
                                                 itemId = item.itemId,
                                                 quality = selectedQuality,
-                                                startTimeSec = item.resumePositionSec
+                                                startTimeSec = item.resumePositionSec,
+                                                forceLocal = forceLocalServer
                                             )
                                             onOpenStreamUrl(stream.localUrl, stream.title, stream.subtitlePath, item.resumePositionSec)
                                         } catch (t: Throwable) {

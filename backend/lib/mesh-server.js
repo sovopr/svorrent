@@ -193,6 +193,9 @@ export class MeshPeerServer {
       }
       const mediaResp = this._buildMediaStreamResponse(tokenEntry.itemId, req.headers);
       if (mediaResp.streamFactory) {
+        if (method === 'GET') {
+          console.log(`[mesh:direct] streaming ${tokenEntry.itemId} (${req.headers.range || 'full'}) to ${req.socket?.remoteAddress || 'local'}`);
+        }
         res.writeHead(mediaResp.status, mediaResp.headers);
         if (method === 'HEAD') {
           res.end();
@@ -366,7 +369,7 @@ export class MeshPeerServer {
     const cleanRemoteIp = isP2pRemote ? '' : rawRemote;
     const lanAddresses = Array.isArray(body?.lanAddresses) ? [...body.lanAddresses] : [];
     const callerPort = Number(body?.meshPort || 0);
-    if (cleanRemoteIp && cleanRemoteIp !== 'relay' && cleanRemoteIp !== 'cloud' && callerPort > 0 && callerPort <= 65535) {
+    if (cleanRemoteIp && cleanRemoteIp !== 'relay' && cleanRemoteIp !== 'cloud' && cleanRemoteIp !== '127.0.0.1' && cleanRemoteIp !== '::1' && callerPort > 0 && callerPort <= 65535) {
       lanAddresses.unshift(`${cleanRemoteIp}:${callerPort}`);
     }
 
@@ -559,6 +562,7 @@ export class MeshPeerServer {
       this.directTokens.set(token, { itemId, callerDeviceId, expiresAt });
       const rawName = String(item.fileName || 'video.mkv');
       const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'video.mkv';
+      console.log(`[mesh:direct] minted token for ${safeName} (caller=${callerDeviceId})`);
       return jsonRes(200, {
         ok: true,
         token,

@@ -1674,12 +1674,12 @@ object MeshManager {
         return runOnce(preferWifi = false)
     }
 
-    private fun resolveBestRouteBlocking(targetDeviceId: String, forceRefresh: Boolean = false): PeerRoute {
+    private fun resolveBestRouteBlocking(targetDeviceId: String, forceRefresh: Boolean = false, forceLocalOnly: Boolean = false): PeerRoute {
         val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device is not paired")
         val now = System.currentTimeMillis()
         val cached = if (!forceRefresh) activeRoutes[targetDeviceId]?.takeIf { now - it.verifiedAt < 45_000L } else null
         val nearby = nearbyPeers[targetDeviceId]?.takeIf { now - it.lastSeenAt < 15_000L }
-        if (cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null)) {
+        if (!forceLocalOnly && cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null)) {
             return cached
         }
 
@@ -1708,12 +1708,17 @@ object MeshManager {
         val lanCandidates = LinkedHashMap<String, String>()
         if (nearby != null) lanCandidates[nearby.address] = nearby.transport
         for (a in peer.lanAddresses) lanCandidates.putIfAbsent(a, "lan")
+        val lanTimeout = if (forceLocalOnly) 1500 else 1000
         for ((addr, tr) in lanCandidates) {
-            val r = tryPing(addr, tr, 1000)
+            val r = tryPing(addr, tr, lanTimeout)
             if (r != null) {
                 activeRoutes[targetDeviceId] = r
                 return r
             }
+        }
+
+        if (forceLocalOnly) {
+            throw IllegalStateException("Force local failed: \"${peer.deviceName}\" is not reachable over local Wi-Fi or Hotspot.")
         }
 
         // Tier 2: Direct P2P UDP Hole-Punching (prefer if already punched; avoid 3.5s stall when Cloud E2EE is online!)
@@ -2258,12 +2263,14 @@ object MeshManager {
         targetDeviceId: String,
         itemId: String,
         quality: String = "auto",
-        startTimeSec: Int = 0
+        startTimeSec: Int = 0,
+        forceLocal: Boolean = false
     ): MeshActiveStreamState = withContext(Dispatchers.IO) {
         val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device not paired")
         val item = peer.items.find { it.itemId == itemId } ?: throw IllegalStateException("Media item not found")
 
-        val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true)
+        val effectiveQuality = if (forceLocal) "original" else quality
+        val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true, forceLocalOnly = forceLocal)
         val sessionId = MeshProtocol.randomHex(12)
 
         fun fetchFirstSubtitle(): String? {
@@ -2282,7 +2289,7 @@ object MeshManager {
 
         // Zero-Copy Direct LAN fast-path: mints a 256-bit local stream token so VLC plays
         // directly from the host over LAN/Hotspot at full native bitrate with zero proxy overhead
-        if (route.transport in setOf("lan", "hotspot", "usb") && (quality == "original" || quality == "auto")) {
+        if (route.transport in setOf("lan", "hotspot", "usb") && (forceLocal || effectiveQuality == "original" || effectiveQuality == "auto")) {
             val tokenRes = runCatching {
                 val body = JSONObject().put("itemId", itemId).toString().toByteArray(Charsets.UTF_8)
                 requestPeerBlocking(
@@ -2337,7 +2344,7 @@ object MeshManager {
             mediaBitrateBps = item.bitrateBps,
             durationSec = item.duration,
             probe = probe,
-            requestedQuality = quality
+            requestedQuality = effectiveQuality
         )
 
         val subPath = fetchFirstSubtitle()

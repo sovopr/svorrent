@@ -309,7 +309,7 @@ export class MeshManager {
     return [];
   }
 
-  async startStream({ deviceId, itemId, quality = 'original', launchPlayer = true, startTimeSec = 0 }) {
+  async startStream({ deviceId, itemId, quality = 'auto', launchPlayer = true, startTimeSec = 0, forceLocal = false }) {
     const peer = this.identityStore.getPeer(deviceId);
     if (!peer) throw new Error('Paired device not found');
 
@@ -329,6 +329,7 @@ export class MeshManager {
       item,
       quality,
       startTimeSec: effectiveStart,
+      forceLocal: Boolean(forceLocal),
     });
 
     let player = null;

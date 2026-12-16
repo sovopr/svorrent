@@ -8,6 +8,7 @@ struct DevicesView: View {
 
     @State private var selectedDeviceId = "all"
     @State private var selectedQuality = "auto"
+    @State private var forceLocalServer = false
     @State private var busyKey: String?
 
     @State private var showQrScanner = false
@@ -274,9 +275,33 @@ struct DevicesView: View {
                     // Available media on linked devices
                     if !mesh.peers.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Available media (\(mediaRows.count))")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(SvorrentTheme.textPrimary)
+                            HStack(spacing: 8) {
+                                Text("Available media (\(mediaRows.count))")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(SvorrentTheme.textPrimary)
+                                Spacer()
+                                Button {
+                                    forceLocalServer.toggle()
+                                    if forceLocalServer {
+                                        onToast("Force local ON · Nearby server only, zero cloud fallback")
+                                    } else {
+                                        onToast("Force local OFF · Automatic nearby or remote")
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "wifi")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text(forceLocalServer ? "Force local: On" : "Force local")
+                                            .font(.system(size: 11.5, weight: forceLocalServer ? .semibold : .regular))
+                                    }
+                                    .foregroundColor(forceLocalServer ? SvorrentTheme.textPrimary : SvorrentTheme.textSecondary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(forceLocalServer ? SvorrentTheme.surface2 : SvorrentTheme.surface)
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(forceLocalServer ? SvorrentTheme.borderStrong : SvorrentTheme.border, lineWidth: 1))
+                                    .cornerRadius(4)
+                                }
+                            }
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
                                     ForEach([("auto", "Auto (Native nearby)"), ("original", "Original (Native)"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p")], id: \.0) { id, label in
@@ -327,13 +352,16 @@ struct DevicesView: View {
                                     }
 
                                     HStack(spacing: 8) {
-                                        SvorrentActionButton(title: isBuffering ? "Buffering…" : "Stream", systemImage: "play.fill", primary: true, disabled: !peer.online || isBuffering) {
+                                        SvorrentActionButton(title: isBuffering ? (forceLocalServer ? "Connecting local…" : "Buffering…") : (forceLocalServer ? "Stream local" : "Stream"), systemImage: "play.fill", primary: true, disabled: (!peer.online && !forceLocalServer) || isBuffering) {
                                             busyKey = key
                                             Task {
                                                 do {
-                                                    let stream = try await mesh.prepareStream(targetDeviceId: peer.deviceId, itemId: item.itemId, quality: selectedQuality, startTimeSec: item.resumePositionSec)
+                                                    let stream = try await mesh.prepareStream(targetDeviceId: peer.deviceId, itemId: item.itemId, quality: selectedQuality, startTimeSec: item.resumePositionSec, forceLocal: forceLocalServer)
                                                     let req = StreamPlayRequest(url: stream.localUrl, title: stream.title, startTimeSec: item.resumePositionSec)
                                                     await MainActor.run {
+                                                        let label = SvorrentFormatters.transport(stream.transport, online: true)
+                                                        let qLabel = stream.preset == "original" ? "Original (Native)" : stream.preset
+                                                        onToast("\(label) · \(qLabel)")
                                                         if PlayerLauncher.availableExternalPlayers().isEmpty {
                                                             onPlayStream(req)
                                                         } else {
@@ -341,7 +369,9 @@ struct DevicesView: View {
                                                         }
                                                     }
                                                 } catch {
-                                                    onToast(error.localizedDescription)
+                                                    await MainActor.run {
+                                                        onToast(error.localizedDescription)
+                                                    }
                                                 }
                                                 await MainActor.run { busyKey = nil }
                                             }

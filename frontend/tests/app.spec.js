@@ -30,6 +30,7 @@ test.describe('Svorrent Web End-to-End Application Checks', () => {
     await expect(page.locator('#nav-homepage')).toBeVisible();
     await expect(page.locator('#nav-search')).toBeVisible();
     await expect(page.locator('#nav-downloads')).toBeVisible();
+    await expect(page.locator('#nav-devices')).toBeVisible();
     await expect(page.locator('#nav-networks')).toBeVisible();
     await expect(page.locator('#search-input')).toBeVisible();
 
@@ -45,6 +46,15 @@ test.describe('Svorrent Web End-to-End Application Checks', () => {
     await expect(page).toHaveURL(/.*downloads/);
     await expect(page).toHaveTitle(/Downloads · Svorrent/);
     await expect(page.locator('#open-downloads-folder')).toBeVisible();
+
+    // 4b. Switch to Devices tab and verify QR pairing modal opens cleanly
+    await page.click('#nav-devices');
+    await expect(page).toHaveURL(/.*devices/);
+    await expect(page).toHaveTitle(/Devices · Svorrent/);
+    await expect(page.locator('#btn-link-device')).toBeVisible();
+    await page.click('#btn-link-device');
+    await expect(page.locator('.mesh-qr-svg')).toBeVisible();
+    await page.locator('.modal .btn-icon').click();
 
     // 5. Switch to Networks tab
     await page.click('#nav-networks');

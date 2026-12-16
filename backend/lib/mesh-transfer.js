@@ -84,7 +84,9 @@ export class MeshTransferManager {
         }
         const route = this.meshClient.getCachedRoute?.(record.deviceId)
           || await this.meshClient.resolveBestRoute(record.deviceId);
-        const step = route?.transport === 'p2p' ? P2P_UDP_CHUNK_BYTES : LAN_CHUNK_BYTES;
+        const step = route?.transport === 'cloud'
+          ? 192 * 1024
+          : (route?.transport === 'p2p' ? P2P_UDP_CHUNK_BYTES : LAN_CHUNK_BYTES);
         const end = Math.min(record.totalBytes - 1, offset + step - 1);
         const res = await this.meshClient.fetchRange(record.deviceId, record.itemId, offset, end, {
           signal: record.abortController.signal,

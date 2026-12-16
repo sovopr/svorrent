@@ -71,6 +71,7 @@ export class MeshPeerServer {
     transcoder = null,
     onRemotePlay = null,
     onPeerPaired = null,
+    onP2pSignal = null,
     preferredPort = 51590,
     bindHost = '0.0.0.0',
   }) {
@@ -80,6 +81,7 @@ export class MeshPeerServer {
     this.transcoder = transcoder;
     this.onRemotePlay = onRemotePlay;
     this.onPeerPaired = onPeerPaired;
+    this.onP2pSignal = onP2pSignal;
     this.preferredPort = preferredPort;
     this.bindHost = bindHost;
     this.nonceTracker = new NonceTracker();
@@ -303,7 +305,7 @@ export class MeshPeerServer {
     const cleanRemoteIp = isP2pRemote ? '' : rawRemote;
     const lanAddresses = Array.isArray(body?.lanAddresses) ? [...body.lanAddresses] : [];
     const callerPort = Number(body?.meshPort || 0);
-    if (cleanRemoteIp && cleanRemoteIp !== 'relay' && callerPort > 0 && callerPort <= 65535) {
+    if (cleanRemoteIp && cleanRemoteIp !== 'relay' && cleanRemoteIp !== 'cloud' && callerPort > 0 && callerPort <= 65535) {
       lanAddresses.unshift(`${cleanRemoteIp}:${callerPort}`);
     }
 
@@ -370,6 +372,18 @@ export class MeshPeerServer {
           hwEncoder: transcodeInfo.encoder || null,
           remotePlay: Boolean(this.onRemotePlay),
         },
+      });
+    }
+
+    // 1b. ICE-style simultaneous UDP hole-punch signaling (exchanged over Cloud E2EE TLS)
+    if (method === 'POST' && pathname === '/mesh/p2p/signal') {
+      const reply = await this.onP2pSignal?.({
+        callerDeviceId,
+        publicUdpAddress: String(body?.publicUdpAddress || ''),
+      });
+      return jsonRes(200, {
+        ok: true,
+        publicUdpAddress: reply?.publicUdpAddress || '',
       });
     }
 

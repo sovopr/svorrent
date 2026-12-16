@@ -43,8 +43,10 @@ export function computeStreamPlan({
       targetBitrateKbps: preset.bitrateKbps,
       isLocal,
       transport: probe.transport,
-      concurrency: isLocal ? 2 : 4,
-      chunkSize: fileSize < 2 * 1024 * 1024 ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES,
+      concurrency: probe.transport === 'cloud' ? 3 : (isLocal ? 2 : 4),
+      chunkSize: probe.transport === 'cloud'
+        ? 192 * 1024
+        : ((probe.transport === 'p2p' || fileSize < 2 * 1024 * 1024) ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES),
       prebufferBytes: Math.min(fileSize, isLocal ? 1 * 1024 * 1024 : 4 * 1024 * 1024),
       prebufferSeconds: isLocal ? 2 : 6,
       measuredBitsPerSec: measuredBps,
@@ -115,7 +117,10 @@ export function computeStreamPlan({
   }
 
   const isP2pUdp = probe.transport === 'p2p';
-  const chunkSize = (isP2pUdp || fileSize < 2 * 1024 * 1024) ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES;
+  const isCloud = probe.transport === 'cloud';
+  const chunkSize = isCloud
+    ? 192 * 1024
+    : ((isP2pUdp || fileSize < 2 * 1024 * 1024) ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES);
   const rawPrebuffer = Math.round((movieBps / 8) * bufferSec);
   const maxCushion = Math.min(fileSize, headroomRatio >= 1.15 ? 48 * 1024 * 1024 : 256 * 1024 * 1024);
   const prebufferBytes = Math.min(fileSize, Math.max(Math.min(fileSize, chunkSize), Math.min(maxCushion, rawPrebuffer)));

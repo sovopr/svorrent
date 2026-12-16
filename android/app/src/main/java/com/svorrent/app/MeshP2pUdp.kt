@@ -82,8 +82,9 @@ class MeshP2pUdp(
         }
 
         fun deriveRendezvousHash(namespace: String, secret: String): ByteArray {
-            return MessageDigest.getInstance("SHA-1")
+            return MessageDigest.getInstance("SHA-256")
                 .digest("svorrent-$namespace:v1:$secret".toByteArray(Charsets.UTF_8))
+                .copyOfRange(0, 20)
         }
 
         fun packClearEnvelope(meta: JSONObject, body: ByteArray?): ByteArray {

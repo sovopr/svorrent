@@ -41,7 +41,7 @@ export function deriveTag8(secret) {
 }
 
 export function deriveRendezvousHash(namespace, secret) {
-  return crypto.createHash('sha1').update(`svorrent-${namespace}:v1:${String(secret || '')}`).digest();
+  return crypto.createHash('sha256').update(`svorrent-${namespace}:v1:${String(secret || '')}`).digest().subarray(0, 20);
 }
 
 function packClearEnvelope(meta, bodyBuf) {

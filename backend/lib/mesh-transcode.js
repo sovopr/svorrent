@@ -67,18 +67,24 @@ export class MeshTranscoder {
           break;
         }
       }
+      let hasZscale = false;
+      try {
+        const filtersOut = await runExecFile(this.ffmpegBin, ['-hide_banner', '-filters'], 5000);
+        hasZscale = /\bzscale\b/.test(filtersOut.stdout) && /\btonemap\b/.test(filtersOut.stdout);
+      } catch {}
       return {
         available: true,
         ffmpegBin: this.ffmpegBin,
         encoder: chosen,
         isHardware,
+        hasZscale,
       };
     } catch {
-      return { available: false, ffmpegBin: null, encoder: null, isHardware: false };
+      return { available: false, ffmpegBin: null, encoder: null, isHardware: false, hasZscale: false };
     }
   }
 
-  async probeDuration(filePath, fallbackSize = 0) {
+  async probeMediaInfo(filePath, fallbackSize = 0) {
     let mtime = 0;
     try {
       mtime = fs.statSync(filePath).mtimeMs;
@@ -88,20 +94,37 @@ export class MeshTranscoder {
       return this._durationCache.get(cacheKey);
     }
 
+    let duration = estimateDuration(fallbackSize);
+    let isHdr = false;
     try {
       const { stdout } = await runExecFile(
         this.ffprobeBin,
-        ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
+        [
+          '-v', 'error',
+          '-show_entries', 'format=duration:stream=color_transfer,color_primaries,pix_fmt',
+          '-select_streams', 'v:0',
+          '-of', 'json',
+          filePath,
+        ],
         6000
       );
-      const parsed = parseFloat(stdout.trim());
-      if (Number.isFinite(parsed) && parsed > 0.5) {
-        this._durationCache.set(cacheKey, parsed);
-        return parsed;
-      }
+      const parsed = JSON.parse(stdout || '{}');
+      const dur = parseFloat(parsed?.format?.duration);
+      if (Number.isFinite(dur) && dur > 0.5) duration = dur;
+      const vStream = Array.isArray(parsed?.streams) ? parsed.streams[0] : null;
+      const trc = String(vStream?.color_transfer || '').toLowerCase();
+      const prim = String(vStream?.color_primaries || '').toLowerCase();
+      isHdr = trc === 'smpte2084' || trc === 'arib-std-b67' || prim === 'bt2020';
     } catch {}
 
-    return estimateDuration(fallbackSize);
+    const info = { duration, isHdr };
+    this._durationCache.set(cacheKey, info);
+    return info;
+  }
+
+  async probeDuration(filePath, fallbackSize = 0) {
+    const info = await this.probeMediaInfo(filePath, fallbackSize);
+    return info.duration;
   }
 
   async buildVodPlaylist(item, { preset = '720p', maxBitrateKbps } = {}) {
@@ -141,8 +164,9 @@ export class MeshTranscoder {
     if (!caps.available) throw new Error('ffmpeg is not installed on host device');
 
     const presetSpec = QUALITY_PRESETS[preset] || QUALITY_PRESETS['720p'];
-    const targetKbps = Math.max(600, Math.min(presetSpec.bitrateKbps || 4000, Number(maxBitrateKbps) || presetSpec.bitrateKbps || 4000));
+    const targetKbps = Math.max(1400, Math.min(presetSpec.bitrateKbps || 4500, Number(maxBitrateKbps) || presetSpec.bitrateKbps || 4500));
     const maxHeight = presetSpec.maxHeight || 720;
+    const mediaInfo = await this.probeMediaInfo(item.filePath, item.size);
 
     const cacheKey = `${item.itemId}:${preset}:${targetKbps}:${segIndex}`;
     if (this._segmentCache.has(cacheKey)) {
@@ -162,9 +186,10 @@ export class MeshTranscoder {
           encoder: caps.encoder,
           maxHeight,
           targetKbps,
+          toneMapHdr: Boolean(mediaInfo.isHdr && caps.hasZscale),
         });
       } catch (err) {
-        // Automatic software fallback if a hardware encoder rejects an exotic source format
+        // Automatic software fallback if a hardware encoder or tone-map filter rejects an exotic source format
         if (caps.encoder && caps.encoder !== 'libx264') {
           buf = await this._transcodeSegment(item.filePath, {
             startSec,
@@ -172,6 +197,7 @@ export class MeshTranscoder {
             encoder: 'libx264',
             maxHeight,
             targetKbps,
+            toneMapHdr: false,
           });
         } else {
           throw err;
@@ -192,13 +218,46 @@ export class MeshTranscoder {
     return task;
   }
 
-  _transcodeSegment(filePath, { startSec, durationSec, encoder, maxHeight, targetKbps }) {
+  _transcodeSegment(filePath, { startSec, durationSec, encoder, maxHeight, targetKbps, toneMapHdr = false }) {
     return new Promise((resolve, reject) => {
+      const crf = maxHeight >= 1080 ? '20' : (maxHeight >= 720 ? '21' : '22');
       const videoArgs = encoder === 'h264_videotoolbox'
-        ? ['-c:v', 'h264_videotoolbox', '-b:v', `${targetKbps}k`, '-maxrate', `${Math.round(targetKbps * 1.2)}k`, '-bufsize', `${targetKbps * 2}k`, '-allow_sw', '1']
+        ? [
+            '-c:v', 'h264_videotoolbox',
+            '-profile:v', 'high',
+            '-level', '4.1',
+            '-coder', 'cabac',
+            '-spatial_aq', '1',
+            '-b:v', `${targetKbps}k`,
+            '-maxrate', `${Math.round(targetKbps * 1.35)}k`,
+            '-bufsize', `${Math.round(targetKbps * 2.5)}k`,
+            '-allow_sw', '1',
+          ]
         : encoder === 'h264_nvenc'
-          ? ['-c:v', 'h264_nvenc', '-preset', 'p3', '-b:v', `${targetKbps}k`, '-maxrate', `${Math.round(targetKbps * 1.2)}k`, '-bufsize', `${targetKbps * 2}k`]
-          : ['-c:v', 'libx264', '-preset', 'veryfast', '-b:v', `${targetKbps}k`, '-maxrate', `${Math.round(targetKbps * 1.2)}k`, '-bufsize', `${targetKbps * 2}k`];
+          ? [
+              '-c:v', 'h264_nvenc',
+              '-preset', 'p4',
+              '-profile:v', 'high',
+              '-level', '4.1',
+              '-rc', 'vbr',
+              '-cq', crf,
+              '-b:v', `${targetKbps}k`,
+              '-maxrate', `${Math.round(targetKbps * 1.35)}k`,
+              '-bufsize', `${Math.round(targetKbps * 2.5)}k`,
+            ]
+          : [
+              '-c:v', 'libx264',
+              '-preset', 'veryfast',
+              '-profile:v', 'high',
+              '-level', '4.1',
+              '-crf', crf,
+              '-maxrate', `${Math.round(targetKbps * 1.25)}k`,
+              '-bufsize', `${Math.round(targetKbps * 2.2)}k`,
+            ];
+
+      const vfChain = toneMapHdr
+        ? `scale=-2:'min(ih,${maxHeight})':flags=lanczos,zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p`
+        : `scale=-2:'min(ih,${maxHeight})':flags=lanczos`;
 
       const args = [
         '-hide_banner',
@@ -206,13 +265,13 @@ export class MeshTranscoder {
         '-ss', String(startSec),
         '-i', filePath,
         '-t', String(durationSec),
-        '-vf', `scale=-2:'min(ih,${maxHeight})'`,
+        '-vf', vfChain,
         '-pix_fmt', 'yuv420p',
         ...videoArgs,
         '-g', '48',
         '-c:a', 'aac',
         '-ac', '2',
-        '-b:a', '128k',
+        '-b:a', '192k',
         '-output_ts_offset', String(startSec),
         '-muxdelay', '0',
         '-f', 'mpegts',

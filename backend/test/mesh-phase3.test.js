@@ -240,3 +240,171 @@ test('Phase 3: Real hardware/software HLS VOD transcode + VLC proxy playlist/seg
     fs.rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('Remote download endpoint queues valid magnets from paired peers and rejects invalid input', async () => {
+  const dirA = makeTempDir('svorrent-remdl-a-');
+  const dirB = makeTempDir('svorrent-remdl-b-');
+  const dlA = path.join(dirA, 'dl');
+  const dlB = path.join(dirB, 'dl');
+  fs.mkdirSync(dlA, { recursive: true });
+  fs.mkdirSync(dlB, { recursive: true });
+
+  const queued = [];
+  const managerA = new MeshManager({
+    dataDir: dirA,
+    downloadDir: dlA,
+    getFolderScanner: () => new FolderScanner(dlA, () => ({ torrents: [] }), () => ({})),
+    getActiveTorrents: () => [],
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+    onRemoteDownload: async ({ callerDeviceId, magnet, title }) => {
+      queued.push({ callerDeviceId, magnet, title });
+      return { queued: true, infoHash: '0123456789abcdef0123456789abcdef01234567', name: title || 'Queued' };
+    },
+  });
+  const managerB = new MeshManager({
+    dataDir: dirB,
+    downloadDir: dlB,
+    getFolderScanner: () => new FolderScanner(dlB, () => ({ torrents: [] }), () => ({})),
+    getActiveTorrents: () => [],
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+  });
+
+  try {
+    const portA = await managerA.start();
+    await managerB.start();
+    const pairSession = managerA.identityStore.createPairingSession(portA, { extraAddresses: [`127.0.0.1:${portA}`] });
+    await managerB.pairWithCode(pairSession.code);
+
+    const sampleMagnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample+Movie';
+    const okRes = await managerB.meshClient.requestPeer(managerA.identityStore.state.deviceId, {
+      method: 'POST',
+      path: '/mesh/remote/download',
+      body: { magnet: sampleMagnet, title: 'Sample Movie' },
+      timeoutMs: 8000,
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = JSON.parse(okRes.body.toString('utf8'));
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.queued, true);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].magnet, sampleMagnet);
+    assert.equal(queued[0].callerDeviceId, managerB.identityStore.state.deviceId);
+
+    const badRes = await managerB.meshClient.requestPeer(managerA.identityStore.state.deviceId, {
+      method: 'POST',
+      path: '/mesh/remote/download',
+      body: { magnet: 'https://example.com/not-a-magnet' },
+      timeoutMs: 8000,
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(queued.length, 1);
+  } finally {
+    await managerA.stop();
+    await managerB.stop();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('Zero-copy direct LAN/AWDL stream tokens mint safely, serve exact byte ranges, and reject invalid tokens', async () => {
+  const dirA = makeTempDir('svorrent-direct-a-');
+  const dirB = makeTempDir('svorrent-direct-b-');
+  const dlA = path.join(dirA, 'dl');
+  const dlB = path.join(dirB, 'dl');
+  fs.mkdirSync(dlA, { recursive: true });
+  fs.mkdirSync(dlB, { recursive: true });
+
+  const mediaFile = path.join(dlA, 'Remux.Sample.2160p.mkv');
+  const payload = Buffer.alloc(512 * 1024);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 7) & 0xff;
+  fs.writeFileSync(mediaFile, payload);
+
+  const mockArchive = { getAll: () => [], findMatchForDiskItem: () => null };
+  const managerA = new MeshManager({
+    dataDir: dirA,
+    downloadDir: dlA,
+    getClient: () => ({ torrents: [] }),
+    getFolderScanner: () => new FolderScanner(dlA, () => ({ torrents: [] }), () => mockArchive),
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+  });
+  const managerB = new MeshManager({
+    dataDir: dirB,
+    downloadDir: dlB,
+    getClient: () => ({ torrents: [] }),
+    getFolderScanner: () => new FolderScanner(dlB, () => ({ torrents: [] }), () => mockArchive),
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+  });
+
+  try {
+    const portA = await managerA.start();
+    await managerB.start();
+    const pairSession = managerA.identityStore.createPairingSession(portA, { extraAddresses: [`127.0.0.1:${portA}`] });
+    await managerB.pairWithCode(pairSession.code);
+
+    const synced = await managerB.syncPeer(managerA.identityStore.state.deviceId);
+    assert.equal(synced.items.length, 1);
+    const item = synced.items[0];
+
+    // Ping should advertise directToken capability
+    const pingRes = await managerB.meshClient.requestPeer(managerA.identityStore.state.deviceId, {
+      method: 'GET',
+      path: '/mesh/ping',
+      timeoutMs: 5000,
+    });
+    assert.equal(pingRes.status, 200);
+    assert.equal(JSON.parse(pingRes.body.toString('utf8')).capabilities.directToken, true);
+
+    // Mint a direct LAN/AWDL token for the real file
+    const mintRes = await managerB.meshClient.requestPeer(managerA.identityStore.state.deviceId, {
+      method: 'POST',
+      path: '/mesh/direct/token',
+      body: { itemId: item.itemId },
+      timeoutMs: 5000,
+    });
+    assert.equal(mintRes.status, 200);
+    const minted = JSON.parse(mintRes.body.toString('utf8'));
+    assert.equal(minted.ok, true);
+    assert.match(minted.token, /^[a-f0-9]{64}$/);
+    assert.ok(minted.path.startsWith(`/mesh/direct/${minted.token}/`));
+
+    // Native VLC-style HEAD + byte-range GET without HMAC headers (using the 256-bit local token)
+    const directUrl = `http://127.0.0.1:${portA}${minted.path}`;
+    const headRes = await fetch(directUrl, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal(Number(headRes.headers.get('content-length')), payload.length);
+
+    const rangeRes = await fetch(directUrl, { headers: { Range: 'bytes=65536-196607' } });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('content-range'), `bytes 65536-196607/${payload.length}`);
+    const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+    assert.deepEqual(rangeBuf, payload.subarray(65536, 196608));
+
+    // Invalid token must be rejected with 403
+    const badTokenUrl = `http://127.0.0.1:${portA}/mesh/direct/${'a'.repeat(64)}/Remux.Sample.2160p.mkv`;
+    const badRes = await fetch(badTokenUrl);
+    assert.equal(badRes.status, 403);
+
+    // Unknown itemId must return 404
+    const missingRes = await managerB.meshClient.requestPeer(managerA.identityStore.state.deviceId, {
+      method: 'POST',
+      path: '/mesh/direct/token',
+      body: { itemId: 'nonexistent_item_12345' },
+      timeoutMs: 5000,
+    });
+    assert.equal(missingRes.status, 404);
+  } finally {
+    await managerA.stop();
+    await managerB.stop();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});

@@ -90,7 +90,7 @@ test('Phase 2: Intelligent bufferless WAN stream planner adapts to LAN, fast WAN
   assert.equal(fastWan.concurrency, 6);
   assert.ok(fastWan.prebufferBytes >= 10 * 1024 * 1024);
 
-  // 3. Slow WAN upload vs 4K Remux + Auto + host has ffmpeg -> Auto-fits to HLS transcode safely under upload ceiling
+  // 3. Moderate WAN upload (8 Mbps) vs 4K Remux + Auto -> Auto-fits cleanly to 1080p High-Profile HLS
   const slowWanAuto = computeStreamPlan({
     fileSize: 60 * 1024 * 1024 * 1024,
     mediaBitrateBps: 65_000_000,
@@ -100,8 +100,21 @@ test('Phase 2: Intelligent bufferless WAN stream planner adapts to LAN, fast WAN
     hostSupportsTranscode: true,
   });
   assert.equal(slowWanAuto.mode, 'hls-transcode');
-  assert.equal(slowWanAuto.preset, '720p');
-  assert.ok(slowWanAuto.targetBitrateKbps <= 5500);
+  assert.equal(slowWanAuto.preset, '1080p');
+  assert.ok(slowWanAuto.targetBitrateKbps >= 5000 && slowWanAuto.targetBitrateKbps <= 8000);
+
+  // 3b. Slower Cloud link (3 Mbps) vs 4K Remux -> Auto-fits to crisp 720p instead of blurry 480p
+  const cloudMidAuto = computeStreamPlan({
+    fileSize: 40 * 1024 * 1024 * 1024,
+    mediaBitrateBps: 45_000_000,
+    durationSec: 7200,
+    probe: { transport: 'cloud', bitsPerSec: 3_000_000, rttMs: 160, jitterRatio: 0.1 },
+    requestedQuality: 'auto',
+    hostSupportsTranscode: true,
+  });
+  assert.equal(cloudMidAuto.mode, 'hls-transcode');
+  assert.equal(cloudMidAuto.preset, '720p');
+  assert.ok(cloudMidAuto.targetBitrateKbps >= 1600 && cloudMidAuto.targetBitrateKbps <= 2400);
 
   // 4. Slow WAN + explicit Original -> direct-buffered with larger pre-buffer cushion
   const slowWanOriginal = computeStreamPlan({

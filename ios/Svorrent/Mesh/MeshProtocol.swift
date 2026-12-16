@@ -168,6 +168,7 @@ struct MeshLocalDeviceState {
     var remoteEndpoint: String = ""
     var relayConnected: Bool = false
     var cloudRelayConnected: Bool = false
+    var awdlReady: Bool = false
     var localItems: [MeshMediaItem] = []
 }
 
@@ -533,7 +534,7 @@ enum MeshProtocol {
         probe: MeshBandwidthProbe,
         requestedQuality: String = "auto"
     ) -> MeshStreamPlan {
-        let isLocal = ["lan", "hotspot", "usb"].contains(probe.transport)
+        let isLocal = ["awdl", "lan", "hotspot", "usb"].contains(probe.transport)
         let measured = max(64_000, probe.bitsPerSec)
         let movieBps = max(250_000, mediaBitrateBps)
         let dur = max(10, durationSec)
@@ -541,23 +542,25 @@ enum MeshProtocol {
         let presetKbps: Int
         switch requestedQuality {
         case "1080p": presetKbps = 8000
-        case "720p": presetKbps = 4000
-        case "480p": presetKbps = 1800
+        case "720p": presetKbps = 4500
+        case "480p": presetKbps = 2200
         default: presetKbps = 0
         }
 
         if presetKbps > 0 {
+            let cloudLimit: Int = requestedQuality == "1080p" ? 4200 : (requestedQuality == "720p" ? 2400 : 1400)
+            let cappedKbps = probe.transport == "cloud" ? min(presetKbps, cloudLimit) : presetKbps
             let chunkSize: Int = probe.transport == "cloud" ? 192 * 1024 : (probe.transport == "p2p" || fileSize < 2 * 1024 * 1024 ? 256 * 1024 : 1024 * 1024)
             return MeshStreamPlan(
                 mode: probe.hostSupportsTranscode ? "hls-transcode" : "direct-buffered",
                 preset: requestedQuality,
-                targetBitrateKbps: presetKbps,
+                targetBitrateKbps: cappedKbps,
                 isLocal: isLocal,
                 transport: probe.transport,
                 concurrency: probe.transport == "cloud" ? 3 : (isLocal ? 2 : 4),
                 chunkSize: chunkSize,
                 prebufferBytes: min(fileSize, isLocal ? 1024 * 1024 : 4 * 1024 * 1024),
-                prebufferSeconds: isLocal ? 2 : 6,
+                prebufferSeconds: isLocal ? 2 : 16,
                 recommendation: probe.hostSupportsTranscode ? "Transcoding to \(requestedQuality) HLS" : "Buffered original stream"
             )
         }
@@ -581,9 +584,13 @@ enum MeshProtocol {
 
         let headroom = Double(measured) / Double(movieBps)
         if requestedQuality == "auto" && headroom < 1.15 && probe.hostSupportsTranscode {
-            let safeKbps = max(1000, Int((Double(measured) * 0.68) / 1000.0))
-            let chosen: String = safeKbps >= 7500 ? "1080p" : (safeKbps >= 3500 ? "720p" : "480p")
-            let cap: Int = chosen == "1080p" ? 8000 : (chosen == "720p" ? 4000 : 1800)
+            // Keep target encoding bitrate strictly <= 65% of measured sustained throughput so the
+            // player buffer monotonically grows and deterministically cannot underrun over WAN/Cloud
+            let safeKbps = max(900, Int((Double(measured) * 0.65) / 1000.0))
+            let chosen: String = safeKbps >= 3200 ? "1080p" : (safeKbps >= 1600 ? "720p" : "480p")
+            let rawCap: Int = chosen == "1080p" ? 8000 : (chosen == "720p" ? 4500 : 2200)
+            let cloudCap: Int = chosen == "1080p" ? 4200 : (chosen == "720p" ? 2400 : 1400)
+            let cap: Int = probe.transport == "cloud" ? min(rawCap, cloudCap) : rawCap
             return MeshStreamPlan(
                 mode: "hls-transcode",
                 preset: chosen,
@@ -592,23 +599,23 @@ enum MeshProtocol {
                 transport: probe.transport,
                 concurrency: probe.transport == "cloud" ? 3 : 4,
                 chunkSize: probe.transport == "cloud" ? 192 * 1024 : (probe.transport == "p2p" ? 256 * 1024 : 1024 * 1024),
-                prebufferBytes: min(fileSize, 4 * 1024 * 1024),
-                prebufferSeconds: 8,
-                recommendation: "Auto-fitted to \(chosen) HLS for bufferless remote playback"
+                prebufferBytes: min(fileSize, 6 * 1024 * 1024),
+                prebufferSeconds: 16,
+                recommendation: "Auto-fitted to \(chosen) lag-free HLS (\(min(cap, safeKbps)) kbps)"
             )
         }
 
         let bufferSec: Int
-        if headroom >= 1.15 {
+        if headroom >= 1.05 {
             bufferSec = min(28, max(10, Int((10.0 + Double(probe.rttMs) / 25.0 + probe.jitterRatio * 16.0).rounded())))
         } else {
             let deficit = max(0.05, 1.0 - (Double(measured) / Double(movieBps)) * 0.9)
             bufferSec = min(max(20, Int((Double(dur) * 0.45).rounded())), max(20, Int((Double(dur) * deficit).rounded())))
         }
 
-        let chunkSize: Int = probe.transport == "cloud" ? 192 * 1024 : (probe.transport == "p2p" || fileSize < 2 * 1024 * 1024 ? 256 * 1024 : 1024 * 1024)
+        let chunkSize: Int = probe.transport == "cloud" ? 512 * 1024 : (probe.transport == "p2p" ? 512 * 1024 : (fileSize < 2 * 1024 * 1024 ? 256 * 1024 : 1024 * 1024))
         let rawPrebuf = Int64(((Double(movieBps) / 8.0) * Double(bufferSec)).rounded())
-        let maxCushion = min(fileSize, headroom >= 1.15 ? 48 * 1024 * 1024 : 256 * 1024 * 1024)
+        let maxCushion = min(fileSize, headroom >= 1.05 ? 48 * 1024 * 1024 : 256 * 1024 * 1024)
         let prebuf = min(fileSize, max(min(fileSize, Int64(chunkSize)), min(maxCushion, rawPrebuf)))
         let waitSec = max(1, Int(ceil((Double(prebuf) * 8.0) / Double(measured))))
 
@@ -618,11 +625,11 @@ enum MeshProtocol {
             targetBitrateKbps: 0,
             isLocal: false,
             transport: probe.transport,
-            concurrency: probe.transport == "cloud" ? 3 : (probe.rttMs > 40 ? 6 : 4),
+            concurrency: probe.transport == "cloud" ? 4 : (probe.rttMs > 40 ? 6 : 4),
             chunkSize: chunkSize,
             prebufferBytes: prebuf,
             prebufferSeconds: waitSec,
-            recommendation: "Pre-buffering ~\(waitSec)s ahead for bufferless remote playback"
+            recommendation: "Native original quality · parallel buffering over \(probe.transport.uppercased())"
         )
     }
 

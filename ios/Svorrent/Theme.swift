@@ -64,6 +64,7 @@ enum SvorrentFormatters {
     static func transport(_ raw: String, online: Bool) -> String {
         if !online || raw == "offline" { return "Offline" }
         switch raw {
+        case "awdl": return "Nearby · AirDrop P2P"
         case "lan": return "Nearby · Wi-Fi"
         case "hotspot": return "Nearby · Hotspot"
         case "usb": return "Nearby · USB"

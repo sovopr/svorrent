@@ -8,6 +8,7 @@ struct DevicesView: View {
 
     @State private var selectedDeviceId = "all"
     @State private var selectedQuality = "auto"
+    @State private var forceLocalServer = false
     @State private var busyKey: String?
 
     @State private var showQrScanner = false
@@ -17,6 +18,7 @@ struct DevicesView: View {
     @State private var pairCodeInput = ""
     @State private var pairingBusy = false
     @State private var scannerError: String?
+    @State private var scannerLinkedName: String?
 
     @State private var showSettingsSheet = false
     @State private var castTarget: (String, MeshMediaItem)?
@@ -48,6 +50,7 @@ struct DevicesView: View {
                             HStack(spacing: 8) {
                                 SvorrentActionButton(title: "Scan QR", systemImage: "camera", primary: true) {
                                     scannerError = nil
+                                    scannerLinkedName = nil
                                     showQrScanner = true
                                 }
                                 SvorrentActionButton(title: "My QR / Code", systemImage: "qrcode") {
@@ -89,6 +92,9 @@ struct DevicesView: View {
                                     SvorrentChip(text: firstLan)
                                 } else {
                                     SvorrentChip(text: "Mobile data")
+                                }
+                                if mesh.local.awdlReady {
+                                    SvorrentChip(text: "AirDrop P2P ready")
                                 }
                                 if mesh.local.cloudRelayConnected {
                                     SvorrentChip(text: "Cloud E2EE ready")
@@ -203,7 +209,10 @@ struct DevicesView: View {
                                         .font(.system(size: 12.5))
                                         .foregroundColor(SvorrentTheme.textPrimary)
                                         .lineLimit(1)
-                                    Text("\(s.deviceName) · \(s.transport.uppercased()) · \(s.preset) · \(SvorrentFormatters.bytes(s.bufferAheadBytes)) buffered")
+                                    let streamMetric = s.mode == "direct-lan" && s.bufferAheadBytes == 0
+                                        ? "Direct zero-copy"
+                                        : "\(SvorrentFormatters.bytes(s.bufferAheadBytes)) buffered"
+                                    Text("\(s.deviceName) · \(s.transport.uppercased()) · \(s.preset) · \(streamMetric)")
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundColor(SvorrentTheme.textMuted)
                                 }
@@ -266,12 +275,36 @@ struct DevicesView: View {
                     // Available media on linked devices
                     if !mesh.peers.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Available media (\(mediaRows.count))")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(SvorrentTheme.textPrimary)
+                            HStack(spacing: 8) {
+                                Text("Available media (\(mediaRows.count))")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(SvorrentTheme.textPrimary)
+                                Spacer()
+                                Button {
+                                    forceLocalServer.toggle()
+                                    if forceLocalServer {
+                                        onToast("Force local ON · Nearby server only, zero cloud fallback")
+                                    } else {
+                                        onToast("Force local OFF · Automatic nearby or remote")
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "wifi")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text(forceLocalServer ? "Force local: On" : "Force local")
+                                            .font(.system(size: 11.5, weight: forceLocalServer ? .semibold : .regular))
+                                    }
+                                    .foregroundColor(forceLocalServer ? SvorrentTheme.textPrimary : SvorrentTheme.textSecondary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(forceLocalServer ? SvorrentTheme.surface2 : SvorrentTheme.surface)
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(forceLocalServer ? SvorrentTheme.borderStrong : SvorrentTheme.border, lineWidth: 1))
+                                    .cornerRadius(4)
+                                }
+                            }
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    ForEach([("auto", "Auto"), ("original", "Original"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p")], id: \.0) { id, label in
+                                    ForEach([("auto", "Auto (Native nearby)"), ("original", "Original (Native)"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p")], id: \.0) { id, label in
                                         let active = selectedQuality == id
                                         Button(label) { selectedQuality = id }
                                             .font(.system(size: 11.5, weight: active ? .semibold : .regular))
@@ -319,13 +352,16 @@ struct DevicesView: View {
                                     }
 
                                     HStack(spacing: 8) {
-                                        SvorrentActionButton(title: isBuffering ? "Buffering…" : "Stream", systemImage: "play.fill", primary: true, disabled: !peer.online || isBuffering) {
+                                        SvorrentActionButton(title: isBuffering ? (forceLocalServer ? "Connecting local…" : "Buffering…") : (forceLocalServer ? "Stream local" : "Stream"), systemImage: "play.fill", primary: true, disabled: (!peer.online && !forceLocalServer) || isBuffering) {
                                             busyKey = key
                                             Task {
                                                 do {
-                                                    let stream = try await mesh.prepareStream(targetDeviceId: peer.deviceId, itemId: item.itemId, quality: selectedQuality, startTimeSec: item.resumePositionSec)
+                                                    let stream = try await mesh.prepareStream(targetDeviceId: peer.deviceId, itemId: item.itemId, quality: selectedQuality, startTimeSec: item.resumePositionSec, forceLocal: forceLocalServer)
                                                     let req = StreamPlayRequest(url: stream.localUrl, title: stream.title, startTimeSec: item.resumePositionSec)
                                                     await MainActor.run {
+                                                        let label = SvorrentFormatters.transport(stream.transport, online: true)
+                                                        let qLabel = stream.preset == "original" ? "Original (Native)" : stream.preset
+                                                        onToast("\(label) · \(qLabel)")
                                                         if PlayerLauncher.availableExternalPlayers().isEmpty {
                                                             onPlayStream(req)
                                                         } else {
@@ -333,7 +369,9 @@ struct DevicesView: View {
                                                         }
                                                     }
                                                 } catch {
-                                                    onToast(error.localizedDescription)
+                                                    await MainActor.run {
+                                                        onToast(error.localizedDescription)
+                                                    }
                                                 }
                                                 await MainActor.run { busyKey = nil }
                                             }
@@ -368,27 +406,38 @@ struct DevicesView: View {
             if showQrScanner {
                 QrScannerOverlayView(
                     isLinking: pairingBusy,
+                    linkedDeviceName: scannerLinkedName,
                     errorMessage: scannerError,
                     onClearError: { scannerError = nil },
                     onQrScanned: { raw in
                         guard !pairingBusy else { return }
                         scannerError = nil
+                        scannerLinkedName = nil
                         pairingBusy = true
                         Task {
                             do {
                                 let paired = try await mesh.pairWithCode(raw)
                                 await MainActor.run {
+                                    scannerLinkedName = paired.deviceName
                                     onToast("Linked \(paired.deviceName)")
+                                }
+                                try? await Task.sleep(nanoseconds: 650_000_000)
+                                await MainActor.run {
                                     showQrScanner = false
+                                    scannerLinkedName = nil
                                 }
                             } catch {
-                                await MainActor.run { scannerError = error.localizedDescription }
+                                await MainActor.run {
+                                    scannerLinkedName = nil
+                                    scannerError = error.localizedDescription
+                                }
                             }
                             await MainActor.run { pairingBusy = false }
                         }
                     },
                     onSwitchToManual: {
                         scannerError = nil
+                        scannerLinkedName = nil
                         showQrScanner = false
                         pairSession = mesh.createPairingSession()
                         linkTab = "enter"
@@ -397,6 +446,7 @@ struct DevicesView: View {
                     },
                     onDismiss: {
                         scannerError = nil
+                        scannerLinkedName = nil
                         showQrScanner = false
                     }
                 )

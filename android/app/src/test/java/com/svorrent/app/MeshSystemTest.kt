@@ -163,7 +163,17 @@ class MeshSystemTest {
             requestedQuality = "auto"
         )
         assertEquals("hls-transcode", slowWanAuto.mode)
-        assertEquals("720p", slowWanAuto.preset)
+        assertEquals("1080p", slowWanAuto.preset)
+
+        val midCloudAuto = MeshProtocol.computeStreamPlan(
+            fileSize = 40L * 1024 * 1024 * 1024,
+            mediaBitrateBps = 45_000_000L,
+            durationSec = 7200,
+            probe = MeshBandwidthProbe("cloud", 160, 3_000_000L, 0.1, true),
+            requestedQuality = "auto"
+        )
+        assertEquals("hls-transcode", midCloudAuto.mode)
+        assertEquals("720p", midCloudAuto.preset)
 
         val fastWan = MeshProtocol.computeStreamPlan(
             fileSize = 8L * 1024 * 1024 * 1024,

@@ -2065,6 +2065,7 @@ app.post('/api/mesh/stream/start', async (req, res) => {
       quality: req.body?.quality || 'auto',
       launchPlayer: req.body?.launchPlayer !== false,
       startTimeSec: Number(req.body?.startTimeSec) || 0,
+      forceLocal: Boolean(req.body?.forceLocal),
     });
     res.json({ success: true, stream });
   } catch (err) {

@@ -198,7 +198,59 @@ final class MeshSystemTests: XCTestCase {
             requestedQuality: "auto"
         )
         XCTAssertEqual(cloudPlan.mode, "hls-transcode")
-        XCTAssertEqual(cloudPlan.preset, "720p")
+        XCTAssertEqual(cloudPlan.preset, "1080p")
+        XCTAssertTrue(cloudPlan.targetBitrateKbps >= 3200 && cloudPlan.targetBitrateKbps <= 4200)
         XCTAssertEqual(cloudPlan.chunkSize, 192 * 1024)
+
+        let cloudMidPlan = MeshProtocol.computeStreamPlan(
+            fileSize: 40 * 1024 * 1024 * 1024,
+            mediaBitrateBps: 45_000_000,
+            durationSec: 7200,
+            probe: MeshBandwidthProbe(transport: "cloud", rttMs: 160, bitsPerSec: 3_000_000, jitterRatio: 0.1, hostSupportsTranscode: true),
+            requestedQuality: "auto"
+        )
+        XCTAssertEqual(cloudMidPlan.mode, "hls-transcode")
+        XCTAssertEqual(cloudMidPlan.preset, "720p")
+        XCTAssertTrue(cloudMidPlan.targetBitrateKbps >= 1600 && cloudMidPlan.targetBitrateKbps <= 2400)
+
+        let nativeRemuxPlan = MeshProtocol.computeStreamPlan(
+            fileSize: 60 * 1024 * 1024 * 1024,
+            mediaBitrateBps: 55_000_000,
+            durationSec: 10200,
+            probe: MeshBandwidthProbe(transport: "cloud", rttMs: 160, bitsPerSec: 8_000_000, jitterRatio: 0.1, hostSupportsTranscode: true),
+            requestedQuality: "original"
+        )
+        XCTAssertEqual(nativeRemuxPlan.mode, "direct-buffered")
+        XCTAssertEqual(nativeRemuxPlan.preset, "original")
+        XCTAssertEqual(nativeRemuxPlan.chunkSize, 512 * 1024)
+        XCTAssertEqual(nativeRemuxPlan.concurrency, 4)
+
+        let awdlPlan = MeshProtocol.computeStreamPlan(
+            fileSize: 60 * 1024 * 1024 * 1024,
+            mediaBitrateBps: 55_000_000,
+            durationSec: 10200,
+            probe: MeshBandwidthProbe(transport: "awdl", rttMs: 3, bitsPerSec: 300_000_000, jitterRatio: 0.02, hostSupportsTranscode: true),
+            requestedQuality: "auto"
+        )
+        XCTAssertTrue(awdlPlan.isLocal)
+        XCTAssertEqual(awdlPlan.mode, "direct-lan")
+        XCTAssertEqual(awdlPlan.preset, "original")
+
+        let appleRaw = "https://is1-ssl.mzstatic.com/image/thumb/Video211/v4/8e/6a/6c/2000x3000_IPlayRocky.jpg/115x170bb.png"
+        XCTAssertTrue(SearchRepository.upscaleAppleArtworkUrl(appleRaw).hasSuffix("/480x720bb.jpg"))
+        let imdbRaw = "https://m.media-amazon.com/images/M/MV5BMTg1._V1_QL75_UX190_CR0,0,190,281_.jpg"
+        XCTAssertTrue(SearchRepository.upscaleImdbArtworkUrl(imdbRaw).hasSuffix("._V1_UX480_.jpg"))
+
+        // Auto-updater version & rolling build comparisons
+        XCTAssertTrue(IosAutoUpdater.isNewerSemver(current: "1.0.12", candidate: "1.0.13"))
+        XCTAssertFalse(IosAutoUpdater.isNewerSemver(current: "1.0.12", candidate: "1.0.12"))
+        XCTAssertTrue(IosAutoUpdater.isMainBuildNewer(
+            currentVersion: "1.0.12", currentBuild: 100, currentSha: "aaaaaaa",
+            remoteVersion: "1.0.12", remoteBuild: 200, remoteShortSha: "bbbbbbb"
+        ))
+        XCTAssertFalse(IosAutoUpdater.isMainBuildNewer(
+            currentVersion: "1.0.12", currentBuild: 200, currentSha: "bbbbbbb",
+            remoteVersion: "1.0.12", remoteBuild: 200, remoteShortSha: "bbbbbbb"
+        ))
     }
 }

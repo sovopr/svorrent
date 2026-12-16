@@ -11,11 +11,11 @@ const MAX_READAHEAD_BYTES = 256 * 1024 * 1024; // 256 MB rolling disk cache ahea
 const SESSION_IDLE_TTL_MS = 15 * 60 * 1000;
 
 export const QUALITY_PRESETS = {
-  auto: { id: 'auto', label: 'Auto (Smart)' },
-  original: { id: 'original', label: 'Original' },
+  auto: { id: 'auto', label: 'Auto (Native nearby)' },
+  original: { id: 'original', label: 'Original (Native)' },
   '1080p': { id: '1080p', label: '1080p · 8 Mbps', maxHeight: 1080, bitrateKbps: 8000 },
-  '720p': { id: '720p', label: '720p · 4 Mbps', maxHeight: 720, bitrateKbps: 4000 },
-  '480p': { id: '480p', label: '480p · 1.8 Mbps', maxHeight: 480, bitrateKbps: 1800 },
+  '720p': { id: '720p', label: '720p · 4.5 Mbps', maxHeight: 720, bitrateKbps: 4500 },
+  '480p': { id: '480p', label: '480p · 2.2 Mbps', maxHeight: 480, bitrateKbps: 2200 },
 };
 
 // Intelligent buffer & quality planner (Phase 1 LAN + Phase 2 WAN + Phase 3 Auto-Fit Transcode)
@@ -37,10 +37,12 @@ export function computeStreamPlan({
   // Explicit transcoded quality preset requested
   if (requestedQuality !== 'auto' && requestedQuality !== 'original' && QUALITY_PRESETS[requestedQuality]) {
     const preset = QUALITY_PRESETS[requestedQuality];
+    const cloudLimit = preset.id === '1080p' ? 4200 : (preset.id === '720p' ? 2400 : 1400);
+    const cloudCapKbps = probe.transport === 'cloud' ? Math.min(preset.bitrateKbps, cloudLimit) : preset.bitrateKbps;
     return {
       mode: hostSupportsTranscode ? 'hls-transcode' : 'direct-buffered',
       preset: preset.id,
-      targetBitrateKbps: preset.bitrateKbps,
+      targetBitrateKbps: cloudCapKbps,
       isLocal,
       transport: probe.transport,
       concurrency: probe.transport === 'cloud' ? 3 : (isLocal ? 2 : 4),
@@ -48,7 +50,7 @@ export function computeStreamPlan({
         ? 192 * 1024
         : ((probe.transport === 'p2p' || fileSize < 2 * 1024 * 1024) ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES),
       prebufferBytes: Math.min(fileSize, isLocal ? 1 * 1024 * 1024 : 4 * 1024 * 1024),
-      prebufferSeconds: isLocal ? 2 : 6,
+      prebufferSeconds: isLocal ? 2 : 16,
       measuredBitsPerSec: measuredBps,
       mediaBitrateBps: movieBps,
       headroomRatio: Number((measuredBps / (preset.bitrateKbps * 1000)).toFixed(2)),
@@ -81,33 +83,37 @@ export function computeStreamPlan({
   // Tier 2 / 3: Remote WAN / Relay
   const headroomRatio = measuredBps / movieBps;
 
-  // If connection cannot keep up with raw movie bitrate and user picked Auto, choose fitting hardware HLS preset
+  // If connection cannot keep up with raw movie bitrate and user picked Auto, choose fitting high-profile HLS preset
   if (requestedQuality === 'auto' && headroomRatio < 1.15 && hostSupportsTranscode) {
-    const safeBitrateKbps = Math.max(1000, Math.floor((measuredBps * 0.68) / 1000));
+    const safeBitrateKbps = Math.max(900, Math.floor((measuredBps * 0.65) / 1000));
     let chosen = '480p';
-    if (safeBitrateKbps >= 7500) chosen = '1080p';
-    else if (safeBitrateKbps >= 3500) chosen = '720p';
+    if (safeBitrateKbps >= 3200) chosen = '1080p';
+    else if (safeBitrateKbps >= 1600) chosen = '720p';
 
+    const cloudLimit = chosen === '1080p' ? 4200 : (chosen === '720p' ? 2400 : 1400);
+    const maxPresetKbps = probe.transport === 'cloud'
+      ? Math.min(QUALITY_PRESETS[chosen].bitrateKbps, cloudLimit)
+      : QUALITY_PRESETS[chosen].bitrateKbps;
     return {
       mode: 'hls-transcode',
       preset: chosen,
-      targetBitrateKbps: Math.min(QUALITY_PRESETS[chosen].bitrateKbps, safeBitrateKbps),
+      targetBitrateKbps: Math.min(maxPresetKbps, safeBitrateKbps),
       isLocal: false,
       transport: probe.transport,
-      concurrency: 4,
-      chunkSize: DEFAULT_WAN_CHUNK_BYTES,
-      prebufferBytes: Math.min(fileSize, 4 * 1024 * 1024),
-      prebufferSeconds: 8,
+      concurrency: probe.transport === 'cloud' ? 3 : 4,
+      chunkSize: probe.transport === 'cloud' ? 192 * 1024 : DEFAULT_WAN_CHUNK_BYTES,
+      prebufferBytes: Math.min(fileSize, 6 * 1024 * 1024),
+      prebufferSeconds: 16,
       measuredBitsPerSec: measuredBps,
       mediaBitrateBps: movieBps,
       headroomRatio: Number(headroomRatio.toFixed(2)),
-      recommendation: `Remote link (${(measuredBps / 1e6).toFixed(1)} Mbps) is below movie bitrate (${(movieBps / 1e6).toFixed(1)} Mbps) — auto-fitting to ${chosen} HLS for bufferless playback`,
+      recommendation: `Remote link (${(measuredBps / 1e6).toFixed(1)} Mbps) is below movie bitrate (${(movieBps / 1e6).toFixed(1)} Mbps) — auto-fitting to ${chosen} lag-free HLS`,
     };
   }
 
   // Direct WAN with intelligent disk-backed pre-buffer (parallel chunk prefetching defeats high-RTT stalls)
   let bufferSec;
-  if (headroomRatio >= 1.15) {
+  if (headroomRatio >= 1.05) {
     // Enough bandwidth, scale cushion with RTT & jitter (10s to 28s)
     bufferSec = Math.round(Math.max(10, Math.min(28, 10 + (rttMs / 25) + jitter * 16)));
   } else {
@@ -119,10 +125,10 @@ export function computeStreamPlan({
   const isP2pUdp = probe.transport === 'p2p';
   const isCloud = probe.transport === 'cloud';
   const chunkSize = isCloud
-    ? 192 * 1024
-    : ((isP2pUdp || fileSize < 2 * 1024 * 1024) ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES);
+    ? 512 * 1024
+    : (isP2pUdp ? 512 * 1024 : (fileSize < 2 * 1024 * 1024 ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES));
   const rawPrebuffer = Math.round((movieBps / 8) * bufferSec);
-  const maxCushion = Math.min(fileSize, headroomRatio >= 1.15 ? 48 * 1024 * 1024 : 256 * 1024 * 1024);
+  const maxCushion = Math.min(fileSize, headroomRatio >= 1.05 ? 48 * 1024 * 1024 : 256 * 1024 * 1024);
   const prebufferBytes = Math.min(fileSize, Math.max(Math.min(fileSize, chunkSize), Math.min(maxCushion, rawPrebuffer)));
   const estimatedWaitSec = Math.max(1, Math.ceil((prebufferBytes * 8) / measuredBps));
 
@@ -131,16 +137,16 @@ export function computeStreamPlan({
     preset: 'original',
     isLocal: false,
     transport: probe.transport,
-    concurrency: rttMs > 40 ? 6 : 4,
+    concurrency: isCloud ? 4 : (rttMs > 40 ? 6 : 4),
     chunkSize,
     prebufferBytes,
     prebufferSeconds: estimatedWaitSec,
     measuredBitsPerSec: measuredBps,
     mediaBitrateBps: movieBps,
     headroomRatio: Number(headroomRatio.toFixed(2)),
-    recommendation: headroomRatio >= 1.15
-      ? `Pre-buffering ${Math.round(prebufferBytes / (1024 * 1024))} MB (~${estimatedWaitSec}s) over ${probe.transport.toUpperCase()} for bufferless playback`
-      : `Original quality on slower link — pre-buffering ~${estimatedWaitSec}s ahead for uninterrupted playback`,
+    recommendation: headroomRatio >= 1.05
+      ? `Native original quality · pre-buffering ${Math.round(prebufferBytes / (1024 * 1024))} MB over ${probe.transport.toUpperCase()}`
+      : `Native original quality · parallel buffering over ${probe.transport.toUpperCase()}`,
   };
 }
 
@@ -317,7 +323,12 @@ class BufferedRemoteStream {
       return this.getSnapshot();
     }
 
-    const neededHeadChunks = Math.max(1, Math.min(this.totalChunks, Math.ceil(this.plan.prebufferBytes / this.chunkSize)));
+    // Cap initial blocking launch cushion so VLC opens quickly in native quality while background workers fill up to 256 MB ahead
+    const launchCap = this.plan.isLocal
+      ? 4 * 1024 * 1024
+      : (this.plan.transport === 'cloud' ? 10 * 1024 * 1024 : 20 * 1024 * 1024);
+    const launchBytes = Math.min(this.plan.prebufferBytes, launchCap);
+    const neededHeadChunks = Math.max(1, Math.min(this.totalChunks, Math.ceil(launchBytes / this.chunkSize)));
     const targets = [];
     for (let i = 0; i < neededHeadChunks; i++) targets.push(i);
 
@@ -585,14 +596,15 @@ export class MeshStreamProxyManager {
     }
   }
 
-  async prepareStream({ deviceId, deviceName, item, quality = 'auto', startTimeSec = 0 }) {
-    const probe = await this.meshClient.probeBandwidth(deviceId);
+  async prepareStream({ deviceId, deviceName, item, quality = 'auto', startTimeSec = 0, forceLocal = false }) {
+    const effectiveQuality = forceLocal ? 'original' : quality;
+    const probe = await this.meshClient.probeBandwidth(deviceId, { forceLocalOnly: forceLocal });
     const plan = computeStreamPlan({
       fileSize: item.size,
       mediaBitrateBps: item.bitrateBps,
       durationSec: item.duration,
       probe,
-      requestedQuality: quality,
+      requestedQuality: effectiveQuality,
       hostSupportsTranscode: Boolean(probe.capabilities?.hlsTranscode),
     });
 

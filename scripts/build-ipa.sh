@@ -14,7 +14,12 @@ rm -rf "$STAGE_DIR" "$IPA_PATH"
 echo "[build-ipa] Generating Xcode project with xcodegen..."
 (cd "$IOS_DIR" && xcodegen generate)
 
-echo "[build-ipa] Compiling Release arm64 iphoneos app (unsigned for SideStore/AltStore/Sideloadly)..."
+APP_VER="${SVORRENT_VERSION:-$(node -p "require('$ROOT_DIR/backend/package.json').version" 2>/dev/null || echo '1.0.12')}"
+GIT_SHA="${SVORRENT_GIT_SHA:-$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 'local')}"
+COMMIT_EPOCH="$(git -C "$ROOT_DIR" show -s --format=%ct HEAD 2>/dev/null || date +%s)"
+BUILD_NUM="${SVORRENT_VERSION_CODE:-$(( COMMIT_EPOCH - 1700000000 ))}"
+
+echo "[build-ipa] Compiling Release arm64 iphoneos app v${APP_VER} (${GIT_SHA}, build ${BUILD_NUM})..."
 xcodebuild \
   -project "$IOS_DIR/Svorrent.xcodeproj" \
   -scheme Svorrent \
@@ -22,6 +27,9 @@ xcodebuild \
   -sdk iphoneos \
   -destination "generic/platform=iOS" \
   -derivedDataPath "$DERIVED_DIR" \
+  MARKETING_VERSION="$APP_VER" \
+  CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+  SVORRENT_GIT_SHA="$GIT_SHA" \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \

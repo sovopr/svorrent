@@ -46,8 +46,11 @@ import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.max
@@ -94,6 +97,7 @@ object MeshManager {
 
     private val peers = ConcurrentHashMap<String, PairedDeviceInfo>()
     private val pairingTokens = ConcurrentHashMap<String, Long>()
+    private val directTokens = ConcurrentHashMap<String, DirectTokenEntry>()
     private val nearbyPeers = ConcurrentHashMap<String, NearbyPeerBeacon>()
     private val activeRoutes = ConcurrentHashMap<String, PeerRoute>()
     private val resumeEntries = ConcurrentHashMap<String, MeshResumeEntry>()
@@ -111,6 +115,11 @@ object MeshManager {
 
     private val VIDEO_EXTENSIONS = setOf(".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts", ".flv", ".wmv", ".m2ts")
     private val SUB_EXTENSIONS = setOf(".srt", ".vtt", ".ass", ".ssa")
+
+    private data class DirectTokenEntry(
+        val itemId: String,
+        val expiresAt: Long
+    )
 
     private data class NearbyPeerBeacon(
         val deviceId: String,
@@ -162,13 +171,17 @@ object MeshManager {
         val plan: MeshStreamPlan,
         val cacheFile: File,
         val subtitlePath: String?,
-        val startTimeSec: Int
+        val startTimeSec: Int,
+        val directExternalUrl: String? = null
     ) {
-        val raf = RandomAccessFile(cacheFile, "rw")
-        val totalChunks: Int = max(1, ceil(item.size.toDouble() / plan.chunkSize.toDouble()).toInt())
+        val raf: RandomAccessFile? = if (directExternalUrl == null) RandomAccessFile(cacheFile, "rw") else null
+        val totalChunks: Int = if (directExternalUrl != null) 1 else max(1, ceil(item.size.toDouble() / plan.chunkSize.toDouble()).toInt())
         val chunkState = IntArray(totalChunks) // 0=missing, 1=fetching, 2=ready
         val chunkLocks = ConcurrentHashMap<Int, Any>()
         val hlsCache = ConcurrentHashMap<Int, ByteArray>()
+        val hlsInFlight = ConcurrentHashMap.newKeySet<Int>()
+        @Volatile var lastHlsSegIdx: Int = 0
+        val activeReadAheadWorkers = AtomicInteger(0)
         @Volatile var hlsPlaylistRaw: String? = null
         @Volatile var activeTransport: String = plan.transport
         @Volatile var status: String = "buffering"
@@ -184,6 +197,16 @@ object MeshManager {
         }
 
         fun bufferAheadBytes(): Long {
+            if (plan.mode == "hls-transcode") {
+                var ahead = 0L
+                var i = lastHlsSegIdx
+                while (true) {
+                    val seg = hlsCache[i] ?: break
+                    ahead += seg.size.toLong()
+                    i += 1
+                }
+                return ahead
+            }
             var ahead = 0L
             for (i in readCursorChunk until totalChunks) {
                 if (chunkState[i] == 2) {
@@ -199,8 +222,10 @@ object MeshManager {
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             status = "closed"
-            runCatching { raf.close() }
-            runCatching { if (cacheFile.exists()) cacheFile.delete() }
+            runCatching { raf?.close() }
+            if (directExternalUrl == null) {
+                runCatching { if (cacheFile.exists()) cacheFile.delete() }
+            }
             subtitlePath?.let { p -> runCatching { File(p).delete() } }
             hlsCache.clear()
         }
@@ -673,6 +698,24 @@ object MeshManager {
             // Streaming file range directly from disk avoids allocating full file in RAM
             val qIdx = rawPath.indexOf('?')
             val pathname = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
+            val directMatch = Regex("^/mesh/direct/([a-f0-9]{64})(?:/.*)?$").matchEntire(pathname)
+            if ((method == "GET" || method == "HEAD") && directMatch != null) {
+                val cleanRemote = remoteIp.removePrefix("::ffff:")
+                val isLocalPeer = cleanRemote == "127.0.0.1" || cleanRemote == "::1" ||
+                    cleanRemote.startsWith("fe80:", ignoreCase = true) || MeshProtocol.isPrivateIpv4(cleanRemote)
+                if (!isLocalPeer) {
+                    writeHttpResponse(output, 403, mapOf("Content-Type" to "application/json"), """{"error":"Direct stream restricted to local LAN"}""".toByteArray())
+                    return
+                }
+                val entry = directTokens[directMatch.groupValues[1]]
+                if (entry == null || entry.expiresAt < System.currentTimeMillis()) {
+                    directTokens.remove(directMatch.groupValues[1])
+                    writeHttpResponse(output, 403, mapOf("Content-Type" to "application/json"), """{"error":"Direct stream token expired or invalid"}""".toByteArray())
+                    return
+                }
+                serveDirectMediaFile(output, method, entry.itemId, headers["range"])
+                return
+            }
             val mediaMatch = Regex("^/mesh/media/([a-zA-Z0-9_-]{8,64})$").matchEntire(pathname)
             if ((method == "GET" || method == "HEAD") && mediaMatch != null) {
                 val (authOk, authMsg) = MeshProtocol.verifyAuthHeaders(headers, method, rawPath, ::resolvePeerSecret)
@@ -866,7 +909,35 @@ object MeshManager {
                     put("resumeSync", true)
                     put("hlsTranscode", false)
                     put("remotePlay", true)
+                    put("directToken", true)
                 })
+            })
+        }
+
+        if (method == "POST" && pathname == "/mesh/direct/token") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val reqItemId = req.optString("itemId", "").trim()
+            val resolved = resolvedLocalItems[reqItemId] ?: run {
+                buildLocalCatalog()
+                resolvedLocalItems[reqItemId]
+            }
+            if (resolved == null || !resolved.file.exists()) {
+                return json(404, JSONObject().put("error", "Media item not found"))
+            }
+            val now = System.currentTimeMillis()
+            directTokens.entries.removeIf { it.value.expiresAt <= now }
+            if (directTokens.size >= 64) {
+                directTokens.keys.firstOrNull()?.let { directTokens.remove(it) }
+            }
+            val token = MeshProtocol.randomHex(32)
+            val expiresAt = now + 6L * 60L * 60L * 1000L
+            directTokens[token] = DirectTokenEntry(reqItemId, expiresAt)
+            val safeName = resolved.file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "video.mkv" }
+            return json(200, JSONObject().apply {
+                put("ok", true)
+                put("token", token)
+                put("path", "/mesh/direct/$token/$safeName")
+                put("expiresAt", expiresAt)
             })
         }
 
@@ -1083,8 +1154,8 @@ object MeshManager {
                 if (colon > 0) headers[line.substring(0, colon).trim().lowercase(Locale.US)] = line.substring(colon + 1).trim()
             }
 
-            // HLS playlist: /proxy/<sessionId>/hls/index.m3u8
-            val hlsPlMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/hls/index\\.m3u8$").matchEntire(rawPath)
+            // HLS playlist: /proxy/<sessionId>/hls/<name>.m3u8 (including index.m3u8)
+            val hlsPlMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/hls/[^/]+\\.m3u8$").matchEntire(rawPath)
             if (hlsPlMatch != null) {
                 val sess = proxySessions[hlsPlMatch.groupValues[1]]
                 if (sess == null || sess.closed.get()) {
@@ -1113,10 +1184,18 @@ object MeshManager {
                     return
                 }
                 val qs = buildHlsQuery(sess.plan)
+                sess.lastHlsSegIdx = segIdx
+                sess.status = "streaming"
                 val bytes = sess.hlsCache[segIdx] ?: run {
-                    val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/seg/$segIdx.ts$qs", timeoutMs = 30_000)
-                    r.body.also { sess.hlsCache[segIdx] = it }
+                    val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/seg/$segIdx.ts$qs", timeoutMs = 35_000)
+                    r.body.also {
+                        sess.hlsCache[segIdx] = it
+                        if (sess.hlsCache.size > 24) {
+                            sess.hlsCache.keys.filter { k -> k < segIdx - 2 || k > segIdx + 16 }.forEach { k -> sess.hlsCache.remove(k) }
+                        }
+                    }
                 }
+                prefetchHlsSegments(sess, segIdx + 1, 8)
                 recordLocalResume(sess.item.itemId, sess.item.title, segIdx * 4, sess.item.duration, sess.deviceId)
                 writeHttpResponse(output, 200, mapOf("Content-Type" to "video/mp2t", "Content-Length" to bytes.size.toString()), bytes)
                 return
@@ -1209,9 +1288,10 @@ object MeshManager {
                         timeoutMs = 20_000
                     )
                     if (r.status != 206 && r.status != 200) throw IllegalStateException("Range HTTP ${r.status}")
-                    synchronized(sess.raf) {
-                        sess.raf.seek(start)
-                        sess.raf.write(r.body)
+                    val raf = sess.raf ?: throw IllegalStateException("Direct session has no disk cache")
+                    synchronized(raf) {
+                        raf.seek(start)
+                        raf.write(r.body)
                     }
                     val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
                     sess.speedBytesPerSec = (r.body.size.toLong() * 1000L) / elapsedMs
@@ -1238,27 +1318,51 @@ object MeshManager {
         }
         val len = (end - start + 1L).toInt()
         val buf = ByteArray(len)
-        synchronized(sess.raf) {
-            sess.raf.seek(start)
-            sess.raf.readFully(buf)
+        val raf = sess.raf ?: throw IllegalStateException("Direct session has no disk cache")
+        synchronized(raf) {
+            raf.seek(start)
+            raf.readFully(buf)
         }
 
-        // Schedule background read-ahead ahead of playhead
-        scope.launch {
-            val aheadTarget = min(sess.totalChunks - 1, firstChunk + 8)
-            for (c in (firstChunk + 1)..aheadTarget) {
-                if (sess.closed.get()) break
-                if (sess.chunkState[c] == 0) {
-                    runCatching { ensureChunkCached(sess, c) }
-                }
-            }
-        }
+        // Bounded parallel background read-ahead ahead of VLC's playhead (keeps up to 64 MB cached ahead)
+        scheduleParallelReadAhead(sess)
 
         val ratio = end.toDouble() / max(1L, sess.item.size).toDouble()
         if (ratio in 0.02..0.96 && sess.item.duration > 30) {
             recordLocalResume(sess.item.itemId, sess.item.title, (ratio * sess.item.duration).roundToInt(), sess.item.duration, sess.deviceId)
         }
         return buf
+    }
+
+    private fun scheduleParallelReadAhead(sess: LocalProxySession) {
+        val maxWorkers = sess.plan.concurrency.coerceIn(1, 6)
+        val windowChunks = ((128 * 1024 * 1024) / max(1, sess.plan.chunkSize)).coerceIn(24, 256)
+        while (!sess.closed.get()) {
+            val cur = sess.activeReadAheadWorkers.get()
+            if (cur >= maxWorkers) break
+            if (!sess.activeReadAheadWorkers.compareAndSet(cur, cur + 1)) continue
+            scope.launch(Dispatchers.IO) {
+                try {
+                    while (!sess.closed.get()) {
+                        val startIdx = max(0, sess.readCursorChunk + 1)
+                        val endIdx = min(sess.totalChunks - 1, startIdx + windowChunks)
+                        var nextIdx = -1
+                        if (startIdx <= endIdx) {
+                            for (c in startIdx..endIdx) {
+                                if (sess.chunkState[c] == 0) {
+                                    nextIdx = c
+                                    break
+                                }
+                            }
+                        }
+                        if (nextIdx < 0) break
+                        if (runCatching { ensureChunkCached(sess, nextIdx) }.isFailure) break
+                    }
+                } finally {
+                    sess.activeReadAheadWorkers.decrementAndGet()
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1622,12 +1726,12 @@ object MeshManager {
         return runOnce(preferWifi = false)
     }
 
-    private fun resolveBestRouteBlocking(targetDeviceId: String, forceRefresh: Boolean = false): PeerRoute {
+    private fun resolveBestRouteBlocking(targetDeviceId: String, forceRefresh: Boolean = false, forceLocalOnly: Boolean = false): PeerRoute {
         val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device is not paired")
         val now = System.currentTimeMillis()
         val cached = if (!forceRefresh) activeRoutes[targetDeviceId]?.takeIf { now - it.verifiedAt < 45_000L } else null
         val nearby = nearbyPeers[targetDeviceId]?.takeIf { now - it.lastSeenAt < 15_000L }
-        if (cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null)) {
+        if (!forceLocalOnly && cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null)) {
             return cached
         }
 
@@ -1656,12 +1760,17 @@ object MeshManager {
         val lanCandidates = LinkedHashMap<String, String>()
         if (nearby != null) lanCandidates[nearby.address] = nearby.transport
         for (a in peer.lanAddresses) lanCandidates.putIfAbsent(a, "lan")
+        val lanTimeout = if (forceLocalOnly) 1500 else 1000
         for ((addr, tr) in lanCandidates) {
-            val r = tryPing(addr, tr, 1000)
+            val r = tryPing(addr, tr, lanTimeout)
             if (r != null) {
                 activeRoutes[targetDeviceId] = r
                 return r
             }
+        }
+
+        if (forceLocalOnly) {
+            throw IllegalStateException("Force local failed: \"${peer.deviceName}\" is not reachable over local Wi-Fi or Hotspot.")
         }
 
         // Tier 2: Direct P2P UDP Hole-Punching (prefer if already punched; avoid 3.5s stall when Cloud E2EE is online!)
@@ -2206,12 +2315,86 @@ object MeshManager {
         targetDeviceId: String,
         itemId: String,
         quality: String = "auto",
-        startTimeSec: Int = 0
+        startTimeSec: Int = 0,
+        forceLocal: Boolean = false
     ): MeshActiveStreamState = withContext(Dispatchers.IO) {
         val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device not paired")
         val item = peer.items.find { it.itemId == itemId } ?: throw IllegalStateException("Media item not found")
 
-        val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true)
+        val effectiveQuality = if (forceLocal) "original" else quality
+        val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true, forceLocalOnly = forceLocal)
+        peers[targetDeviceId] = peer.copy(
+            online = true,
+            transport = route.transport,
+            rttMs = route.rttMs,
+            lastSeenAt = System.currentTimeMillis()
+        )
+        val sessionId = MeshProtocol.randomHex(12)
+
+        fun fetchFirstSubtitle(): String? {
+            if (item.subtitles.isEmpty()) return null
+            return runCatching {
+                val sub = item.subtitles.first()
+                val sr = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/subtitle/${sub.index}", timeoutMs = 6000)
+                if (sr.status == 200 && sr.body.isNotEmpty()) {
+                    val safeExt = if (sub.ext in SUB_EXTENSIONS) sub.ext else ".srt"
+                    val f = File(streamCacheDir, "$sessionId$safeExt")
+                    f.writeBytes(sr.body)
+                    f.absolutePath
+                } else null
+            }.getOrNull()
+        }
+
+        // Zero-Copy Direct LAN fast-path: mints a 256-bit local stream token so VLC plays
+        // directly from the host over LAN/Hotspot at full native bitrate with zero proxy overhead
+        if (route.transport in setOf("lan", "hotspot", "usb") && (forceLocal || effectiveQuality == "original" || effectiveQuality == "auto")) {
+            val tokenRes = runCatching {
+                val body = JSONObject().put("itemId", itemId).toString().toByteArray(Charsets.UTF_8)
+                requestPeerBlocking(
+                    targetDeviceId,
+                    "POST",
+                    "/mesh/direct/token",
+                    extraHeaders = mapOf("content-type" to "application/json"),
+                    body = body,
+                    timeoutMs = 5000
+                )
+            }.getOrNull()
+            if (tokenRes != null && tokenRes.status == 200) {
+                val tj = runCatching { JSONObject(String(tokenRes.body, Charsets.UTF_8)) }.getOrNull()
+                val directPath = tj?.optString("path", "") ?: ""
+                val ep = MeshProtocol.parseSafeEndpoint(route.address)
+                if (directPath.startsWith("/mesh/direct/") && ep != null) {
+                    val directPlan = MeshStreamPlan(
+                        mode = "direct-lan",
+                        preset = "original",
+                        targetBitrateKbps = 0,
+                        isLocal = true,
+                        transport = route.transport,
+                        concurrency = 1,
+                        chunkSize = 256 * 1024,
+                        prebufferBytes = 0L,
+                        prebufferSeconds = 0,
+                        recommendation = "Direct local ${route.transport.uppercase(Locale.US)} zero-copy stream"
+                    )
+                    val sess = LocalProxySession(
+                        sessionId = sessionId,
+                        deviceId = targetDeviceId,
+                        deviceName = peer.deviceName,
+                        item = item,
+                        plan = directPlan,
+                        cacheFile = File(streamCacheDir, "$sessionId.cache"),
+                        subtitlePath = fetchFirstSubtitle(),
+                        startTimeSec = startTimeSec,
+                        directExternalUrl = "${ep.origin}$directPath"
+                    )
+                    sess.status = "ready"
+                    proxySessions[sessionId] = sess
+                    publishState()
+                    return@withContext sessionToUiState(sess)
+                }
+            }
+        }
+
         // Quick bandwidth & jitter probe
         val probe = probeBandwidthBlocking(targetDeviceId, route)
         val plan = MeshProtocol.computeStreamPlan(
@@ -2219,25 +2402,10 @@ object MeshManager {
             mediaBitrateBps = item.bitrateBps,
             durationSec = item.duration,
             probe = probe,
-            requestedQuality = quality
+            requestedQuality = effectiveQuality
         )
 
-        val sessionId = MeshProtocol.randomHex(12)
-        // Download first sidecar subtitle if present
-        var subPath: String? = null
-        if (item.subtitles.isNotEmpty()) {
-            runCatching {
-                val sub = item.subtitles.first()
-                val sr = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/subtitle/${sub.index}", timeoutMs = 6000)
-                if (sr.status == 200 && sr.body.isNotEmpty()) {
-                    val safeExt = if (sub.ext in SUB_EXTENSIONS) sub.ext else ".srt"
-                    val f = File(streamCacheDir, "$sessionId$safeExt")
-                    f.writeBytes(sr.body)
-                    subPath = f.absolutePath
-                }
-            }
-        }
-
+        val subPath = fetchFirstSubtitle()
         val cacheFile = File(streamCacheDir, "$sessionId.cache")
         val sess = LocalProxySession(
             sessionId = sessionId,
@@ -2257,17 +2425,45 @@ object MeshManager {
                 val plRes = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/index.m3u8$qs", timeoutMs = 15_000)
                 if (plRes.status != 200) throw IllegalStateException("Host HLS failed (${plRes.status})")
                 sess.hlsPlaylistRaw = String(plRes.body, Charsets.UTF_8)
-                val seg0 = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/seg/0.ts$qs", timeoutMs = 30_000)
-                if (seg0.status == 200) sess.hlsCache[0] = seg0.body
+                // Deterministic remote HLS launch cushion: pre-fetch 4 segments (16s) in parallel before opening VLC
+                coroutineScope {
+                    (0..3).map { segIdx ->
+                        async(Dispatchers.IO) {
+                            runCatching {
+                                val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/seg/$segIdx.ts$qs", timeoutMs = 35_000)
+                                if (r.status == 200 && r.body.isNotEmpty() && !sess.closed.get()) {
+                                    sess.hlsCache[segIdx] = r.body
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (!sess.hlsCache.containsKey(0)) {
+                    throw IllegalStateException("Host HLS initial segment timed out")
+                }
+                prefetchHlsSegments(sess, 4, 6)
             } else {
-                // Parallel pre-buffer of head cushion + tail Cues/moov seek index BEFORE opening VLC!
-                val headCount = max(1, min(sess.totalChunks, ceil(plan.prebufferBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
+                // Deep deterministic cushion for remote Original/Remux streaming; bounded parallel workers fill up to 128 MB ahead
+                val launchCap = if (plan.isLocal) 4L * 1024 * 1024 else if (plan.transport == "cloud") 20L * 1024 * 1024 else 32L * 1024 * 1024
+                val launchBytes = min(plan.prebufferBytes, launchCap)
+                val headCount = max(1, min(sess.totalChunks, ceil(launchBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
                 val targets = ArrayList<Int>()
                 for (i in 0 until headCount) targets.add(i)
                 if (sess.totalChunks > headCount) targets.add(sess.totalChunks - 1)
+                val nextPos = AtomicInteger(0)
+                val workerCount = min(max(1, plan.concurrency), targets.size)
                 coroutineScope {
-                    targets.map { idx -> async(Dispatchers.IO) { ensureChunkCached(sess, idx) } }.awaitAll()
+                    (0 until workerCount).map {
+                        async(Dispatchers.IO) {
+                            while (true) {
+                                val p = nextPos.getAndIncrement()
+                                if (p >= targets.size) break
+                                ensureChunkCached(sess, targets[p])
+                            }
+                        }
+                    }.awaitAll()
                 }
+                scheduleParallelReadAhead(sess)
             }
             sess.status = "ready"
         } catch (t: Throwable) {
@@ -2280,14 +2476,76 @@ object MeshManager {
         sessionToUiState(sess)
     }
 
-    private fun probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute): MeshBandwidthProbe {
-        val speeds = ArrayList<Double>()
-        val probeSizes = when (route.transport) {
-            "cloud" -> listOf(64 * 1024, 128 * 1024)
-            "p2p" -> listOf(128 * 1024, 256 * 1024)
-            else -> listOf(256 * 1024, 512 * 1024)
+    private fun prefetchHlsSegments(sess: LocalProxySession, startIdx: Int, count: Int) {
+        val qs = buildHlsQuery(sess.plan)
+        val maxConcurrent = 3
+        for (idx in startIdx until (startIdx + count)) {
+            if (sess.closed.get() || sess.hlsCache.containsKey(idx)) continue
+            if (sess.hlsInFlight.size >= maxConcurrent) break
+            if (!sess.hlsInFlight.add(idx)) continue
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val r = requestPeerBlocking(
+                        sess.deviceId,
+                        "GET",
+                        "/mesh/media/${sess.item.itemId}/hls/seg/$idx.ts$qs",
+                        timeoutMs = 35_000
+                    )
+                    if (r.status == 200 && r.body.isNotEmpty() && !sess.closed.get()) {
+                        sess.hlsCache[idx] = r.body
+                        if (sess.hlsCache.size > 24) {
+                            val cur = sess.lastHlsSegIdx
+                            sess.hlsCache.keys.filter { k -> k < cur - 2 || k > cur + 16 }.forEach { k -> sess.hlsCache.remove(k) }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    sess.hlsInFlight.remove(idx)
+                    if (!sess.closed.get()) {
+                        prefetchHlsSegments(sess, sess.lastHlsSegIdx + 1, 8)
+                    }
+                }
+            }
         }
-        for (sz in probeSizes) {
+    }
+
+    private fun probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute): MeshBandwidthProbe {
+        if (route.transport == "cloud" || route.transport == "p2p") {
+            val parallelCount = if (route.transport == "cloud") 3 else 2
+            val sliceSize = 256 * 1024
+            val warmupSize = if (route.transport == "cloud") 64 * 1024 else 128 * 1024
+            runCatching { requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$warmupSize", timeoutMs = 6000) }
+
+            val totalBytes = AtomicLong(0L)
+            val latch = CountDownLatch(parallelCount)
+            val t0 = System.nanoTime()
+            for (i in 0 until parallelCount) {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sliceSize", timeoutMs = 12_000)
+                        if (r.status == 200 && r.body.isNotEmpty()) {
+                            totalBytes.addAndGet(r.body.size.toLong())
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            latch.await(14, TimeUnit.SECONDS)
+            val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
+            val bytesPerSec = if (totalBytes.get() > 0L) (totalBytes.get().toDouble() / elapsedMs.toDouble()) * 1000.0 else 350_000.0
+            return MeshBandwidthProbe(
+                transport = route.transport,
+                rttMs = route.rttMs,
+                bitsPerSec = (bytesPerSec * 8.0).toLong(),
+                jitterRatio = 0.12,
+                hostSupportsTranscode = route.hostSupportsTranscode
+            )
+        }
+
+        val speeds = ArrayList<Double>()
+        for (sz in listOf(256 * 1024, 512 * 1024)) {
             val t0 = System.nanoTime()
             val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sz", timeoutMs = 8000)
             val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
@@ -2295,7 +2553,8 @@ object MeshManager {
                 speeds.add((r.body.size.toDouble() / elapsedMs.toDouble()) * 1000.0)
             }
         }
-        val avgBytesPerSec = if (speeds.isNotEmpty()) speeds.average() else 2_000_000.0
+        val bestBytesPerSec = speeds.maxOrNull() ?: 4_000_000.0
+        val avgBytesPerSec = if (speeds.isNotEmpty()) speeds.average() else bestBytesPerSec
         val maxSpeed = speeds.maxOrNull() ?: avgBytesPerSec
         val minSpeed = speeds.minOrNull() ?: avgBytesPerSec
         val jitter = if (speeds.size >= 2 && avgBytesPerSec > 0.0) {
@@ -2304,7 +2563,7 @@ object MeshManager {
         return MeshBandwidthProbe(
             transport = route.transport,
             rttMs = route.rttMs,
-            bitsPerSec = (avgBytesPerSec * 8.0).toLong(),
+            bitsPerSec = (bestBytesPerSec * 8.0).toLong(),
             jitterRatio = jitter,
             hostSupportsTranscode = route.hostSupportsTranscode
         )
@@ -2472,8 +2731,10 @@ object MeshManager {
 
     private fun sessionToUiState(s: LocalProxySession): MeshActiveStreamState {
         val safeName = URLEncoder.encode(s.item.fileName, "UTF-8").replace("+", "%20")
-        val url = if (s.plan.mode == "hls-transcode") {
-            "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/hls/index.m3u8"
+        val stem = s.item.fileName.substringBeforeLast('.').replace('/', ' ').trim().ifEmpty { "stream" }
+        val hlsName = URLEncoder.encode(stem, "UTF-8").replace("+", "%20")
+        val url = s.directExternalUrl ?: if (s.plan.mode == "hls-transcode") {
+            "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/hls/$hlsName.m3u8"
         } else {
             "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/$safeName"
         }

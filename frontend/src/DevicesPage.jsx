@@ -6,12 +6,14 @@ function formatPlatform(platform) {
   if (platform === 'macos') return 'macOS';
   if (platform === 'windows') return 'Windows';
   if (platform === 'android') return 'Android';
+  if (platform === 'ios') return 'iOS';
   if (platform === 'linux') return 'Linux';
   return 'Device';
 }
 
 function formatTransport(transport, online) {
   if (!online || transport === 'offline') return 'Offline';
+  if (transport === 'awdl') return 'Nearby · AirDrop P2P';
   if (transport === 'lan') return 'Nearby · Wi-Fi';
   if (transport === 'hotspot') return 'Nearby · Hotspot';
   if (transport === 'usb') return 'Nearby · USB';
@@ -69,6 +71,7 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
   const [selectedDeviceId, setSelectedDeviceId] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [quality, setQuality] = useState('auto');
+  const [forceLocal, setForceLocal] = useState(false);
   const [busyItems, setBusyItems] = useState({});
 
   // Link Device modal
@@ -231,6 +234,7 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
         deviceId: peer.deviceId,
         itemId: item.itemId,
         quality,
+        forceLocal,
         launchPlayer: true,
       }, { timeoutMs: 45000 });
       const s = res.stream;
@@ -313,11 +317,11 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
   const activeStreams = status?.activeStreams || [];
   const transfers = status?.transfers || [];
   const qualityPresets = status?.qualityPresets || [
-    { id: 'auto', label: 'Auto (Smart)' },
-    { id: 'original', label: 'Original' },
+    { id: 'auto', label: 'Auto (Native nearby)' },
+    { id: 'original', label: 'Original (Native)' },
     { id: '1080p', label: '1080p · 8 Mbps' },
-    { id: '720p', label: '720p · 4 Mbps' },
-    { id: '480p', label: '480p · 1.8 Mbps' },
+    { id: '720p', label: '720p · 4.5 Mbps' },
+    { id: '480p', label: '480p · 2.2 Mbps' },
   ];
 
   // Unified media rows across selected saved peer(s)
@@ -376,6 +380,9 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
           {status?.local?.meshPort ? (
             <span className="mesh-chip mono">Port {status.local.meshPort}</span>
           ) : null}
+          {status?.local?.awdlReady && (
+            <span className="mesh-chip">AirDrop P2P ready</span>
+          )}
           {status?.local?.transcode?.available && (
             <span className="mesh-chip">{status.local.transcode.encoder}</span>
           )}
@@ -577,6 +584,15 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
+              <button
+                type="button"
+                className={`btn btn-sm ${forceLocal ? 'btn-primary' : ''}`}
+                onClick={() => setForceLocal((v) => !v)}
+                title="Require direct local Wi-Fi / Hotspot connection and stream native original quality without cloud fallback"
+              >
+                <Icon name="wifi" size={13} />
+                <span>{forceLocal ? 'Force local: On' : 'Force local'}</span>
+              </button>
               <label className="mesh-quality-label">
                 <span className="muted">Stream quality</span>
                 <select

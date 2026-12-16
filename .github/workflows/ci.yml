@@ -195,7 +195,7 @@ jobs:
         run: |
           if command -v ffmpeg >/dev/null 2>&1; then exit 0; fi
           case "$RUNNER_OS" in
-            Linux) sudo apt-get update && sudo apt-get install -y ffmpeg ;;
+            Linux) sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- && sudo apt-get install -y ffmpeg ;;
             macOS) brew install ffmpeg ;;
             Windows) choco install ffmpeg --yes --no-progress ;;
           esac

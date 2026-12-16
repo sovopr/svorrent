@@ -212,6 +212,18 @@ final class MeshSystemTests: XCTestCase {
         XCTAssertEqual(cloudMidPlan.mode, "hls-transcode")
         XCTAssertEqual(cloudMidPlan.preset, "720p")
 
+        let nativeRemuxPlan = MeshProtocol.computeStreamPlan(
+            fileSize: 60 * 1024 * 1024 * 1024,
+            mediaBitrateBps: 55_000_000,
+            durationSec: 10200,
+            probe: MeshBandwidthProbe(transport: "cloud", rttMs: 160, bitsPerSec: 8_000_000, jitterRatio: 0.1, hostSupportsTranscode: true),
+            requestedQuality: "original"
+        )
+        XCTAssertEqual(nativeRemuxPlan.mode, "direct-buffered")
+        XCTAssertEqual(nativeRemuxPlan.preset, "original")
+        XCTAssertEqual(nativeRemuxPlan.chunkSize, 512 * 1024)
+        XCTAssertEqual(nativeRemuxPlan.concurrency, 4)
+
         let appleRaw = "https://is1-ssl.mzstatic.com/image/thumb/Video211/v4/8e/6a/6c/2000x3000_IPlayRocky.jpg/115x170bb.png"
         XCTAssertTrue(SearchRepository.upscaleAppleArtworkUrl(appleRaw).hasSuffix("/480x720bb.jpg"))
         let imdbRaw = "https://m.media-amazon.com/images/M/MV5BMTg1._V1_QL75_UX190_CR0,0,190,281_.jpg"

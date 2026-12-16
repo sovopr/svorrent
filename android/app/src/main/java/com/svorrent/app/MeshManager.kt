@@ -50,6 +50,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.max
@@ -172,6 +173,7 @@ object MeshManager {
         val chunkLocks = ConcurrentHashMap<Int, Any>()
         val hlsCache = ConcurrentHashMap<Int, ByteArray>()
         val hlsInFlight = ConcurrentHashMap.newKeySet<Int>()
+        val activeReadAheadWorkers = AtomicInteger(0)
         @Volatile var hlsPlaylistRaw: String? = null
         @Volatile var activeTransport: String = plan.transport
         @Volatile var status: String = "buffering"
@@ -1252,22 +1254,45 @@ object MeshManager {
             sess.raf.readFully(buf)
         }
 
-        // Schedule background read-ahead ahead of playhead
-        scope.launch {
-            val aheadTarget = min(sess.totalChunks - 1, firstChunk + 8)
-            for (c in (firstChunk + 1)..aheadTarget) {
-                if (sess.closed.get()) break
-                if (sess.chunkState[c] == 0) {
-                    runCatching { ensureChunkCached(sess, c) }
-                }
-            }
-        }
+        // Bounded parallel background read-ahead ahead of VLC's playhead (keeps up to 64 MB cached ahead)
+        scheduleParallelReadAhead(sess)
 
         val ratio = end.toDouble() / max(1L, sess.item.size).toDouble()
         if (ratio in 0.02..0.96 && sess.item.duration > 30) {
             recordLocalResume(sess.item.itemId, sess.item.title, (ratio * sess.item.duration).roundToInt(), sess.item.duration, sess.deviceId)
         }
         return buf
+    }
+
+    private fun scheduleParallelReadAhead(sess: LocalProxySession) {
+        val maxWorkers = sess.plan.concurrency.coerceIn(1, 6)
+        val windowChunks = ((64 * 1024 * 1024) / max(1, sess.plan.chunkSize)).coerceIn(16, 128)
+        while (!sess.closed.get()) {
+            val cur = sess.activeReadAheadWorkers.get()
+            if (cur >= maxWorkers) break
+            if (!sess.activeReadAheadWorkers.compareAndSet(cur, cur + 1)) continue
+            scope.launch(Dispatchers.IO) {
+                try {
+                    while (!sess.closed.get()) {
+                        val startIdx = max(0, sess.readCursorChunk + 1)
+                        val endIdx = min(sess.totalChunks - 1, startIdx + windowChunks)
+                        var nextIdx = -1
+                        if (startIdx <= endIdx) {
+                            for (c in startIdx..endIdx) {
+                                if (sess.chunkState[c] == 0) {
+                                    nextIdx = c
+                                    break
+                                }
+                            }
+                        }
+                        if (nextIdx < 0) break
+                        if (runCatching { ensureChunkCached(sess, nextIdx) }.isFailure) break
+                    }
+                } finally {
+                    sess.activeReadAheadWorkers.decrementAndGet()
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2214,7 +2239,7 @@ object MeshManager {
     suspend fun prepareStream(
         targetDeviceId: String,
         itemId: String,
-        quality: String = "auto",
+        quality: String = "original",
         startTimeSec: Int = 0
     ): MeshActiveStreamState = withContext(Dispatchers.IO) {
         val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device not paired")
@@ -2270,14 +2295,27 @@ object MeshManager {
                 if (seg0.status == 200) sess.hlsCache[0] = seg0.body
                 prefetchHlsSegments(sess, 1, 2)
             } else {
-                // Parallel pre-buffer of head cushion + tail Cues/moov seek index BEFORE opening VLC!
-                val headCount = max(1, min(sess.totalChunks, ceil(plan.prebufferBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
+                // Fast-start initial cushion for native original/Remux streaming; bounded parallel workers fill up to 64 MB ahead
+                val launchCap = if (plan.isLocal) 4L * 1024 * 1024 else if (plan.transport == "cloud") 8L * 1024 * 1024 else 16L * 1024 * 1024
+                val launchBytes = min(plan.prebufferBytes, launchCap)
+                val headCount = max(1, min(sess.totalChunks, ceil(launchBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
                 val targets = ArrayList<Int>()
                 for (i in 0 until headCount) targets.add(i)
                 if (sess.totalChunks > headCount) targets.add(sess.totalChunks - 1)
+                val nextPos = AtomicInteger(0)
+                val workerCount = min(max(1, plan.concurrency), targets.size)
                 coroutineScope {
-                    targets.map { idx -> async(Dispatchers.IO) { ensureChunkCached(sess, idx) } }.awaitAll()
+                    (0 until workerCount).map {
+                        async(Dispatchers.IO) {
+                            while (true) {
+                                val p = nextPos.getAndIncrement()
+                                if (p >= targets.size) break
+                                ensureChunkCached(sess, targets[p])
+                            }
+                        }
+                    }.awaitAll()
                 }
+                scheduleParallelReadAhead(sess)
             }
             sess.status = "ready"
         } catch (t: Throwable) {

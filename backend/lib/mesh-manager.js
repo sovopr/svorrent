@@ -298,7 +298,7 @@ export class MeshManager {
     return [];
   }
 
-  async startStream({ deviceId, itemId, quality = 'auto', launchPlayer = true, startTimeSec = 0 }) {
+  async startStream({ deviceId, itemId, quality = 'original', launchPlayer = true, startTimeSec = 0 }) {
     const peer = this.identityStore.getPeer(deviceId);
     if (!peer) throw new Error('Paired device not found');
 
@@ -352,7 +352,7 @@ export class MeshManager {
     });
   }
 
-  async castToDevice({ targetDeviceId, sourceDeviceId, itemId, quality = 'auto', startTimeSec = 0 }) {
+  async castToDevice({ targetDeviceId, sourceDeviceId, itemId, quality = 'original', startTimeSec = 0 }) {
     const effectiveSource = sourceDeviceId || this.identityStore.state.deviceId;
     return this.meshClient.requestRemotePlay(targetDeviceId, {
       sourceDeviceId: effectiveSource,

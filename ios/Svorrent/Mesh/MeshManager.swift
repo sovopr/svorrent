@@ -105,6 +105,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         var chunkWaiters: [Int: [DispatchSemaphore]] = [:]
         var hlsCache: [Int: Data] = [:]
         var hlsInFlight = Set<Int>()
+        var activeReadAheadWorkers: Int = 0
         var hlsPlaylistRaw: String?
         var activeTransport: String
         var status: String = "buffering"
@@ -1196,25 +1197,58 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         let data = (try sess.fileHandle.read(upToCount: len)) ?? Data()
         sess.ioLock.unlock()
 
-        // Background read-ahead ahead of playhead
-        workQueue.async { [weak self] in
-            guard let self = self else { return }
-            let aheadTarget = min(sess.totalChunks - 1, firstChunk + 8)
-            if firstChunk + 1 <= aheadTarget {
-                for c in (firstChunk + 1)...aheadTarget {
-                    sess.stateLock.lock()
-                    let skip = sess.closed || sess.chunkState[c] != 0
-                    sess.stateLock.unlock()
-                    if !skip { _ = try? self.ensureChunkCached(sess, idx: c) }
-                }
-            }
-        }
+        // Bounded parallel background read-ahead ahead of VLC's playhead (keeps up to 64 MB cached ahead)
+        scheduleParallelReadAhead(sess)
 
         let ratio = Double(end) / Double(max(1, sess.item.size))
         if ratio >= 0.02 && ratio <= 0.96 && sess.item.duration > 30 {
             recordLocalResume(itemKey: sess.item.itemId, title: sess.item.title, posSec: Int((ratio * Double(sess.item.duration)).rounded()), durationSec: sess.item.duration, sourceDeviceId: sess.deviceId)
         }
         return data
+    }
+
+    private func scheduleParallelReadAhead(_ sess: LocalProxySession) {
+        let maxWorkers = max(1, min(6, sess.plan.concurrency))
+        let windowChunks = max(16, min(128, (64 * 1024 * 1024) / max(1, sess.plan.chunkSize)))
+
+        sess.stateLock.lock()
+        let needToSpawn = sess.closed ? 0 : max(0, maxWorkers - sess.activeReadAheadWorkers)
+        sess.activeReadAheadWorkers += needToSpawn
+        sess.stateLock.unlock()
+
+        for _ in 0..<needToSpawn {
+            workQueue.async { [weak self] in
+                defer {
+                    sess.stateLock.lock()
+                    sess.activeReadAheadWorkers = max(0, sess.activeReadAheadWorkers - 1)
+                    sess.stateLock.unlock()
+                }
+                guard let self = self else { return }
+                while true {
+                    var nextChunk: Int?
+                    sess.stateLock.lock()
+                    if !sess.closed {
+                        let startIdx = max(0, sess.readCursorChunk + 1)
+                        let endIdx = min(sess.totalChunks - 1, startIdx + windowChunks)
+                        if startIdx <= endIdx {
+                            for c in startIdx...endIdx {
+                                if sess.chunkState[c] == 0 {
+                                    nextChunk = c
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    sess.stateLock.unlock()
+                    guard let idx = nextChunk else { break }
+                    do {
+                        try self.ensureChunkCached(sess, idx: idx)
+                    } catch {
+                        break
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - LAN UDP Discovery (239.255.77.83:51591)
@@ -1897,7 +1931,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
     }
 
     // MARK: - Stream Preparation, Copy, Remote Cast, Remote Download
-    func prepareStream(targetDeviceId: String, itemId: String, quality: String = "auto", startTimeSec: Int = 0) async throws -> MeshActiveStreamState {
+    func prepareStream(targetDeviceId: String, itemId: String, quality: String = "original", startTimeSec: Int = 0) async throws -> MeshActiveStreamState {
         try await withCheckedThrowingContinuation { cont in
             workQueue.async { [weak self] in
                 guard let self = self else {
@@ -1962,22 +1996,45 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                 // Immediately begin pre-warming segments 1 and 2 in background so 1080p/720p plays smoothly
                 prefetchHlsSegments(sess, startIdx: 1, count: 2)
             } else {
-                let headCount = max(1, min(sess.totalChunks, Int(ceil(Double(plan.prebufferBytes) / Double(plan.chunkSize)))))
+                // Fast-start initial cushion for native original/Remux streaming; background workers keep filling up to 64 MB ahead
+                let launchCap: Int64 = plan.isLocal ? (4 * 1024 * 1024) : (plan.transport == "cloud" ? (8 * 1024 * 1024) : (16 * 1024 * 1024))
+                let launchBytes = min(plan.prebufferBytes, launchCap)
+                let headCount = max(1, min(sess.totalChunks, Int(ceil(Double(launchBytes) / Double(plan.chunkSize)))))
                 var targets = Array(0..<headCount)
                 if sess.totalChunks > headCount { targets.append(sess.totalChunks - 1) }
-                let group = DispatchGroup()
+
+                let workerCount = max(1, min(plan.concurrency, targets.count))
+                let cursorLock = NSLock()
+                var nextPos = 0
                 var firstErr: Error?
-                let errLock = NSLock()
-                for idx in targets {
+                let group = DispatchGroup()
+                for _ in 0..<workerCount {
                     group.enter()
                     workQueue.async {
                         defer { group.leave() }
-                        do { try self.ensureChunkCached(sess, idx: idx) }
-                        catch { errLock.lock(); if firstErr == nil { firstErr = error }; errLock.unlock() }
+                        while true {
+                            cursorLock.lock()
+                            if firstErr != nil || nextPos >= targets.count {
+                                cursorLock.unlock()
+                                return
+                            }
+                            let idx = targets[nextPos]
+                            nextPos += 1
+                            cursorLock.unlock()
+                            do {
+                                try self.ensureChunkCached(sess, idx: idx)
+                            } catch {
+                                cursorLock.lock()
+                                if firstErr == nil { firstErr = error }
+                                cursorLock.unlock()
+                                return
+                            }
+                        }
                     }
                 }
                 group.wait()
                 if let err = firstErr { throw err }
+                scheduleParallelReadAhead(sess)
             }
             sess.stateLock.lock(); sess.status = "ready"; sess.stateLock.unlock()
         } catch {

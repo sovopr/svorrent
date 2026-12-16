@@ -608,7 +608,7 @@ enum MeshProtocol {
             bufferSec = min(max(20, Int((Double(dur) * 0.45).rounded())), max(20, Int((Double(dur) * deficit).rounded())))
         }
 
-        let chunkSize: Int = probe.transport == "cloud" ? 192 * 1024 : (probe.transport == "p2p" || fileSize < 2 * 1024 * 1024 ? 256 * 1024 : 1024 * 1024)
+        let chunkSize: Int = probe.transport == "cloud" ? 512 * 1024 : (probe.transport == "p2p" ? 512 * 1024 : (fileSize < 2 * 1024 * 1024 ? 256 * 1024 : 1024 * 1024))
         let rawPrebuf = Int64(((Double(movieBps) / 8.0) * Double(bufferSec)).rounded())
         let maxCushion = min(fileSize, headroom >= 1.05 ? 48 * 1024 * 1024 : 256 * 1024 * 1024)
         let prebuf = min(fileSize, max(min(fileSize, Int64(chunkSize)), min(maxCushion, rawPrebuf)))
@@ -620,11 +620,11 @@ enum MeshProtocol {
             targetBitrateKbps: 0,
             isLocal: false,
             transport: probe.transport,
-            concurrency: probe.transport == "cloud" ? 3 : (probe.rttMs > 40 ? 6 : 4),
+            concurrency: probe.transport == "cloud" ? 4 : (probe.rttMs > 40 ? 6 : 4),
             chunkSize: chunkSize,
             prebufferBytes: prebuf,
             prebufferSeconds: waitSec,
-            recommendation: "Pre-buffering ~\(waitSec)s ahead for bufferless remote playback"
+            recommendation: "Native original quality · parallel buffering over \(probe.transport.uppercased())"
         )
     }
 

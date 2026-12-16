@@ -548,8 +548,9 @@ object MeshProtocol {
             (dur * deficit).roundToInt().coerceIn(20, max(20, (dur * 0.45).roundToInt()))
         }
         val chunkSize = when {
-            probe.transport == "cloud" -> 192 * 1024
-            probe.transport == "p2p" || fileSize < 2 * 1024 * 1024 -> 256 * 1024
+            probe.transport == "cloud" -> 512 * 1024
+            probe.transport == "p2p" -> 512 * 1024
+            fileSize < 2 * 1024 * 1024 -> 256 * 1024
             else -> 1024 * 1024
         }
         val rawPrebuf = ((movieBps / 8.0) * bufferSec).roundToLong()
@@ -562,11 +563,11 @@ object MeshProtocol {
             preset = "original",
             isLocal = false,
             transport = probe.transport,
-            concurrency = if (probe.rttMs > 40) 6 else 4,
+            concurrency = if (probe.transport == "cloud") 4 else if (probe.rttMs > 40) 6 else 4,
             chunkSize = chunkSize,
             prebufferBytes = prebuf,
             prebufferSeconds = waitSec,
-            recommendation = "Pre-buffering ~${waitSec}s ahead for bufferless remote playback"
+            recommendation = "Native original quality · parallel buffering over ${probe.transport.uppercase(Locale.US)}"
         )
     }
 

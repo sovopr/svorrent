@@ -11,8 +11,8 @@ const MAX_READAHEAD_BYTES = 256 * 1024 * 1024; // 256 MB rolling disk cache ahea
 const SESSION_IDLE_TTL_MS = 15 * 60 * 1000;
 
 export const QUALITY_PRESETS = {
+  original: { id: 'original', label: 'Original (Native)' },
   auto: { id: 'auto', label: 'Auto (Smart)' },
-  original: { id: 'original', label: 'Original' },
   '1080p': { id: '1080p', label: '1080p · 8 Mbps', maxHeight: 1080, bitrateKbps: 8000 },
   '720p': { id: '720p', label: '720p · 4.5 Mbps', maxHeight: 720, bitrateKbps: 4500 },
   '480p': { id: '480p', label: '480p · 2.2 Mbps', maxHeight: 480, bitrateKbps: 2200 },
@@ -123,10 +123,10 @@ export function computeStreamPlan({
   const isP2pUdp = probe.transport === 'p2p';
   const isCloud = probe.transport === 'cloud';
   const chunkSize = isCloud
-    ? 192 * 1024
-    : ((isP2pUdp || fileSize < 2 * 1024 * 1024) ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES);
+    ? 512 * 1024
+    : (isP2pUdp ? 512 * 1024 : (fileSize < 2 * 1024 * 1024 ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES));
   const rawPrebuffer = Math.round((movieBps / 8) * bufferSec);
-  const maxCushion = Math.min(fileSize, headroomRatio >= 1.15 ? 48 * 1024 * 1024 : 256 * 1024 * 1024);
+  const maxCushion = Math.min(fileSize, headroomRatio >= 1.05 ? 48 * 1024 * 1024 : 256 * 1024 * 1024);
   const prebufferBytes = Math.min(fileSize, Math.max(Math.min(fileSize, chunkSize), Math.min(maxCushion, rawPrebuffer)));
   const estimatedWaitSec = Math.max(1, Math.ceil((prebufferBytes * 8) / measuredBps));
 
@@ -135,16 +135,16 @@ export function computeStreamPlan({
     preset: 'original',
     isLocal: false,
     transport: probe.transport,
-    concurrency: rttMs > 40 ? 6 : 4,
+    concurrency: isCloud ? 4 : (rttMs > 40 ? 6 : 4),
     chunkSize,
     prebufferBytes,
     prebufferSeconds: estimatedWaitSec,
     measuredBitsPerSec: measuredBps,
     mediaBitrateBps: movieBps,
     headroomRatio: Number(headroomRatio.toFixed(2)),
-    recommendation: headroomRatio >= 1.15
-      ? `Pre-buffering ${Math.round(prebufferBytes / (1024 * 1024))} MB (~${estimatedWaitSec}s) over ${probe.transport.toUpperCase()} for bufferless playback`
-      : `Original quality on slower link — pre-buffering ~${estimatedWaitSec}s ahead for uninterrupted playback`,
+    recommendation: headroomRatio >= 1.05
+      ? `Native original quality · pre-buffering ${Math.round(prebufferBytes / (1024 * 1024))} MB over ${probe.transport.toUpperCase()}`
+      : `Native original quality · parallel buffering over ${probe.transport.toUpperCase()}`,
   };
 }
 
@@ -321,7 +321,12 @@ class BufferedRemoteStream {
       return this.getSnapshot();
     }
 
-    const neededHeadChunks = Math.max(1, Math.min(this.totalChunks, Math.ceil(this.plan.prebufferBytes / this.chunkSize)));
+    // Cap initial blocking launch cushion so VLC opens quickly in native quality while background workers fill up to 256 MB ahead
+    const launchCap = this.plan.isLocal
+      ? 4 * 1024 * 1024
+      : (this.plan.transport === 'cloud' ? 10 * 1024 * 1024 : 20 * 1024 * 1024);
+    const launchBytes = Math.min(this.plan.prebufferBytes, launchCap);
+    const neededHeadChunks = Math.max(1, Math.min(this.totalChunks, Math.ceil(launchBytes / this.chunkSize)));
     const targets = [];
     for (let i = 0; i < neededHeadChunks; i++) targets.push(i);
 

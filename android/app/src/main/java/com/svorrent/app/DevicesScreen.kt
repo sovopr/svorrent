@@ -106,7 +106,7 @@ fun DevicesScreen(
     val state by MeshManager.uiState.collectAsState()
 
     var selectedDeviceId by remember { mutableStateOf("all") }
-    var selectedQuality by remember { mutableStateOf("auto") }
+    var selectedQuality by remember { mutableStateOf("original") }
     var busyKey by remember { mutableStateOf<String?>(null) }
 
     var showLinkDialog by remember { mutableStateOf(false) }
@@ -535,7 +535,7 @@ fun DevicesScreen(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        for ((id, label) in listOf("auto" to "Auto", "original" to "Original", "1080p" to "1080p", "720p" to "720p", "480p" to "480p")) {
+                        for ((id, label) in listOf("original" to "Original (Native)", "auto" to "Auto", "1080p" to "1080p", "720p" to "720p", "480p" to "480p")) {
                             val active = selectedQuality == id
                             Box(
                                 modifier = Modifier

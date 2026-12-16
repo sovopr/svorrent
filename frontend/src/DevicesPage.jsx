@@ -6,6 +6,7 @@ function formatPlatform(platform) {
   if (platform === 'macos') return 'macOS';
   if (platform === 'windows') return 'Windows';
   if (platform === 'android') return 'Android';
+  if (platform === 'ios') return 'iOS';
   if (platform === 'linux') return 'Linux';
   return 'Device';
 }
@@ -68,7 +69,7 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
   const [syncing, setSyncing] = useState(false);
   const [selectedDeviceId, setSelectedDeviceId] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [quality, setQuality] = useState('auto');
+  const [quality, setQuality] = useState('original');
   const [busyItems, setBusyItems] = useState({});
 
   // Link Device modal
@@ -313,11 +314,11 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
   const activeStreams = status?.activeStreams || [];
   const transfers = status?.transfers || [];
   const qualityPresets = status?.qualityPresets || [
+    { id: 'original', label: 'Original (Native)' },
     { id: 'auto', label: 'Auto (Smart)' },
-    { id: 'original', label: 'Original' },
     { id: '1080p', label: '1080p · 8 Mbps' },
-    { id: '720p', label: '720p · 4 Mbps' },
-    { id: '480p', label: '480p · 1.8 Mbps' },
+    { id: '720p', label: '720p · 4.5 Mbps' },
+    { id: '480p', label: '480p · 2.2 Mbps' },
   ];
 
   // Unified media rows across selected saved peer(s)

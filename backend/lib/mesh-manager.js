@@ -25,6 +25,7 @@ export class MeshManager {
     disableStun = process.env.SVORRENT_DISABLE_PUBLIC_DISCOVERY === '1',
     launchPlayerFn = launchMediaUrl,
     onTransferCompleted = null,
+    onRemoteDownload = null,
   }) {
     this.dataDir = dataDir;
     this.downloadDir = downloadDir;
@@ -51,6 +52,7 @@ export class MeshManager {
       transcoder: this.transcoder,
       preferredPort,
       onRemotePlay: (req) => this._handleIncomingRemotePlay(req),
+      onRemoteDownload,
       onPeerPaired: () => {
         this.discovery?.broadcastBeacon();
       },

@@ -70,6 +70,7 @@ export class MeshPeerServer {
     resumeStore = null,
     transcoder = null,
     onRemotePlay = null,
+    onRemoteDownload = null,
     onPeerPaired = null,
     onP2pSignal = null,
     preferredPort = 51590,
@@ -80,6 +81,7 @@ export class MeshPeerServer {
     this.resumeStore = resumeStore;
     this.transcoder = transcoder;
     this.onRemotePlay = onRemotePlay;
+    this.onRemoteDownload = onRemoteDownload;
     this.onPeerPaired = onPeerPaired;
     this.onP2pSignal = onP2pSignal;
     this.preferredPort = preferredPort;
@@ -371,6 +373,7 @@ export class MeshPeerServer {
           hlsTranscode: Boolean(transcodeInfo.available),
           hwEncoder: transcodeInfo.encoder || null,
           remotePlay: Boolean(this.onRemotePlay),
+          remoteDownload: Boolean(this.onRemoteDownload),
         },
       });
     }
@@ -455,6 +458,23 @@ export class MeshPeerServer {
         itemId: body?.itemId,
         quality: body?.quality || 'auto',
         startTimeSec: Number(body?.startTimeSec) || 0,
+      });
+      return jsonRes(200, { ok: true, ...result });
+    }
+
+    // 5b. Remote download queue (Send magnet from iPhone/Android to Mac/PC)
+    if (method === 'POST' && pathname === '/mesh/remote/download') {
+      if (!this.onRemoteDownload) {
+        return jsonRes(501, { error: 'Remote download not enabled on this device' });
+      }
+      const magnet = String(body?.magnet || '').trim();
+      if (!magnet.toLowerCase().startsWith('magnet:?') || magnet.length > 8192) {
+        return jsonRes(400, { error: 'Valid magnet URI is required' });
+      }
+      const result = await this.onRemoteDownload({
+        callerDeviceId,
+        magnet,
+        title: String(body?.title || '').slice(0, 200),
       });
       return jsonRes(200, { ok: true, ...result });
     }

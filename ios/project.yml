@@ -1,0 +1,83 @@
+name: Svorrent
+options:
+  bundleIdPrefix: com.svorrent
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0.12"
+    CURRENT_PROJECT_VERSION: "10012"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+
+targets:
+  Svorrent:
+    type: application
+    platform: iOS
+    sources:
+      - path: Svorrent
+        excludes:
+          - "**/*.md"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.svorrent.ios
+        PRODUCT_NAME: Svorrent
+        INFOPLIST_KEY_CFBundleDisplayName: Svorrent
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIStatusBarStyle: UIStatusBarStyleLightContent
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+    info:
+      path: Svorrent/Info.plist
+      properties:
+        CFBundleDisplayName: Svorrent
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSRequiresIPhoneOS: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen:
+          UIColorName: ""
+        UIUserInterfaceStyle: Dark
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSCameraUsageDescription: "Svorrent uses the camera to scan pairing QR codes on your Mac, Windows PC, or Android device."
+        NSLocalNetworkUsageDescription: "Svorrent discovers and streams media directly across your paired Mac, Windows, and Android devices on your local Wi-Fi or Hotspot."
+        NSBonjourServices:
+          - "_svorrent._tcp"
+        UIBackgroundModes:
+          - audio
+          - fetch
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        LSApplicationQueriesSchemes:
+          - vlc-x-callback
+          - vlc
+          - infuse
+          - outplayer
+          - nplayer-http
+        CFBundleURLTypes:
+          - CFBundleURLName: com.svorrent.ios.links
+            CFBundleURLSchemes:
+              - svorrent
+              - magnet
+
+  SvorrentTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: SvorrentTests
+    dependencies:
+      - target: Svorrent
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.svorrent.ios.tests
+        GENERATE_INFOPLIST_FILE: YES

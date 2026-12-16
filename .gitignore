@@ -30,3 +30,6 @@ dist-android/
 *.keystore
 !android/svorrent-release.keystore
 *.apk
+dist-ios/
+*.ipa
+ios/Svorrent.xcodeproj/

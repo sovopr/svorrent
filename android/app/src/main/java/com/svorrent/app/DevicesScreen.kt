@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -79,6 +80,7 @@ private fun formatMeshTransport(transport: String, online: Boolean): String {
         "lan" -> "Nearby · Wi-Fi"
         "hotspot" -> "Nearby · Hotspot"
         "usb" -> "Nearby · USB"
+        "p2p" -> "Online · Direct P2P"
         "wan" -> "Online · Direct"
         "relay" -> "Online · Relay"
         else -> "Online"
@@ -111,11 +113,13 @@ fun DevicesScreen(
     var pairSession by remember { mutableStateOf<PairingSessionUi?>(null) }
     var pairCodeInput by remember { mutableStateOf("") }
     var pairingBusy by remember { mutableStateOf(false) }
+    var scannerError by remember { mutableStateOf<String?>(null) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
+            scannerError = null
             showLinkDialog = false
             showQrScanner = true
         } else {
@@ -133,6 +137,7 @@ fun DevicesScreen(
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
+            scannerError = null
             showLinkDialog = false
             showQrScanner = true
         } else {
@@ -230,6 +235,7 @@ fun DevicesScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -237,23 +243,30 @@ fun DevicesScreen(
                     Text(
                         text = state.local.deviceName,
                         color = MeshTextPrimary,
-                        fontSize = 13.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     MeshChip("${state.local.localItems.size} local")
-                    if (state.local.meshPort > 0) {
-                        MeshChip("Port ${state.local.meshPort}")
-                    }
                 }
-                if (state.local.lanAddresses.isNotEmpty()) {
-                    Text(
-                        text = state.local.lanAddresses.first(),
-                        color = MeshTextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (state.local.lanAddresses.isNotEmpty()) {
+                        MeshChip(state.local.lanAddresses.first())
+                    } else {
+                        MeshChip("Mobile data · Direct P2P")
+                    }
+                    if (state.local.publicUdpAddress.isNotBlank()) {
+                        MeshChip("P2P ready")
+                    }
+                    if (state.local.relayUrl.isNotBlank()) {
+                        MeshChip(if (state.local.relayConnected) "Relay connected" else "Relay configured")
+                    }
                 }
             }
         }
@@ -285,7 +298,8 @@ fun DevicesScreen(
                     Text(
                         text = "Tap Scan QR to point your camera at Svorrent on your Mac or Windows PC, or enter a pairing code manually.",
                         color = MeshTextSecondary,
-                        fontSize = 12.sp
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -642,8 +656,11 @@ fun DevicesScreen(
     if (showQrScanner) {
         QrScannerDialog(
             isLinking = pairingBusy,
+            errorMessage = scannerError,
+            onClearError = { scannerError = null },
             onQrScanned = { rawQr ->
                 if (!pairingBusy) {
+                    scannerError = null
                     pairingBusy = true
                     scope.launch {
                         try {
@@ -651,7 +668,7 @@ fun DevicesScreen(
                             Toast.makeText(context, "Linked ${paired.deviceName}", Toast.LENGTH_SHORT).show()
                             showQrScanner = false
                         } catch (t: Throwable) {
-                            Toast.makeText(context, t.message ?: "Pairing failed", Toast.LENGTH_LONG).show()
+                            scannerError = t.message ?: "Pairing failed"
                         } finally {
                             pairingBusy = false
                         }
@@ -659,13 +676,17 @@ fun DevicesScreen(
                 }
             },
             onSwitchToManual = {
+                scannerError = null
                 showQrScanner = false
                 pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
                 linkTab = "enter"
                 pairCodeInput = ""
                 showLinkDialog = true
             },
-            onDismiss = { showQrScanner = false }
+            onDismiss = {
+                scannerError = null
+                showQrScanner = false
+            }
         )
     }
 
@@ -805,7 +826,9 @@ private fun MeshActionButton(
             text = label,
             color = if (!enabled) MeshTextMuted else if (primary) Color.White else MeshTextPrimary,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

@@ -114,7 +114,8 @@ export function computeStreamPlan({
     bufferSec = Math.round(Math.max(20, Math.min(duration * 0.45, duration * deficitFraction)));
   }
 
-  const chunkSize = fileSize < 2 * 1024 * 1024 ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES;
+  const isP2pUdp = probe.transport === 'p2p';
+  const chunkSize = (isP2pUdp || fileSize < 2 * 1024 * 1024) ? SMALL_FILE_CHUNK_BYTES : DEFAULT_WAN_CHUNK_BYTES;
   const rawPrebuffer = Math.round((movieBps / 8) * bufferSec);
   const maxCushion = Math.min(fileSize, headroomRatio >= 1.15 ? 48 * 1024 * 1024 : 256 * 1024 * 1024);
   const prebufferBytes = Math.min(fileSize, Math.max(Math.min(fileSize, chunkSize), Math.min(maxCushion, rawPrebuffer)));

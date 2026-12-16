@@ -66,6 +66,7 @@ data class PairedDeviceInfo(
     val meshId: String,
     val meshSecret: String,
     val lanAddresses: List<String> = emptyList(),
+    val publicUdpAddress: String = "",
     val remoteEndpoint: String = "",
     val relayUrl: String = "",
     val addedAt: Long = 0L,
@@ -98,6 +99,7 @@ data class PairingPayload(
     val meshSecret: String,
     val pairToken: String,
     val lanAddresses: List<String>,
+    val publicUdpAddress: String = "",
     val remoteEndpoint: String,
     val relayUrl: String
 )
@@ -172,6 +174,7 @@ data class MeshLocalDeviceState(
     val meshId: String = "",
     val meshPort: Int = 0,
     val lanAddresses: List<String> = emptyList(),
+    val publicUdpAddress: String = "",
     val relayUrl: String = "",
     val remoteEndpoint: String = "",
     val relayConnected: Boolean = false,
@@ -446,6 +449,7 @@ object MeshProtocol {
             meshSecret = meshSecret,
             pairToken = pairToken,
             lanAddresses = lanAddrs,
+            publicUdpAddress = parseSafeEndpoint(params["u"])?.address ?: "",
             remoteEndpoint = parseSafeEndpoint(params["e"])?.origin ?: "",
             relayUrl = parseSafeEndpoint(params["r"])?.origin ?: ""
         )
@@ -484,7 +488,7 @@ object MeshProtocol {
                 isLocal = isLocal,
                 transport = probe.transport,
                 concurrency = if (isLocal) 2 else 4,
-                chunkSize = if (fileSize < 2 * 1024 * 1024) 256 * 1024 else 1024 * 1024,
+                chunkSize = if (probe.transport == "p2p" || fileSize < 2 * 1024 * 1024) 256 * 1024 else 1024 * 1024,
                 prebufferBytes = min(fileSize, if (isLocal) 1024 * 1024L else 4 * 1024 * 1024L),
                 prebufferSeconds = if (isLocal) 2 else 6,
                 recommendation = if (probe.hostSupportsTranscode) "Transcoding to $requestedQuality HLS" else "Buffered original stream"
@@ -527,7 +531,7 @@ object MeshProtocol {
                 isLocal = false,
                 transport = probe.transport,
                 concurrency = 4,
-                chunkSize = 1024 * 1024,
+                chunkSize = if (probe.transport == "p2p") 256 * 1024 else 1024 * 1024,
                 prebufferBytes = min(fileSize, 4 * 1024 * 1024L),
                 prebufferSeconds = 8,
                 recommendation = "Auto-fitted to $chosen HLS for bufferless remote playback"
@@ -540,7 +544,7 @@ object MeshProtocol {
             val deficit = max(0.05, 1.0 - (measured.toDouble() / movieBps.toDouble()) * 0.9)
             (dur * deficit).roundToInt().coerceIn(20, max(20, (dur * 0.45).roundToInt()))
         }
-        val chunkSize = if (fileSize < 2 * 1024 * 1024) 256 * 1024 else 1024 * 1024
+        val chunkSize = if (probe.transport == "p2p" || fileSize < 2 * 1024 * 1024) 256 * 1024 else 1024 * 1024
         val rawPrebuf = ((movieBps / 8.0) * bufferSec).roundToLong()
         val maxCushion = min(fileSize, if (headroom >= 1.15) 48 * 1024 * 1024L else 256 * 1024 * 1024L)
         val prebuf = min(fileSize, max(min(fileSize, chunkSize.toLong()), min(maxCushion, rawPrebuf)))
@@ -572,6 +576,29 @@ object MeshProtocol {
             "srt" -> "application/x-subrip; charset=utf-8"
             "vtt" -> "text/vtt; charset=utf-8"
             else -> "application/octet-stream"
+        }
+    }
+
+    fun formatPairingUnreachableError(
+        targetDeviceName: String,
+        targetLanAddresses: List<String>,
+        localLanAddresses: List<String>,
+        hasRelayConfigured: Boolean,
+        rawCause: String?
+    ): String {
+        val targetAddr = targetLanAddresses.firstOrNull() ?: "host"
+        if (localLanAddresses.isEmpty() && !hasRelayConfigured) {
+            return "Could not reach $targetDeviceName ($targetAddr) via mobile data or Direct P2P UDP. Make sure Svorrent is updated & open on $targetDeviceName, or try the same Wi-Fi / Hotspot."
+        }
+        if (localLanAddresses.isNotEmpty() && !hasRelayConfigured) {
+            val localIp = localLanAddresses.first().substringBefore(":")
+            return "Could not reach $targetDeviceName ($targetAddr) from $localIp over Wi-Fi or Direct P2P UDP. Keep the QR open on $targetDeviceName, update both apps, or use your phone's Hotspot."
+        }
+        val detail = rawCause?.take(120)?.ifBlank { null }
+        return if (detail != null) {
+            "Could not connect to $targetDeviceName ($targetAddr): $detail"
+        } else {
+            "Could not connect to $targetDeviceName ($targetAddr). Check that Svorrent is open on both devices."
         }
     }
 }

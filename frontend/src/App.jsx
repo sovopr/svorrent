@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { SearchPage } from './SearchPage';
 import { DiscoverPage } from './DiscoverPage';
 import { DownloadsManager } from './DownloadsManager';
+import { DevicesPage } from './DevicesPage';
 import { NetworksPage } from './NetworksPage';
 import { Icon } from './Icon';
 import { apiGet, apiPost, formatSpeed, prefetchDiscoverFeed } from './lib';
@@ -13,6 +14,7 @@ const routeFromPath = () => {
     return 'homepage';
   }
   if (p === '/downloads' || (p === '/' && h === 'downloads')) return 'downloads';
+  if (p === '/devices' || (p === '/' && h === 'devices')) return 'devices';
   if (p === '/networks' || (p === '/' && h === 'networks')) return 'networks';
   return 'search';
 };
@@ -94,6 +96,8 @@ function App() {
         ? 'Homepage · Svorrent'
         : route === 'downloads'
         ? 'Downloads · Svorrent'
+        : route === 'devices'
+        ? 'Devices · Svorrent'
         : route === 'networks'
         ? 'Networks · Svorrent'
         : 'Svorrent';
@@ -127,6 +131,8 @@ function App() {
         ? '/homepage'
         : next === 'downloads'
         ? '/downloads'
+        : next === 'devices'
+        ? '/devices'
         : next === 'networks'
         ? '/networks'
         : '/';
@@ -251,6 +257,15 @@ function App() {
               {downloads.length > 0 && <span className="tab-count">{downloads.length}</span>}
             </a>
             <a
+              id="nav-devices"
+              href="/devices"
+              aria-current={route === 'devices' ? 'page' : undefined}
+              className={`tab ${route === 'devices' ? 'is-active' : ''}`}
+              onClick={(e) => followRoute(e, 'devices')}
+            >
+              Devices
+            </a>
+            <a
               id="nav-networks"
               href="/networks"
               aria-current={route === 'networks' ? 'page' : undefined}
@@ -335,6 +350,8 @@ function App() {
             ? 'Search'
             : route === 'downloads'
             ? 'Downloads'
+            : route === 'devices'
+            ? 'Devices'
             : 'Networks'
         }
       >
@@ -365,6 +382,13 @@ function App() {
             refresh={refreshTorrents}
             notify={notify}
             onGoSearch={handleGoSearch}
+          />
+        </div>
+        <div style={{ display: route === 'devices' ? 'block' : 'none' }}>
+          <DevicesPage
+            notify={notify}
+            isActive={route === 'devices'}
+            onLocalLibraryChanged={refreshTorrents}
           />
         </div>
         <div style={{ display: route === 'networks' ? 'block' : 'none' }}>

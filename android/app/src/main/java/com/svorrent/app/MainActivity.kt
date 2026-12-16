@@ -97,6 +97,7 @@ class MainActivity : ComponentActivity() {
         }
 
         SvorrentEngine.init(applicationContext)
+        MeshManager.init(applicationContext)
         SvorrentEngineService.ensureRunning(applicationContext)
         requestNecessaryPermissions()
         handleIncomingMagnetIntent(intent)
@@ -147,6 +148,16 @@ class MainActivity : ComponentActivity() {
         if (data.startsWith("magnet:?", ignoreCase = true)) {
             SvorrentEngine.addMagnet(data).onSuccess {
                 Toast.makeText(this, "Added magnet to Downloads", Toast.LENGTH_SHORT).show()
+            }
+        } else if (data.startsWith("svorrent://pair?", ignoreCase = true)) {
+            lifecycleScope.launch {
+                runCatching { MeshManager.pairWithCode(data) }
+                    .onSuccess { peer ->
+                        Toast.makeText(this@MainActivity, "Linked ${peer.deviceName}", Toast.LENGTH_LONG).show()
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(this@MainActivity, err.message ?: "Pairing failed", Toast.LENGTH_LONG).show()
+                    }
             }
         }
     }
@@ -276,6 +287,13 @@ fun SvorrentApp() {
     val netSnapshot by SvorrentEngine.networkSnapshot.collectAsState()
     val autoStopSeeding by SvorrentEngine.autoStopSeeding.collectAsState()
     val updateState by AutoUpdater.state.collectAsState()
+    val meshUiState by MeshManager.uiState.collectAsState()
+
+    LaunchedEffect(Unit) {
+        MeshManager.remotePlayEvents.collect { evt ->
+            launchVideoStreamUrl(context, evt.streamUrl, evt.title, evt.subtitlePath, evt.startTimeSec)
+        }
+    }
 
     var currentTab by remember { mutableStateOf("search") }
     var externalSearchQuery by remember { mutableStateOf<String?>(null) }
@@ -423,6 +441,12 @@ fun SvorrentApp() {
                         onClick = { currentTab = "downloads" }
                     )
                     TopNavTab(
+                        label = "Devices",
+                        badgeCount = meshUiState.peers.count { it.online }.takeIf { it > 0 },
+                        selected = currentTab == "devices",
+                        onClick = { currentTab = "devices" }
+                    )
+                    TopNavTab(
                         label = "Networks",
                         badgeCount = netSnapshot.bondedCount.takeIf { it > 1 },
                         selected = currentTab == "networks",
@@ -479,6 +503,11 @@ fun SvorrentApp() {
                         } else {
                             Toast.makeText(context, torrent.playReason, Toast.LENGTH_SHORT).show()
                         }
+                    }
+                )
+                "devices" -> DevicesScreen(
+                    onOpenStreamUrl = { url, title, subPath, startSec ->
+                        launchVideoStreamUrl(context, url, title, subPath, startSec)
                     }
                 )
                 "networks" -> NetworksScreen(
@@ -2757,6 +2786,41 @@ private fun launchVideoPlayer(context: Context, file: File) {
         }
         context.startActivity(Intent.createChooser(intent, "Play video with"))
     } catch (e: Exception) {
+        Toast.makeText(context, "No video player found (install VLC for Android)", Toast.LENGTH_LONG).show()
+    }
+}
+
+private fun launchVideoStreamUrl(
+    context: Context,
+    streamUrl: String,
+    title: String,
+    subtitlePath: String?,
+    startTimeSec: Int
+) {
+    // Keep Svorrent foreground service active while VLC/player reads from our localhost proxy
+    SvorrentEngineService.ensureRunning(context)
+    try {
+        val uri = android.net.Uri.parse(streamUrl)
+        val mime = if (streamUrl.endsWith(".m3u8")) "application/x-mpegURL" else "video/*"
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra("title", title)
+            if (startTimeSec > 5) {
+                putExtra("from_start", false)
+                putExtra("position", startTimeSec.toLong() * 1000L)
+            }
+            if (!subtitlePath.isNullOrBlank()) {
+                val subFile = File(subtitlePath)
+                if (subFile.exists()) {
+                    val subUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", subFile)
+                    putExtra("subtitles_location", subUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+        }
+        context.startActivity(Intent.createChooser(intent, "Stream with"))
+    } catch (_: Exception) {
         Toast.makeText(context, "No video player found (install VLC for Android)", Toast.LENGTH_LONG).show()
     }
 }

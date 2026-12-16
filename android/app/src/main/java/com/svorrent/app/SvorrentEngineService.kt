@@ -30,7 +30,7 @@ class SvorrentEngineService : Service() {
         createNotificationChannel()
 
         val initialActive = SvorrentEngine.torrents.value.filter { !it.done && !it.paused }
-        if (initialActive.isEmpty()) {
+        if (initialActive.isEmpty() && !MeshManager.hasActiveOperations()) {
             promoteToForeground("Svorrent", "Idle", isOngoing = false)
             stopEngineService()
             return
@@ -43,8 +43,9 @@ class SvorrentEngineService : Service() {
                 try {
                     val list = SvorrentEngine.torrents.value
                     val active = list.filter { !it.done && !it.paused }
+                    val meshBusy = MeshManager.hasActiveOperations()
 
-                    if (active.isEmpty()) {
+                    if (active.isEmpty() && !meshBusy) {
                         stopEngineService()
                         break
                     }
@@ -53,8 +54,14 @@ class SvorrentEngineService : Service() {
                     val up = list.filter { !it.paused }.sumOf { it.uploadSpeed }
                     val net = SvorrentEngine.networkSnapshot.value
 
-                    val title = "↓ ${Formatters.formatSpeed(down)}  ·  ↑ ${Formatters.formatSpeed(up)}"
-                    val sub = if (net.bondedCount > 1) {
+                    val title = if (active.isEmpty() && meshBusy) {
+                        "Svorrent · Device stream active"
+                    } else {
+                        "↓ ${Formatters.formatSpeed(down)}  ·  ↑ ${Formatters.formatSpeed(up)}"
+                    }
+                    val sub = if (active.isEmpty() && meshBusy) {
+                        "Streaming or copying media across paired devices"
+                    } else if (net.bondedCount > 1) {
                         "${active.size} active · Bonded (${net.bondedCount} networks)"
                     } else {
                         "${active.size} active transfer${if (active.size == 1) "" else "s"}"
@@ -88,7 +95,7 @@ class SvorrentEngineService : Service() {
         createNotificationChannel()
         val list = SvorrentEngine.torrents.value
         val active = list.filter { !it.done && !it.paused }
-        if (active.isEmpty()) {
+        if (active.isEmpty() && !MeshManager.hasActiveOperations()) {
             promoteToForeground("Svorrent", "Idle", isOngoing = false)
             stopEngineService()
             return START_NOT_STICKY
@@ -105,7 +112,7 @@ class SvorrentEngineService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         isAppInForeground = false
         val active = SvorrentEngine.torrents.value.filter { !it.done && !it.paused }
-        if (active.isEmpty()) {
+        if (active.isEmpty() && !MeshManager.hasActiveOperations()) {
             stopEngineService()
         }
         super.onTaskRemoved(rootIntent)
@@ -216,8 +223,8 @@ class SvorrentEngineService : Service() {
 
         fun ensureRunning(context: Context) {
             val active = SvorrentEngine.torrents.value.filter { !it.done && !it.paused }
-            // Only spawn foreground service if there are active transfers running
-            if (active.isEmpty()) return
+            // Keep foreground service running for active torrents or active device streams/copies
+            if (active.isEmpty() && !MeshManager.hasActiveOperations()) return
             if (isServiceRunning) return
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, SvorrentEngineService::class.java)
@@ -233,7 +240,7 @@ class SvorrentEngineService : Service() {
 
         fun stopIfIdle(context: Context) {
             val active = SvorrentEngine.torrents.value.filter { !it.done && !it.paused }
-            if (active.isEmpty() && isServiceRunning) {
+            if (active.isEmpty() && !MeshManager.hasActiveOperations() && isServiceRunning) {
                 val appCtx = context.applicationContext
                 val stopIntent = Intent(appCtx, SvorrentEngineService::class.java).apply {
                     action = ACTION_STOP

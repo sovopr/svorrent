@@ -1,0 +1,242 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import express from 'express';
+
+import { MeshResumeStore } from '../lib/mesh-resume.js';
+import { MeshTranscoder, findFfmpeg } from '../lib/mesh-transcode.js';
+import { MeshManager } from '../lib/mesh-manager.js';
+import { FolderScanner } from '../lib/scanner.js';
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function hasWorkingFfmpeg() {
+  try {
+    execFileSync(findFfmpeg(), ['-version'], { stdio: 'ignore', timeout: 4000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('Phase 3: Cross-device resume store merges last-write-wins, matches by title, and resets near end credits', () => {
+  const dir = makeTempDir('svorrent-resume-');
+  try {
+    const store = new MeshResumeStore(dir, {
+      getLocalDevice: () => ({ deviceId: 'dev_mac', deviceName: 'MacBook Pro' }),
+    });
+
+    store.recordLocalProgress({
+      itemKey: 'item_a',
+      title: 'Blade.Runner.2049.2160p.mkv',
+      positionSec: 1840,
+      durationSec: 9800,
+    });
+
+    assert.equal(store.get('item_a').positionSec, 1840);
+    assert.equal(store.findByTitle('Blade Runner 2049 2160p.mp4').positionSec, 1840);
+
+    // Newer remote entry overrides local entry; older remote entry is ignored
+    const now = Date.now();
+    store.mergeRemote([
+      {
+        itemKey: 'item_a',
+        title: 'Blade.Runner.2049.2160p.mkv',
+        positionSec: 3600,
+        durationSec: 9800,
+        progressRatio: 0.367,
+        updatedByDeviceId: 'dev_phone',
+        updatedByDeviceName: 'Galaxy S24',
+        updatedAt: now + 5000,
+      },
+      {
+        itemKey: 'item_a',
+        title: 'Blade.Runner.2049.2160p.mkv',
+        positionSec: 120,
+        durationSec: 9800,
+        progressRatio: 0.012,
+        updatedAt: now - 5000,
+      },
+    ]);
+    assert.equal(store.get('item_a').positionSec, 3600);
+    assert.equal(store.get('item_a').updatedByDeviceName, 'Galaxy S24');
+
+    // Near end credits (>= 93%) resets positionSec to 0 and marks completed
+    store.recordLocalProgress({
+      itemKey: 'item_b',
+      title: 'ShortFilm.mkv',
+      positionSec: 950,
+      durationSec: 1000,
+    });
+    assert.equal(store.get('item_b').positionSec, 0);
+    assert.equal(store.get('item_b').completed, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 3: Real hardware/software HLS VOD transcode + VLC proxy playlist/segment delivery + remote cast + resume sync', async (t) => {
+  if (!hasWorkingFfmpeg()) {
+    t.skip('ffmpeg not available in environment');
+    return;
+  }
+
+  const dirA = makeTempDir('svorrent-p3-a-');
+  const dlA = path.join(dirA, 'downloads');
+  const dirB = makeTempDir('svorrent-p3-b-');
+  const dlB = path.join(dirB, 'downloads');
+  fs.mkdirSync(dlA, { recursive: true });
+  fs.mkdirSync(dlB, { recursive: true });
+
+  // Synthesize a genuine 6-second 720p H.264/AAC MP4 video using ffmpeg
+  const sampleFile = path.join(dlA, 'Sample.Movie.2026.1080p.mp4');
+  execFileSync(findFfmpeg(), [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'testsrc=duration=6:size=640x360:rate=24',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-shortest',
+    '-y', sampleFile,
+  ], { timeout: 15000 });
+
+  const mockArchive = { getAll: () => [], findMatchForDiskItem: () => null };
+  const launchedUrlsA = [];
+  const launchedUrlsB = [];
+
+  const scannerA = new FolderScanner(dlA, () => ({ torrents: [] }), () => mockArchive);
+  const scannerB = new FolderScanner(dlB, () => ({ torrents: [] }), () => mockArchive);
+
+  let proxyPortB = 0;
+  const managerA = new MeshManager({
+    dataDir: dirA,
+    downloadDir: dlA,
+    getClient: () => ({ torrents: [] }),
+    getFolderScanner: () => scannerA,
+    getLocalApiPort: () => 0,
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+    launchPlayerFn: (url, opts, cb) => {
+      launchedUrlsA.push({ url, opts });
+      cb(null, 'MockVLC');
+    },
+  });
+
+  const managerB = new MeshManager({
+    dataDir: dirB,
+    downloadDir: dlB,
+    getClient: () => ({ torrents: [] }),
+    getFolderScanner: () => scannerB,
+    getLocalApiPort: () => proxyPortB,
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+    launchPlayerFn: (url, opts, cb) => {
+      launchedUrlsB.push({ url, opts });
+      cb(null, 'MockVLC');
+    },
+  });
+
+  const appB = express();
+  appB.get('/api/mesh/proxy/:sessionId/hls/index.m3u8', (req, res) => managerB.streamProxy.handleProxyHlsPlaylist(req, res));
+  appB.get('/api/mesh/proxy/:sessionId/hls/seg/:segIndex.ts', (req, res) => managerB.streamProxy.handleProxyHlsSegment(req, res));
+  appB.get('/api/mesh/proxy/:sessionId/:filename', (req, res) => managerB.streamProxy.handleProxyMediaRequest(req, res));
+  const srvB = await new Promise((resolve) => {
+    const s = appB.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  proxyPortB = srvB.address().port;
+
+  try {
+    const portA = await managerA.start();
+    const portB = await managerB.start();
+
+    // Verify transcoder capability detection
+    const caps = await managerA.transcoder.getCapabilities();
+    assert.equal(caps.available, true);
+    assert.ok(caps.encoder);
+
+    // Pair B -> A via loopback address
+    const pairSession = managerA.identityStore.createPairingSession(portA, { extraAddresses: [`127.0.0.1:${portA}`] });
+    await managerB.pairWithCode(pairSession.code);
+    // Ensure A also knows B's loopback address for remote cast test
+    managerA.identityStore.upsertPeer({
+      deviceId: managerB.identityStore.state.deviceId,
+      lanAddresses: [`127.0.0.1:${portB}`],
+    });
+
+    // Sync catalog on B
+    const synced = await managerB.syncPeer(managerA.identityStore.state.deviceId);
+    assert.equal(synced.online, true);
+    assert.equal(synced.items.length, 1);
+    const item = synced.items[0];
+
+    // 1. Start a Phase 3 hardware-transcoded 480p HLS stream from A -> B's localhost proxy
+    const stream = await managerB.startStream({
+      deviceId: managerA.identityStore.state.deviceId,
+      itemId: item.itemId,
+      quality: '480p',
+      launchPlayer: true,
+    });
+    assert.equal(stream.mode, 'hls-transcode');
+    assert.equal(stream.player, 'MockVLC');
+    assert.match(stream.localUrl, /\/hls\/index\.m3u8$/);
+    assert.equal(launchedUrlsB.length, 1);
+
+    // Fetch HLS VOD playlist as VLC would
+    const plRes = await fetch(stream.localUrl);
+    assert.equal(plRes.status, 200);
+    const m3u8 = await plRes.text();
+    assert.ok(m3u8.includes('#EXTM3U'));
+    assert.ok(m3u8.includes('#EXT-X-ENDLIST'));
+    assert.ok(m3u8.includes(`/api/mesh/proxy/${stream.sessionId}/hls/seg/0.ts`));
+    assert.ok(m3u8.includes(`/api/mesh/proxy/${stream.sessionId}/hls/seg/1.ts`));
+
+    // Fetch real transcoded MPEG-TS segment 0 and verify MPEG-TS sync byte (0x47)
+    const seg0Res = await fetch(`http://127.0.0.1:${proxyPortB}/api/mesh/proxy/${stream.sessionId}/hls/seg/0.ts`);
+    assert.equal(seg0Res.status, 200);
+    const seg0Buf = Buffer.from(await seg0Res.arrayBuffer());
+    assert.ok(seg0Buf.length > 4096);
+    assert.equal(seg0Buf[0], 0x47); // Valid MPEG-TS packet sync byte
+
+    // Fetch segment 1 (seek test)
+    const seg1Res = await fetch(`http://127.0.0.1:${proxyPortB}/api/mesh/proxy/${stream.sessionId}/hls/seg/1.ts`);
+    assert.equal(seg1Res.status, 200);
+    const seg1Buf = Buffer.from(await seg1Res.arrayBuffer());
+    assert.ok(seg1Buf.length > 1024);
+    assert.equal(seg1Buf[0], 0x47);
+
+    // 2. Record resume progress on B and sync back to A
+    managerB.resumeStore.recordLocalProgress({
+      itemKey: item.itemId,
+      title: item.title,
+      positionSec: 420,
+      durationSec: 5400,
+    });
+    await managerB.syncPeer(managerA.identityStore.state.deviceId);
+    // Allow async resume push to land
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(managerA.resumeStore.get(item.itemId)?.positionSec, 420);
+
+    // 3. Remote Cast: Device A tells Device B to open & play A's movie in B's VLC!
+    const castRes = await managerA.castToDevice({
+      targetDeviceId: managerB.identityStore.state.deviceId,
+      sourceDeviceId: managerA.identityStore.state.deviceId,
+      itemId: item.itemId,
+      quality: 'original',
+    });
+    assert.equal(castRes.ok, true);
+    assert.equal(launchedUrlsB.length, 2);
+    assert.equal(launchedUrlsB[1].opts.startTimeSec, 420);
+  } finally {
+    srvB.close();
+    await managerA.stop();
+    await managerB.stop();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});

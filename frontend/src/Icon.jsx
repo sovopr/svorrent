@@ -24,6 +24,13 @@ const paths = {
   map: <><polygon points="1 3.5 5.5 1.5 10.5 3.5 15 1.5 15 12.5 10.5 14.5 5.5 12.5 1 14.5" /><line x1="5.5" y1="1.5" x2="5.5" y2="12.5" /><line x1="10.5" y1="3.5" x2="10.5" y2="14.5" /></>,
   grid: <><rect x="2" y="2" width="5" height="5" rx="0.5" /><rect x="9" y="2" width="5" height="5" rx="0.5" /><rect x="2" y="9" width="5" height="5" rx="0.5" /><rect x="9" y="9" width="5" height="5" rx="0.5" /></>,
   layers: <><polygon points="8 1.5 14.5 5 8 8.5 1.5 5 8 1.5" /><polyline points="1.5 8 8 11.5 14.5 8" /><polyline points="1.5 11 8 14.5 14.5 11" /></>,
+  laptop: <><rect x="2.5" y="3" width="11" height="7.5" rx="1" /><path d="M1 12.5h14" /></>,
+  smartphone: <><rect x="4.5" y="1.5" width="7" height="13" rx="1.2" /><path d="M7.25 12h1.5" /></>,
+  qr: <><rect x="2" y="2" width="4.5" height="4.5" rx="0.5" /><rect x="9.5" y="2" width="4.5" height="4.5" rx="0.5" /><rect x="2" y="9.5" width="4.5" height="4.5" rx="0.5" /><path d="M9.5 9.5h2v2h-2zM12.5 12.5h1.5v1.5h-1.5zM9.5 13h1.5M13 9.5v1.5" /></>,
+  link: <><path d="M6.5 9.5 9.5 6.5" /><path d="M8.5 4.5 10 3a2.5 2.5 0 0 1 3.5 3.5L12 8" /><path d="M7.5 11.5 6 13a2.5 2.5 0 0 1-3.5-3.5L4 8" /></>,
+  cast: <><path d="M2 12.5a1 1 0 0 1 1 1" /><path d="M2 9.5a4 4 0 0 1 4 4" /><path d="M2 6.5a7 7 0 0 1 7 7" /><path d="M2 4V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-2" /></>,
+  settings: <><circle cx="8" cy="8" r="2.2" /><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1" /></>,
+  key: <><circle cx="5.5" cy="8" r="2.75" /><path d="M8.25 8H14.5M12 8v2.2M14 8v1.6" /></>,
 };
 
 export function Icon({ name, size = 16, className = '' }) {

@@ -17,6 +17,7 @@ struct SvorrentApp: App {
 struct SvorrentRootView: View {
     @ObservedObject var mesh = MeshManager.shared
     @ObservedObject var engine = SwiftTorrentEngine.shared
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var currentTab = "homepage"
     @State private var externalSearchQuery = ""
@@ -28,38 +29,48 @@ struct SvorrentRootView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
-                // Svorrent top header + horizontal monochrome tab bar
+                // Svorrent top header + navigation bar (single sleek desktop-style bar on iPad, compact 2-row on iPhone)
                 VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        Button {
-                            currentTab = "homepage"
-                        } label: {
-                            HStack(spacing: 8) {
-                                SvorrentLogoMark(size: 22)
-                                Text("svorrent")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundColor(SvorrentTheme.textPrimary)
+                    if sizeClass == .regular {
+                        HStack(spacing: 18) {
+                            brandButton
+                            HStack(spacing: 6) {
+                                navTab("Homepage", id: "homepage", badge: nil)
+                                navTab("Search", id: "search", badge: nil)
+                                navTab("Downloads", id: "downloads", badge: engine.torrents.isEmpty ? nil : engine.torrents.count)
+                                let onlineCount = mesh.peers.filter { $0.online }.count
+                                navTab("Devices", id: "devices", badge: onlineCount > 0 ? onlineCount : nil)
+                            }
+                            Spacer()
+                            if mesh.local.cloudRelayConnected {
+                                SvorrentChip(text: "Cloud E2EE")
                             }
                         }
-                        .buttonStyle(.plain)
-                        Spacer()
-                        if mesh.local.cloudRelayConnected {
-                            SvorrentChip(text: "Cloud E2EE")
+                        .padding(.leading, 24)
+                        .padding(.trailing, 28)
+                        .padding(.top, 8)
+                    } else {
+                        HStack(spacing: 8) {
+                            brandButton
+                            Spacer()
+                            if mesh.local.cloudRelayConnected {
+                                SvorrentChip(text: "Cloud E2EE")
+                            }
                         }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .padding(.bottom, 6)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                        .padding(.bottom, 6)
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            navTab("Homepage", id: "homepage", badge: nil)
-                            navTab("Search", id: "search", badge: nil)
-                            navTab("Downloads", id: "downloads", badge: engine.torrents.isEmpty ? nil : engine.torrents.count)
-                            let onlineCount = mesh.peers.filter { $0.online }.count
-                            navTab("Devices", id: "devices", badge: onlineCount > 0 ? onlineCount : nil)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                navTab("Homepage", id: "homepage", badge: nil)
+                                navTab("Search", id: "search", badge: nil)
+                                navTab("Downloads", id: "downloads", badge: engine.torrents.isEmpty ? nil : engine.torrents.count)
+                                let onlineCount = mesh.peers.filter { $0.online }.count
+                                navTab("Devices", id: "devices", badge: onlineCount > 0 ? onlineCount : nil)
+                            }
+                            .padding(.horizontal, 12)
                         }
-                        .padding(.horizontal, 12)
                     }
                     Rectangle().fill(SvorrentTheme.border).frame(height: 1)
                 }
@@ -69,12 +80,16 @@ struct SvorrentRootView: View {
                 Group {
                     switch currentTab {
                     case "homepage":
-                        HomepageView { card in
-                            externalSearchQuery = card.searchQuery
-                            externalSearchCard = card
-                            externalSearchNonce += 1
-                            currentTab = "search"
-                        }
+                        HomepageView(
+                            onSelectCard: { card in
+                                externalSearchQuery = card.searchQuery
+                                externalSearchCard = card
+                                externalSearchNonce += 1
+                                currentTab = "search"
+                            },
+                            onDownloadStarted: { currentTab = "downloads" },
+                            onToast: showToast
+                        )
                     case "search":
                         SearchView(
                             externalQuery: $externalSearchQuery,
@@ -142,6 +157,20 @@ struct SvorrentRootView: View {
             BuiltInVideoPlayerSheet(urlString: req.url, startTimeSec: req.startTimeSec)
                 .ignoresSafeArea()
         }
+    }
+
+    private var brandButton: some View {
+        Button {
+            currentTab = "homepage"
+        } label: {
+            HStack(spacing: 8) {
+                SvorrentLogoMark(size: 22)
+                Text("svorrent")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(SvorrentTheme.textPrimary)
+            }
+        }
+        .buttonStyle(.plain)
     }
 
     private func navTab(_ title: String, id: String, badge: Int?) -> some View {

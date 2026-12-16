@@ -211,5 +211,10 @@ final class MeshSystemTests: XCTestCase {
         )
         XCTAssertEqual(cloudMidPlan.mode, "hls-transcode")
         XCTAssertEqual(cloudMidPlan.preset, "720p")
+
+        let appleRaw = "https://is1-ssl.mzstatic.com/image/thumb/Video211/v4/8e/6a/6c/2000x3000_IPlayRocky.jpg/115x170bb.png"
+        XCTAssertTrue(SearchRepository.upscaleAppleArtworkUrl(appleRaw).hasSuffix("/480x720bb.jpg"))
+        let imdbRaw = "https://m.media-amazon.com/images/M/MV5BMTg1._V1_QL75_UX190_CR0,0,190,281_.jpg"
+        XCTAssertTrue(SearchRepository.upscaleImdbArtworkUrl(imdbRaw).hasSuffix("._V1_UX480_.jpg"))
     }
 }

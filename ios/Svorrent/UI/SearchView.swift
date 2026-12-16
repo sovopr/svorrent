@@ -83,26 +83,27 @@ struct SearchView: View {
                             .foregroundColor(SvorrentTheme.textSecondary)
                         }
 
-                        let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-                        LazyVGrid(columns: cols, spacing: 12) {
+                        let cols = [GridItem(.adaptive(minimum: 124, maximum: 152), spacing: 12)]
+                        LazyVGrid(columns: cols, spacing: 14) {
                             ForEach(posters) { card in
                                 Button {
                                     Task { await fetchTorrents(for: card.searchQuery, card: card) }
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 5) {
+                                    VStack(alignment: .leading, spacing: 6) {
                                         AsyncImage(url: URL(string: card.posterUrl)) { phase in
                                             switch phase {
                                             case .success(let img):
                                                 img.resizable().aspectRatio(2.0 / 3.0, contentMode: .fill).clipped()
                                             default:
                                                 Rectangle().fill(SvorrentTheme.surface2).aspectRatio(2.0 / 3.0, contentMode: .fit)
+                                                    .overlay(Image(systemName: "film").foregroundColor(SvorrentTheme.textMuted))
                                             }
                                         }
-                                        .cornerRadius(6)
-                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(SvorrentTheme.border, lineWidth: 1))
+                                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(SvorrentTheme.border, lineWidth: 1))
 
                                         Text(card.title)
-                                            .font(.system(size: 11.5, weight: .medium))
+                                            .font(.system(size: 12, weight: .medium))
                                             .foregroundColor(SvorrentTheme.textPrimary)
                                             .lineLimit(2)
                                             .multilineTextAlignment(.leading)
@@ -214,7 +215,10 @@ struct SearchView: View {
                         }
                     }
                 }
-                .padding(14)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .frame(maxWidth: 1180, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
         }
         .background(SvorrentTheme.bgDark)
@@ -225,9 +229,9 @@ struct SearchView: View {
         }
         .confirmationDialog("Download destination", isPresented: Binding(get: { selectedItemForAction != nil }, set: { if !$0 { selectedItemForAction = nil } })) {
             if let item = selectedItemForAction {
-                Button("Download on this iPhone") {
+                Button("Download on this device") {
                     SwiftTorrentEngine.shared.addMagnet(item.magnet, preferredTitle: item.title)
-                    onToast("Added to iPhone downloads")
+                    onToast("Download started")
                     onDownloadStarted()
                     selectedItemForAction = nil
                 }

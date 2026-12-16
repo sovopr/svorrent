@@ -68,11 +68,29 @@ export function ensureWireSpeedHook(wire) {
     }
     const raw = realFn() || 0;
     if (wire._pipelineBoostCalls > 0) {
+      const isMinLookup = wire._pipelineBoostCalls === 2;
       wire._pipelineBoostCalls--;
+
+      // Once a peer has proven genuinely slow (< 8 KB/s after delivering >= 64 KB),
+      // avoid inflating its pipeline to 18 blocks and stalling frontier pieces.
+      if (raw > 0 && raw < 8 * 1024 && (wire.downloaded || 0) >= 64 * 1024) {
+        return Math.max(raw * 2, 32 * 1024);
+      }
+
       // Guarantee at least 256 KB/s equivalent request pipeline (~18 blocks in flight)
-      // and scale 2.5x with live peer throughput (up to 8 MB/s equivalent / peer reqq)
-      // so high-RTT internet and cellular peers never stall waiting for block request ACKs.
-      return Math.min(8 * 1024 * 1024, Math.max(raw * 2.5, 256 * 1024));
+      // and scale 2.5x with live peer throughput (up to 16 MB/s equivalent / peer reqq)
+      // so high-RTT internet and gigabit peers never stall waiting for block ACKs.
+      let boosted = Math.min(16 * 1024 * 1024, Math.max(raw * 2.5, 256 * 1024));
+
+      // Keep minOutstandingRequests below a peer's advertised reqq cap (~60% watermark)
+      // so WebTorrent batches refills instead of rescanning all pieces on every 16 KB block.
+      const reqq = wire.peerExtendedHandshake?.reqq;
+      if (isMinLookup && typeof reqq === 'number' && reqq > 4) {
+        const maxMinBlocks = Math.max(2, Math.floor(reqq * 0.6));
+        const maxMinSpeed = Math.max(32 * 1024, (maxMinBlocks - 2) * 16384 * 2);
+        boosted = Math.min(boosted, maxMinSpeed);
+      }
+      return boosted;
     }
     return raw;
   };
@@ -112,9 +130,48 @@ export function installSwarmPipelineAccelerator(torrent) {
       }
     };
   }
+
+  // WebTorrent's _hotswap releases internal piece reservations without sending a BitTorrent
+  // CANCEL message to the slow wire, causing wasted duplicate block traffic. Send CANCEL and
+  // deduplicate piece._cancellations so the replaced peer immediately stops sending those blocks.
+  if (typeof torrent.on === 'function') {
+    torrent.on('hotswap', (coldWire, _hotWire, index) => {
+      if (!coldWire || coldWire.destroyed || typeof coldWire.cancel !== 'function' || !Array.isArray(coldWire.requests)) {
+        return;
+      }
+      const toCancel = coldWire.requests.filter((req) => req && req.piece === index);
+      if (toCancel.length === 0) return;
+      for (const req of toCancel) {
+        try {
+          coldWire.cancel(index, req.offset, req.length);
+        } catch {}
+      }
+      const piece = torrent.pieces?.[index];
+      if (piece && Array.isArray(piece._cancellations) && piece._cancellations.length > 1) {
+        piece._cancellations = Array.from(new Set(piece._cancellations));
+      }
+    });
+  }
+
+  // WebTorrent 3.x checks client.maxConns inside _drain(), ignoring per-torrent maxConns.
+  // Enforce torrent.maxConns on completed seeding torrents so they do not starve active downloads.
+  if (typeof torrent._drain === 'function') {
+    const origDrain = torrent._drain;
+    torrent._drain = function (...args) {
+      if (
+        this.done &&
+        typeof this.maxConns === 'number' &&
+        this.maxConns > 0 &&
+        (this._numConns || 0) + (this._numPending || 0) >= this.maxConns
+      ) {
+        return;
+      }
+      return origDrain.apply(this, args);
+    };
+  }
 }
 
-export function updateCriticalFrontier(torrent, windowSize = 12) {
+export function updateCriticalFrontier(torrent, windowSize = 4) {
   if (!torrent || torrent.destroyed || !torrent.ready || !torrent.bitfield || !torrent.pieces?.length) return;
   if (!Array.isArray(torrent._critical)) return;
 
@@ -122,8 +179,10 @@ export function updateCriticalFrontier(torrent, windowSize = 12) {
   const startPiece = typeof torrent._primaryStartPiece === 'number' ? torrent._primaryStartPiece : 0;
   const endPiece = typeof torrent._primaryEndPiece === 'number' ? torrent._primaryEndPiece : (total - 1);
 
-  let cursor = typeof torrent._frontierCursor === 'number' ? Math.max(startPiece, torrent._frontierCursor) : startPiece;
+  const prevCursor = typeof torrent._frontierCursor === 'number' ? Math.max(startPiece, torrent._frontierCursor) : startPiece;
+  let cursor = prevCursor;
   while (cursor <= endPiece && torrent.bitfield.get(cursor)) {
+    torrent._critical[cursor] = false;
     cursor++;
   }
   torrent._frontierCursor = cursor;
@@ -135,6 +194,59 @@ export function updateCriticalFrontier(torrent, windowSize = 12) {
       marked++;
     }
   }
+}
+
+/**
+ * Maintains a sliding high-priority sequential lookahead window ahead of the
+ * contiguous playback cursor while letting surplus peers pull rarest-first pieces
+ * across the rest of the torrent for maximum swarm throughput.
+ */
+export function updateStreamingWindow(torrent, targetBufferBytes = 96 * 1024 * 1024) {
+  if (!torrent || torrent.destroyed || !torrent.ready || !torrent.bitfield || !torrent.pieces?.length) return;
+  if (typeof torrent._select !== 'function') return;
+
+  const total = torrent.pieces.length;
+  const startPiece = typeof torrent._primaryStartPiece === 'number' ? torrent._primaryStartPiece : 0;
+  const endPiece = typeof torrent._primaryEndPiece === 'number' ? torrent._primaryEndPiece : (total - 1);
+  if (startPiece > endPiece) return;
+
+  let cursor = typeof torrent._frontierCursor === 'number' ? Math.max(startPiece, torrent._frontierCursor) : startPiece;
+  while (cursor <= endPiece && torrent.bitfield.get(cursor)) {
+    cursor++;
+  }
+  torrent._frontierCursor = cursor;
+
+  if (cursor > endPiece) {
+    if (torrent._streamingSelection && typeof torrent._deselect === 'function') {
+      try {
+        torrent._deselect(torrent._streamingSelection.from, torrent._streamingSelection.to, true);
+      } catch {}
+      torrent._streamingSelection = null;
+    }
+    return;
+  }
+
+  const pieceLength = Number(torrent.pieceLength) || 0;
+  const windowPieces = pieceLength > 0
+    ? Math.max(12, Math.min(48, Math.ceil(targetBufferBytes / pieceLength)))
+    : 24;
+  const nextFrom = cursor;
+  const nextTo = Math.min(endPiece, cursor + windowPieces - 1);
+  const prev = torrent._streamingSelection;
+  const slideStep = Math.max(4, Math.floor(windowPieces / 4));
+
+  if (prev && nextFrom >= prev.from && nextFrom < prev.from + slideStep && prev.to <= endPiece) {
+    return;
+  }
+
+  if (prev && typeof torrent._deselect === 'function') {
+    try {
+      torrent._deselect(prev.from, prev.to, true);
+    } catch {}
+  }
+
+  torrent._select(nextFrom, nextTo, 3, null, true);
+  torrent._streamingSelection = { from: nextFrom, to: nextTo };
 }
 
 export function setTorrentPaused(torrent, paused) {
@@ -158,6 +270,7 @@ export function setTorrentPaused(torrent, paused) {
     }
 
     torrent.pause();
+    torrent._streamingSelection = null;
     if (torrent.ready && torrent.pieces?.length) {
       torrent.deselect(0, torrent.pieces.length - 1);
       if (torrent._selections && typeof torrent._selections.clear === 'function') {

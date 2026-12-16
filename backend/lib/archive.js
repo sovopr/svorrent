@@ -17,6 +17,8 @@ function writeAtomic(file, content) {
 export class TorrentArchive {
   constructor(dataDir) {
     this.archiveDir = path.join(dataDir, 'archive');
+    this._allCache = null;
+    this._metaSigByHash = new Map();
     if (!fs.existsSync(this.archiveDir)) {
       fs.mkdirSync(this.archiveDir, { recursive: true });
     }
@@ -27,7 +29,12 @@ export class TorrentArchive {
     if (!torrent || !isInfoHash(torrent.infoHash)) return;
     const infoHash = torrent.infoHash.toLowerCase();
 
-    const meta = {
+    const files = (torrent.files || []).map((f) => ({
+      name: f.name,
+      path: f.path,
+      length: f.length,
+    }));
+    const stableMeta = {
       infoHash,
       name: torrent.name || 'Unknown',
       magnetURI: torrent.magnetURI,
@@ -35,33 +42,42 @@ export class TorrentArchive {
       length: torrent.length || 0,
       pieceLength: torrent.pieceLength || 0,
       numPieces: torrent.pieces ? torrent.pieces.length : 0,
-      files: (torrent.files || []).map((f) => ({
-        name: f.name,
-        path: f.path,
-        length: f.length,
-      })),
-      savedAt: Date.now(),
+      files,
     };
+    const metaSig = JSON.stringify(stableMeta);
 
     const jsonPath = path.join(this.archiveDir, `${infoHash}.json`);
-    try {
-      writeAtomic(jsonPath, JSON.stringify(meta, null, 2));
-    } catch (err) {
-      console.warn(`[archive] Failed to save meta for ${infoHash}:`, err.message);
+    const torrentPath = path.join(this.archiveDir, `${infoHash}.torrent`);
+    let changed = false;
+
+    if (this._metaSigByHash.get(infoHash) !== metaSig || !fs.existsSync(jsonPath)) {
+      const meta = { ...stableMeta, savedAt: Date.now() };
+      try {
+        writeAtomic(jsonPath, JSON.stringify(meta, null, 2));
+        this._metaSigByHash.set(infoHash, metaSig);
+        changed = true;
+      } catch (err) {
+        console.warn(`[archive] Failed to save meta for ${infoHash}:`, err.message);
+      }
     }
 
-    if (torrent.torrentFile) {
-      const torrentPath = path.join(this.archiveDir, `${infoHash}.torrent`);
+    if (torrent.torrentFile && !fs.existsSync(torrentPath)) {
       try {
         writeAtomic(torrentPath, torrent.torrentFile);
+        changed = true;
       } catch (err) {
         console.warn(`[archive] Failed to save .torrent file for ${infoHash}:`, err.message);
       }
+    }
+
+    if (changed) {
+      this._allCache = null;
     }
   }
 
   // List all archived torrent records
   getAll() {
+    if (this._allCache) return this._allCache;
     try {
       const files = fs.readdirSync(this.archiveDir);
       const list = [];
@@ -77,6 +93,7 @@ export class TorrentArchive {
           } catch {}
         }
       }
+      this._allCache = list;
       return list;
     } catch {
       return [];
@@ -135,5 +152,7 @@ export class TorrentArchive {
     const h = infoHash.toLowerCase();
     try { fs.unlinkSync(path.join(this.archiveDir, `${h}.json`)); } catch {}
     try { fs.unlinkSync(path.join(this.archiveDir, `${h}.torrent`)); } catch {}
+    this._metaSigByHash.delete(h);
+    this._allCache = null;
   }
 }

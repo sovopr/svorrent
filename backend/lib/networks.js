@@ -29,6 +29,79 @@ const DNS_KEEPALIVE_QUERY = Buffer.from([
   0x00, 0x01, // QCLASS: IN (0x0001)
 ]);
 
+// Pre-allocated XML plist payload for zero-subprocess macOS usbmuxd ListDevices check
+const USBMUX_LIST_DEVICES_PACKET = (() => {
+  const plist = '<?xml version="1.0" encoding="UTF-8"?>\n'
+    + '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    + '<plist version="1.0"><dict>'
+    + '<key>ClientVersionString</key><string>svorrent</string>'
+    + '<key>MessageType</key><string>ListDevices</string>'
+    + '<key>ProgName</key><string>svorrent</string>'
+    + '</dict></plist>';
+  const body = Buffer.from(plist, 'utf8');
+  const header = Buffer.alloc(16);
+  header.writeUInt32LE(body.length + 16, 0);
+  header.writeUInt32LE(1, 4);
+  header.writeUInt32LE(8, 8);
+  header.writeUInt32LE(1, 12);
+  return Buffer.concat([header, body]);
+})();
+
+function probeUsbmuxHasUsbDevice(connectFn = net.createConnection) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolve(val);
+    };
+
+    const sock = connectFn({ path: '/var/run/usbmuxd' });
+    const timer = setTimeout(() => done(null), 1000);
+    timer.unref?.();
+
+    let buf = Buffer.alloc(0);
+    sock.once('connect', () => {
+      try {
+        sock.write(USBMUX_LIST_DEVICES_PACKET);
+      } catch {
+        done(null);
+      }
+    });
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length >= 16) {
+        const packetLen = buf.readUInt32LE(0);
+        if (packetLen < 16 || packetLen > 256 * 1024) {
+          done(null);
+          return;
+        }
+        if (buf.length >= packetLen) {
+          const xml = buf.subarray(16, packetLen).toString('utf8');
+          done(xml.includes('<string>USB</string>'));
+        }
+      }
+    });
+    sock.once('error', () => done(null));
+    sock.once('close', () => done(null));
+  });
+}
+
+function getInterfaceSignature() {
+  const ifaces = os.networkInterfaces() || {};
+  return Object.entries(ifaces)
+    .map(([dev, addrs]) => {
+      const v4 = Array.isArray(addrs)
+        ? addrs.filter((a) => (a.family === 'IPv4' || a.family === 4) && !a.internal).map((a) => a.address).sort().join(',')
+        : '';
+      return `${dev}:${v4}`;
+    })
+    .sort()
+    .join('|');
+}
+
 function getTetherDaemonBin() {
   const privilegedSub = '/Library/PrivilegedHelperTools/com.svorrent.tetherd/svorrent-tetherd';
   if (fs.existsSync(privilegedSub)) return privilegedSub;
@@ -123,17 +196,30 @@ export class NetworkManager {
     this.isTetherDaemonRunning = false;
     this.fethLinkLocalTicks = new Map();
     this.isRecoveringTether = false;
+    this._lastIfaceSignature = getInterfaceSignature();
+    this._lastLaunchctlCheckAt = 0;
 
     // Start background scanner
     this.refreshHardwarePorts();
-    this.checkUsbTether();
+    this.checkUsbTether({ forceLaunchctl: true });
     this.checkIosDevice();
     this.tickCount = 0;
     this.intervalId = setInterval(() => {
       this.tickCount++;
-      if (this.tickCount % 5 === 0) {
+      const currentSig = getInterfaceSignature();
+      const ifaceChanged = currentSig !== this._lastIfaceSignature;
+      if (ifaceChanged) {
+        this._lastIfaceSignature = currentSig;
+      }
+
+      if (ifaceChanged || this.tickCount % 60 === 0) {
         this.refreshHardwarePorts();
-        this.checkUsbTether();
+      }
+      const tetherInterval = this.fethLinkLocalTicks.size > 0 ? 5 : 15;
+      if (ifaceChanged || this.tickCount % tetherInterval === 0) {
+        this.checkUsbTether({ forceLaunchctl: ifaceChanged });
+      }
+      if (ifaceChanged || this.tickCount % 10 === 0) {
         this.checkIosDevice();
       }
       if (this.tickCount % 3 === 0) {
@@ -160,13 +246,13 @@ export class NetworkManager {
     }
   }
 
-  async checkUsbTether() {
+  async checkUsbTether({ forceLaunchctl = false } = {}) {
     const rawIfaces = os.networkInterfaces() || {};
     const hasConnectedFeth = Object.entries(rawIfaces).some(
       ([dev, addrs]) => dev.startsWith('feth') && Array.isArray(addrs) && addrs.some((a) => isUsableIpv4(a.address))
     );
 
-    // Avoid spawning a separate libusb enumeration every 5s when feth is already online and identified
+    // Avoid spawning a separate libusb enumeration when feth is already online and identified
     if (!hasConnectedFeth || !this.usbTetherDevice?.found) {
       try {
         const tetherBin = getTetherDaemonBin();
@@ -194,16 +280,27 @@ export class NetworkManager {
       }
     }
 
-    try {
-      const { stdout } = await execFileAsync('launchctl', ['print', 'system/com.svorrent.tetherd'], { timeout: 4000 });
-      this.isTetherDaemonRunning = stdout.includes('state = running');
-    } catch {
-      this.isTetherDaemonRunning = false;
+    const now = Date.now();
+    if (forceLaunchctl || !this._lastLaunchctlCheckAt || (now - this._lastLaunchctlCheckAt) >= 30000) {
+      this._lastLaunchctlCheckAt = now;
+      try {
+        const { stdout } = await execFileAsync('launchctl', ['print', 'system/com.svorrent.tetherd'], { timeout: 4000 });
+        this.isTetherDaemonRunning = stdout.includes('state = running');
+      } catch {
+        this.isTetherDaemonRunning = false;
+      }
     }
   }
 
   async checkIosDevice() {
     if (process.platform !== 'darwin') {
+      this.iosDevice = { found: false, detected: false, name: null, locked: false };
+      return;
+    }
+
+    // Fast pure-Node usbmuxd check (~1-2ms, zero subprocesses) before invoking Python lockdownd probe.
+    const hasUsbIos = await probeUsbmuxHasUsbDevice(this.originalConnect || net.createConnection);
+    if (hasUsbIos === false) {
       this.iosDevice = { found: false, detected: false, name: null, locked: false };
       return;
     }
@@ -365,9 +462,10 @@ except Exception as e:
   }
 
   async rescan() {
+    this._lastIfaceSignature = getInterfaceSignature();
     await Promise.allSettled([
       this.refreshHardwarePorts(),
-      this.checkUsbTether(),
+      this.checkUsbTether({ forceLaunchctl: true }),
       this.checkIosDevice(),
     ]);
     this.tick();
@@ -699,6 +797,22 @@ except Exception as e:
       }
     }
 
+    // Dynamic uTP transport mode:
+    // Use uTP on a single adapter for NAT hole-punching and broader peer reachability,
+    // and switch outgoing connections to TCP-only when 2+ adapters are bonded so every
+    // peer socket binds deterministically to a specific local interface via hookNetConnect.
+    if (typeof client.utp === 'boolean') {
+      if (typeof this._utpSupportedByClient !== 'boolean') {
+        this._utpSupportedByClient = client.utp;
+      }
+      if (this._utpSupportedByClient) {
+        const shouldUseUtp = availableActiveIds.length <= 1;
+        if (client.utp !== shouldUseUtp) {
+          client.utp = shouldUseUtp;
+        }
+      }
+    }
+
     // Collect throughput directly from all active torrent wires
     if (client.torrents && availableActiveIds.length > 0) {
       for (const t of client.torrents) {
@@ -727,11 +841,14 @@ except Exception as e:
           }
 
           // 3. Reuse a previously observed assignment. Unknown sockets must
-          // not be credited to an adapter that may not have carried them.
+          // not be credited to an adapter that may not have carried them, except
+          // when only a single active adapter exists (e.g. uTP or IPv6 peers).
           if (!ifaceId || !availableActiveIds.includes(ifaceId)) {
             const existing = this.wireToInterface.get(wire);
             if (existing && availableActiveIds.includes(existing) && !this.disabledIds.has(existing)) {
               ifaceId = existing;
+            } else if (availableActiveIds.length === 1) {
+              ifaceId = availableActiveIds[0];
             }
           }
 

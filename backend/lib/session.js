@@ -13,23 +13,32 @@ export function createSession(dataDir) {
   const file = path.join(dataDir, 'session.json');
   fs.mkdirSync(dataDir, { recursive: true });
 
+  let cachedEntries = null;
+  let lastWrittenJson = null;
+  let asyncWriteChain = Promise.resolve();
+  let pendingAsyncPayload = null;
+
   const load = () => {
     try {
-      const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
-      return Array.isArray(entries) ? entries.filter((entry) => entry && typeof entry === 'object') : null;
+      const raw = fs.readFileSync(file, 'utf8');
+      const entries = JSON.parse(raw);
+      if (Array.isArray(entries)) {
+        cachedEntries = entries.filter((entry) => entry && typeof entry === 'object');
+        lastWrittenJson = raw;
+        return cachedEntries;
+      }
+      return null;
     } catch {
       return null;
     }
   };
 
-  const save = (torrents) => {
+  const buildPayload = (torrents) => {
     const existingMap = new Map();
-    try {
-      const currentOnDisk = load() || [];
-      for (const e of currentOnDisk) {
-        if (typeof e.infoHash === 'string') existingMap.set(e.infoHash.toLowerCase(), e);
-      }
-    } catch {}
+    const currentOnDisk = cachedEntries !== null ? cachedEntries : (load() || []);
+    for (const e of currentOnDisk) {
+      if (typeof e.infoHash === 'string') existingMap.set(e.infoHash.toLowerCase(), e);
+    }
 
     const entries = torrents
       .filter((t) => t._isPermanentDownload && !t.destroyed && !t._deletedManually && !t._deleting)
@@ -47,8 +56,11 @@ export function createSession(dataDir) {
         }
 
         let torrentFileStr = null;
-        if (t.torrentFile) {
+        if (t._cachedTorrentFileBase64) {
+          torrentFileStr = t._cachedTorrentFileBase64;
+        } else if (t.torrentFile) {
           torrentFileStr = Buffer.from(t.torrentFile).toString('base64');
+          t._cachedTorrentFileBase64 = torrentFileStr;
         } else if (t._savedTorrentFile) {
           torrentFileStr = t._savedTorrentFile;
         } else if (existing?.torrentFile) {
@@ -83,15 +95,51 @@ export function createSession(dataDir) {
         };
       });
 
+    return { entries, json: JSON.stringify(entries) };
+  };
+
+  const save = (torrents) => {
+    const { entries, json } = buildPayload(torrents);
+    cachedEntries = entries;
+    pendingAsyncPayload = null;
+    if (json === lastWrittenJson) return false;
+
     // Write atomically so a crash mid-write never corrupts the session.
     const tmp = `${file}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(entries));
+      fs.writeFileSync(tmp, json);
       fs.renameSync(tmp, file);
+      lastWrittenJson = json;
+      return true;
     } catch (err) {
       console.warn('[session] save failed:', err.message);
+      return false;
     }
   };
 
-  return { load, save };
+  const saveAsync = (torrents) => {
+    const { entries, json } = buildPayload(torrents);
+    cachedEntries = entries;
+    if (json === lastWrittenJson) return Promise.resolve(false);
+
+    pendingAsyncPayload = json;
+    asyncWriteChain = asyncWriteChain.then(async () => {
+      const payload = pendingAsyncPayload;
+      pendingAsyncPayload = null;
+      if (!payload || payload === lastWrittenJson) return false;
+      const tmp = `${file}.tmp`;
+      try {
+        await fs.promises.writeFile(tmp, payload);
+        await fs.promises.rename(tmp, file);
+        lastWrittenJson = payload;
+        return true;
+      } catch (err) {
+        console.warn('[session] async save failed:', err.message);
+        return false;
+      }
+    });
+    return asyncWriteChain;
+  };
+
+  return { load, save, saveAsync };
 }

@@ -26,6 +26,7 @@ import {
   setTorrentPaused,
   installSwarmPipelineAccelerator,
   updateCriticalFrontier,
+  updateStreamingWindow,
 } from './lib/torrents.js';
 import {
   findBestCandidateForTorrent,
@@ -206,15 +207,17 @@ const client = new WebTorrent({
   torrentPort: TORRENT_PORT,
   dhtPort: TORRENT_PORT ? TORRENT_PORT + 1 : 0,
   dht: !disablePublicDiscovery,
-  // Plexo architecture patterns for multi-interface bonding:
-  utp: false, // Must be false: uTP UDP sockets bypass TCP localAddress binding; TCP guarantees per-interface routing
-  webSeeds: false, // Disable web seeds so HTTP doesn't bypass multi-interface socket striping
-  lsd: false, // Disable local peer discovery to avoid unrouted broadcast swarms
-  natUpnp: false, // Disable UPnP port mapping
-  natPmp: false, // Disable NAT-PMP port mapping
+  // Enable uTP, NAT traversal (UPnP/NAT-PMP), LSD, and WebSeeds for full swarm reachability
+  // on single-adapter setups; NetworkManager automatically switches outgoing peers to TCP
+  // when 2+ adapters are actively bonded so per-interface socket striping stays exact.
+  utp: !disablePublicDiscovery,
+  webSeeds: !disablePublicDiscovery,
+  lsd: !disablePublicDiscovery,
+  natUpnp: !disablePublicDiscovery,
+  natPmp: !disablePublicDiscovery,
   downloadLimit: limit(process.env.DOWNLOAD_LIMIT_KB),
   uploadLimit: limit(process.env.UPLOAD_LIMIT_KB),
-  tracker: { announce: TRACKERS, wrtc: false }, // Disable WebRTC so all peers go through TCP connect hook
+  tracker: { announce: TRACKERS, wrtc: false }, // Disable WebRTC so all peers go through TCP/uTP sockets
 });
 
 client.on('error', (err) => console.error('[engine] client error:', err.message));
@@ -239,13 +242,18 @@ const folderScanner = new FolderScanner(DOWNLOAD_DIR, () => client, () => archiv
 const session = createSession(DATA_DIR);
 let shuttingDown = false;
 let restoringSession = true;
-const saveSession = () => {
+const saveSession = ({ sync = false } = {}) => {
   if (shuttingDown || restoringSession) return;
-  session.save(client.torrents);
+  if (sync) {
+    session.save(client.torrents);
+  } else {
+    session.saveAsync(client.torrents).catch(() => {});
+  }
   if (client.torrents) {
     for (const t of client.torrents) {
-      if (t.ready && t._isPermanentDownload && !t.destroyed && !t._deletedManually) {
+      if (t.ready && t._isPermanentDownload && !t.destroyed && !t._deletedManually && !t._archivedSaved) {
         archive.save(t);
+        t._archivedSaved = true;
       }
     }
   }
@@ -276,7 +284,7 @@ function removeDeletedTorrent(torrent) {
   try {
     folderScanner?.invalidateCache();
   } catch {}
-  saveSession();
+  saveSession({ sync: true });
 
   return new Promise((resolve) => {
     try {
@@ -284,7 +292,7 @@ function removeDeletedTorrent(torrent) {
         try {
           folderScanner?.invalidateCache();
         } catch {}
-        saveSession();
+        saveSession({ sync: true });
         resolve();
       });
     } catch {
@@ -338,8 +346,11 @@ function startDownloadDirWatcher() {
   stopDownloadDirWatcher();
   if (shuttingDown || !DOWNLOAD_DIR || !fs.existsSync(DOWNLOAD_DIR)) return;
 
-  const onFsEvent = () => {
+  const onFsEvent = (eventType) => {
     if (shuttingDown) return;
+    // Active piece writes emit continuous 'change' events; only invalidate/reconcile on
+    // 'rename' (file create, move, or delete). The 3s interval still acts as a safety net.
+    if (eventType === 'change') return;
     if (downloadDirWatchTimer) clearTimeout(downloadDirWatchTimer);
     downloadDirWatchTimer = setTimeout(() => {
       downloadDirWatchTimer = null;
@@ -347,7 +358,7 @@ function startDownloadDirWatcher() {
         folderScanner?.invalidateCache();
       } catch {}
       reconcileDeletedDownloads();
-    }, 60).unref();
+    }, 200).unref();
   };
 
   try {
@@ -367,18 +378,23 @@ function startDownloadDirWatcher() {
 }
 
 let saveSessionTimer = null;
-const scheduleSaveSession = (delay = 2000) => {
+const scheduleSaveSession = (delay = 5000) => {
   if (shuttingDown || saveSessionTimer) return;
   saveSessionTimer = setTimeout(() => {
     saveSessionTimer = null;
     saveSession();
   }, delay);
+  saveSessionTimer.unref?.();
 };
 
+let sessionTickCount = 0;
 const sessionInterval = setInterval(() => {
+  sessionTickCount++;
   reconcileDeletedDownloads();
   releaseIdleStoreHandles();
-  saveSession();
+  if (sessionTickCount % 5 === 0) {
+    saveSession();
+  }
 }, 3 * 1000).unref();
 
 setTimeout(() => {
@@ -449,6 +465,7 @@ async function restoreSession() {
       const addOpts = {
         path: entry.path || DOWNLOAD_DIR,
         paused: !!entry.paused,
+        storeCacheSlots: 64,
       };
       if (entry.bitfield) {
         try {
@@ -501,7 +518,7 @@ process.on('unhandledRejection', (reason) => console.error('Unhandled Rejection:
 async function shutdownCleanup() {
   if (shuttingDown) return;
   console.log('\nSvorrent shutting down — saving session state...');
-  saveSession();
+  saveSession({ sync: true });
   shuttingDown = true;
   clearInterval(sessionInterval);
   clearTimeout(saveSessionTimer);
@@ -658,7 +675,11 @@ function setupTorrentHooks(torrent) {
   torrent.on('download', () => {
     if (!torrent._storeMayHaveOpenHandles) torrent._storeMayHaveOpenHandles = true;
     if (!torrent._hadFilesOnDisk) {
-      markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
+      const now = Date.now();
+      if (!torrent._lastDiskCheckAt || (now - torrent._lastDiskCheckAt) >= 2000) {
+        torrent._lastDiskCheckAt = now;
+        markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
+      }
     }
   });
 
@@ -666,7 +687,9 @@ function setupTorrentHooks(torrent) {
     if (!torrent._storeMayHaveOpenHandles) torrent._storeMayHaveOpenHandles = true;
   });
 
-  // Fast Ramp-Up: immediately unchoke and signal interest on connection
+  // Track active wires for interface attribution and fast peer redial on resume.
+  // Let WebTorrent's BEP 3 rechoker and _updateWireInterest handle choking/interest
+  // instead of blindly unchoking all wires and flooding asymmetric uplinks.
   torrent.on('wire', (wire) => {
     networkManager.trackWire(torrent, wire);
     if (torrent._pausedManually || torrent.paused) {
@@ -680,10 +703,6 @@ function setupTorrentHooks(torrent) {
         torrent._knownPeers.add(`${wire.remoteAddress}:${wire.remotePort}`);
       }
     }
-    try {
-      if (typeof wire.unchoke === 'function') wire.unchoke();
-      if (typeof wire.interested === 'function') wire.interested();
-    } catch {}
   });
 
   const recordDiscoveredPeers = () => {
@@ -706,7 +725,7 @@ function setupTorrentHooks(torrent) {
     const lastPiece = torrent.pieces.length - 1;
     const primary = findPrimaryVideoInTorrent(torrent, torrent.path || DOWNLOAD_DIR);
 
-    // 1. Full torrent sequential download baseline
+    // 1. Full torrent rarest-first baseline so idle/partial peers always contribute swarm throughput
     torrent.select(0, lastPiece, 0);
 
     let fileStart = 0;
@@ -719,44 +738,44 @@ function setupTorrentHooks(torrent) {
     torrent._primaryEndPiece = fileEnd;
 
     const headCount = Math.min(20, fileEnd - fileStart);
-    const tailCount = Math.min(15, fileEnd - fileStart);
+    const isMp4 = primary?.name
+      ? ['.mp4', '.m4v', '.mov'].includes(path.extname(primary.name).toLowerCase())
+      : false;
+    const tailCount = Math.min(isMp4 ? 15 : 5, fileEnd - fileStart);
     const tailStart = Math.max(fileStart, fileEnd - tailCount);
 
-    // 2. High-priority stream selections: bypass sequential order so MP4 moov atom downloads immediately
+    // 2. High-priority stream selections for instant VLC playability:
+    // MP4 moov tail (priority 6) + container header head (priority 5) + sliding lookahead (priority 3)
     if (typeof torrent._select === 'function') {
-      torrent._select(tailStart, fileEnd, 5, null, true);
-      torrent._select(fileStart, fileStart + headCount, 4, null, true);
+      torrent._select(tailStart, fileEnd, isMp4 ? 6 : 3, null, true);
+      torrent._select(fileStart, fileStart + headCount, 5, null, true);
     }
 
     if (typeof torrent.critical === 'function') {
-      torrent.critical(tailStart, fileEnd);
-      torrent.critical(fileStart, fileStart + headCount);
+      if (isMp4) {
+        torrent.critical(tailStart, fileEnd);
+      }
+      torrent.critical(fileStart, Math.min(fileEnd, fileStart + Math.min(4, headCount)));
     }
 
-    updateCriticalFrontier(torrent);
+    updateStreamingWindow(torrent);
+    updateCriticalFrontier(torrent, 4);
   };
   torrent._applyPriorities = applyPriorities;
 
   const onReady = () => {
-    // Sequential Strategy: commits pieces to disk and bitfield in order so restarts/failures resume seamlessly
-    torrent.strategy = 'sequential';
+    // Hybrid strategy: rarest-first base selection maximizes swarm throughput & tit-for-tat,
+    // while high-priority head/tail + sliding lookahead selections keep VLC playback smooth.
+    torrent.strategy = 'rarest';
     if (torrent.done) {
       torrent.maxConns = 15;
     }
     if (torrent._pausedManually || torrent.paused) {
       setTorrentPaused(torrent, true);
-      saveSession();
+      saveSession({ sync: true });
       return;
     }
     applyPriorities();
-    if (torrent.wires) {
-      torrent.wires.forEach((w) => {
-        try {
-          w.unchoke();
-          w.interested();
-        } catch {}
-      });
-    }
 
     // Automatic seamless adoption:
     // If torrent was just added and has not downloaded much (< 5%), check if user has an existing partial browser download
@@ -799,6 +818,7 @@ function setupTorrentHooks(torrent) {
     }
     if (!torrent.destroyed && !torrent._deletedManually) {
       archive.save(torrent);
+      torrent._archivedSaved = true;
     }
     saveSession();
     if (torrent.done || torrent._pausedManually || torrent.paused) {
@@ -814,9 +834,12 @@ function setupTorrentHooks(torrent) {
 
   torrent.on('verified', () => {
     torrent._storeMayHaveOpenHandles = true;
-    markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
-    updateCriticalFrontier(torrent);
-    scheduleSaveSession();
+    if (!torrent._hadFilesOnDisk) {
+      markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
+    }
+    updateCriticalFrontier(torrent, 4);
+    updateStreamingWindow(torrent);
+    scheduleSaveSession(5000);
   });
 
   torrent.on('done', () => {
@@ -825,6 +848,7 @@ function setupTorrentHooks(torrent) {
     markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
     downloadHistory.record(torrent);
     archive.save(torrent);
+    torrent._archivedSaved = true;
     if (settingsManager.get().autoStopSeeding) {
       console.log(`[torrent done] autoStopSeeding enabled - stopping seeding for: ${torrent.name || torrent.infoHash}`);
       pauseTorrentAndReleaseHandles(torrent);
@@ -838,7 +862,7 @@ function setupTorrentHooks(torrent) {
         }
       }, 400).unref();
     }
-    saveSession();
+    saveSession({ sync: true });
   });
 }
 
@@ -860,7 +884,7 @@ async function addTorrent(magnetURI, opts = {}) {
 
   if (!torrent) {
     ensureDownloadDir();
-    const addOpts = { path: opts.path || DOWNLOAD_DIR };
+    const addOpts = { path: opts.path || DOWNLOAD_DIR, storeCacheSlots: 64 };
 
     if (opts.bitfield) {
       addOpts.bitfield = opts.bitfield;
@@ -899,7 +923,8 @@ async function addTorrent(magnetURI, opts = {}) {
     setupTorrentHooks(torrent);
   }
   if (!torrent) throw new Error('Failed to add torrent');
-  saveSession();
+  browserCandidateCache.delete(torrent.infoHash);
+  saveSession({ sync: true });
   folderScanner.invalidateCache();
   return torrent;
 }
@@ -1105,6 +1130,24 @@ app.post('/api/torrent/download', async (req, res) => {
   }
 });
 
+const browserCandidateCache = new Map(); // infoHash -> { candidate, checkedAt }
+const BROWSER_CANDIDATE_CACHE_TTL_MS = 10000;
+
+function getCachedBrowserCandidate(torrent) {
+  if (!torrent || torrent._adoptedFromBrowser || torrent.done || !torrent.infoHash) return null;
+  const now = Date.now();
+  const cached = browserCandidateCache.get(torrent.infoHash);
+  if (cached && (now - cached.checkedAt) < BROWSER_CANDIDATE_CACHE_TTL_MS) {
+    return cached.candidate;
+  }
+  const candidate = findBestCandidateForTorrent(torrent, { downloadDir: torrent.path || DOWNLOAD_DIR });
+  browserCandidateCache.set(torrent.infoHash, { candidate, checkedAt: now });
+  if (browserCandidateCache.size > 200) {
+    browserCandidateCache.delete(browserCandidateCache.keys().next().value);
+  }
+  return candidate;
+}
+
 // 4. List all downloads (active torrents + files directly in the downloads folder)
 app.get('/api/torrents', (req, res) => {
   reconcileDeletedDownloads();
@@ -1119,9 +1162,7 @@ app.get('/api/torrents', (req, res) => {
 
     const isPaused = !!(t.paused || t._pausedManually);
     const playability = assessTorrentPlayability(t, DOWNLOAD_DIR);
-    const candidate = (!t._adoptedFromBrowser && !t.done)
-      ? findBestCandidateForTorrent(t, { downloadDir: t.path || DOWNLOAD_DIR })
-      : null;
+    const candidate = getCachedBrowserCandidate(t);
 
     return {
       infoHash: t.infoHash,
@@ -1482,7 +1523,7 @@ app.post('/api/torrent/:id/pause', async (req, res) => {
 
   await pauseTorrentAndReleaseHandles(torrent);
 
-  saveSession();
+  saveSession({ sync: true });
   res.json({ success: true, paused: true });
 });
 
@@ -1493,7 +1534,7 @@ app.post('/api/torrent/:id/resume', async (req, res) => {
 
   setTorrentPaused(torrent, false);
 
-  saveSession();
+  saveSession({ sync: true });
   res.json({ success: true, paused: false });
 });
 
@@ -1543,7 +1584,8 @@ app.post('/api/torrent/:id/delete', async (req, res) => {
       }
       folderScanner.invalidateCache();
     }
-    saveSession();
+    browserCandidateCache.delete(req.params.id);
+    saveSession({ sync: true });
     res.json({ success: true, deleted: true, filesDeleted: !!deleteFiles });
   });
 });
@@ -1797,7 +1839,9 @@ app.post('/api/torrent/:id/adopt-download', async (req, res) => {
       torrent._applyPriorities();
     }
     archive.save(torrent);
-    saveSession();
+    torrent._archivedSaved = true;
+    browserCandidateCache.delete(torrent.infoHash);
+    saveSession({ sync: true });
     res.json({
       success: true,
       adopted: {

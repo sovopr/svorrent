@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { setTorrentPaused, installSwarmPipelineAccelerator, updateCriticalFrontier } from '../lib/torrents.js';
+import { EventEmitter } from 'node:events';
+import {
+  setTorrentPaused,
+  installSwarmPipelineAccelerator,
+  updateCriticalFrontier,
+  updateStreamingWindow,
+} from '../lib/torrents.js';
 
 test('setTorrentPaused preserves known peers and resets queue on pause, then redials on resume', () => {
   const redialedPeers = [];
@@ -127,4 +133,120 @@ test('updateCriticalFrontier marks rolling window of unverified sequential piece
   updateCriticalFrontier(mockTorrent, 4);
   assert.equal(mockTorrent._frontierCursor, 3);
   assert.deepEqual(mockTorrent._critical.slice(0, 8), [false, false, false, true, true, true, true, false]);
+});
+
+test('installSwarmPipelineAccelerator bounds slow peers, preserves reqq batching, cancels hotswaps, and enforces seeder maxConns', () => {
+  // 1. Slow proven peer should not inflate pipeline to 256 KB/s
+  const slowWire = {
+    type: 'tcp',
+    downloaded: 128 * 1024,
+    downloadSpeed: () => 2 * 1024,
+  };
+  // 2. Fast peer with reqq=250 should keep min lookup below reqq while max lookup scales up
+  const fastWire = {
+    type: 'tcp',
+    downloaded: 10 * 1024 * 1024,
+    peerExtendedHandshake: { reqq: 250 },
+    downloadSpeed: () => 6 * 1024 * 1024,
+  };
+
+  const speeds = [];
+  let drainCalls = 0;
+  const mockTorrent = new EventEmitter();
+  mockTorrent.done = true;
+  mockTorrent.maxConns = 15;
+  mockTorrent._numConns = 15;
+  mockTorrent._numPending = 0;
+  mockTorrent.pieces = [{ _cancellations: [0, 0, 1] }];
+  mockTorrent._updateWire = function (w) {
+    speeds.push([w.downloadSpeed(), w.downloadSpeed(), w.downloadSpeed()]);
+  };
+  mockTorrent._request = function () {};
+  mockTorrent._drain = function () {
+    drainCalls++;
+  };
+
+  installSwarmPipelineAccelerator(mockTorrent);
+  mockTorrent._updateWire(slowWire);
+  mockTorrent._updateWire(fastWire);
+
+  // Slow peer capped to 32 KB/s instead of 256 KB/s
+  assert.equal(speeds[0][0], 32 * 1024);
+  assert.equal(speeds[0][1], 32 * 1024);
+  assert.equal(speeds[0][2], 2 * 1024);
+
+  // Fast peer min lookup capped so 2 + ceil(0.5 * minSpeed / 16384) <= floor(250 * 0.6) = 150
+  const minBlocks = 2 + Math.ceil((0.5 * speeds[1][0]) / 16384);
+  const maxBlocks = Math.min(250, 2 + Math.ceil((1.0 * speeds[1][1]) / 16384));
+  assert.ok(minBlocks < maxBlocks, `expected minBlocks (${minBlocks}) < maxBlocks (${maxBlocks})`);
+  assert.equal(speeds[1][2], 6 * 1024 * 1024);
+
+  // Hotswap sends wire.cancel and deduplicates piece._cancellations
+  const cancelled = [];
+  const coldWire = {
+    destroyed: false,
+    requests: [
+      { piece: 0, offset: 0, length: 16384 },
+      { piece: 0, offset: 16384, length: 16384 },
+      { piece: 2, offset: 0, length: 16384 },
+    ],
+    cancel: (piece, offset, length) => cancelled.push({ piece, offset, length }),
+  };
+  mockTorrent.emit('hotswap', coldWire, fastWire, 0);
+  assert.deepEqual(cancelled, [
+    { piece: 0, offset: 0, length: 16384 },
+    { piece: 0, offset: 16384, length: 16384 },
+  ]);
+  assert.deepEqual(mockTorrent.pieces[0]._cancellations, [0, 1]);
+
+  // Completed torrent honors torrent.maxConns inside _drain; active downloads are not capped
+  mockTorrent._drain();
+  assert.equal(drainCalls, 0);
+  mockTorrent.done = false;
+  mockTorrent._drain();
+  assert.equal(drainCalls, 1);
+});
+
+test('updateStreamingWindow slides priority-3 sequential lookahead ahead of playback cursor', () => {
+  const verified = new Set([0, 1, 2]);
+  const selected = [];
+  const deselected = [];
+  const mockTorrent = {
+    destroyed: false,
+    ready: true,
+    pieceLength: 4 * 1024 * 1024, // 4 MB pieces -> 96 MB target = 24 pieces
+    pieces: new Array(100).fill({}),
+    _primaryStartPiece: 0,
+    _primaryEndPiece: 99,
+    bitfield: {
+      get: (i) => verified.has(i),
+    },
+    _select: (from, to, priority, _notify, isStream) => {
+      selected.push({ from, to, priority, isStream });
+    },
+    _deselect: (from, to, isStream) => {
+      deselected.push({ from, to, isStream });
+    },
+  };
+
+  updateStreamingWindow(mockTorrent);
+  assert.deepEqual(selected, [{ from: 3, to: 26, priority: 3, isStream: true }]);
+  assert.deepEqual(deselected, []);
+
+  // Small advance (+1 piece) does not churn selections
+  verified.add(3);
+  updateStreamingWindow(mockTorrent);
+  assert.equal(selected.length, 1);
+
+  // Advancing past slideStep (24 / 4 = 6 pieces) slides the window forward cleanly
+  for (let i = 4; i <= 9; i++) verified.add(i);
+  updateStreamingWindow(mockTorrent);
+  assert.deepEqual(deselected, [{ from: 3, to: 26, isStream: true }]);
+  assert.deepEqual(selected[1], { from: 10, to: 33, priority: 3, isStream: true });
+
+  // Completing all primary pieces removes the streaming window cleanly
+  for (let i = 10; i < 100; i++) verified.add(i);
+  updateStreamingWindow(mockTorrent);
+  assert.deepEqual(deselected[1], { from: 10, to: 33, isStream: true });
+  assert.equal(mockTorrent._streamingSelection, null);
 });

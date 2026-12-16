@@ -243,4 +243,68 @@ test('tick automatically triggers recoverUsbTether when feth0 is stuck on a link
   }
 });
 
+test('tick toggles uTP dynamically for single vs multi-interface bonding and attributes single-adapter uTP wires', () => {
+  const originalNetworkInterfaces = os.networkInterfaces;
+  let multi = false;
+  os.networkInterfaces = () => (multi
+    ? {
+        en0: [{ family: 'IPv4', internal: false, address: '10.0.0.5' }],
+        en7: [{ family: 'IPv4', internal: false, address: '172.20.10.2' }],
+      }
+    : {
+        en0: [{ family: 'IPv4', internal: false, address: '10.0.0.5' }],
+      });
+
+  try {
+    const utpWire = {
+      destroyed: false,
+      type: 'utpOutgoing',
+      conn: {},
+      downloadSpeed: () => 50000,
+      uploadSpeed: () => 10000,
+    };
+    const client = {
+      maxConns: 120,
+      utp: true,
+      torrents: [{
+        destroyed: false,
+        paused: false,
+        done: false,
+        downloadSpeed: 50000,
+        uploadSpeed: 10000,
+        wires: [utpWire],
+      }],
+    };
+    const manager = Object.create(NetworkManager.prototype);
+    manager.getClient = () => client;
+    manager.hardwarePorts = new Map([['en0', 'Wi-Fi'], ['en7', 'iPhone USB']]);
+    manager.disabledIds = new Set();
+    manager.stats = new Map();
+    manager.wireToInterface = new WeakMap();
+    manager.socketToInterface = new WeakMap();
+    manager.wireToSocket = new WeakMap();
+    manager.baseMaxConns = 120;
+    manager.roundRobinIndex = 0;
+
+    // Single adapter: uTP stays enabled and unmatched uTP wire credits sole adapter
+    manager.tick();
+    assert.equal(client.utp, true);
+    const snap1 = manager.getSnapshot();
+    assert.equal(snap1.interfaces[0].downSpeed, 50000);
+    assert.equal(snap1.interfaces[0].peers, 1);
+
+    // Second adapter attached: uTP disables for deterministic TCP interface striping
+    multi = true;
+    manager.tick();
+    assert.equal(client.utp, false);
+
+    // Second adapter removed: uTP re-enables automatically
+    multi = false;
+    manager.tick();
+    assert.equal(client.utp, true);
+  } finally {
+    os.networkInterfaces = originalNetworkInterfaces;
+  }
+});
+
 

@@ -92,3 +92,28 @@ test('assessTorrentPlayability requires tail pieces for non-faststart MP4 files'
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('hasMoovAtBeginning caches results so repeated playability polls do not re-read disk', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'svorrent-moov-cache-'));
+  const filePath = path.join(tmpDir, 'cached.mp4');
+  fs.writeFileSync(filePath, Buffer.alloc(1024));
+
+  let openCalls = 0;
+  const origOpenSync = fs.openSync;
+  fs.openSync = (...args) => {
+    if (args[0] === filePath) openCalls++;
+    return origOpenSync(...args);
+  };
+
+  try {
+    assert.equal(hasMoovAtBeginning(filePath, 1024, { headVerified: true }), false);
+    assert.equal(openCalls, 1);
+    // Repeated polls must hit cache with zero additional file reads
+    assert.equal(hasMoovAtBeginning(filePath, 1024, { headVerified: true }), false);
+    assert.equal(hasMoovAtBeginning(filePath, 1024, { headVerified: true }), false);
+    assert.equal(openCalls, 1);
+  } finally {
+    fs.openSync = origOpenSync;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

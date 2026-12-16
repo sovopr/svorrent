@@ -15,6 +15,7 @@ function formatTransport(transport, online) {
   if (transport === 'lan') return 'Nearby · Wi-Fi';
   if (transport === 'hotspot') return 'Nearby · Hotspot';
   if (transport === 'usb') return 'Nearby · USB';
+  if (transport === 'p2p') return 'Online · Direct P2P';
   if (transport === 'wan') return 'Online · Direct';
   if (transport === 'relay') return 'Online · Relay';
   return 'Online';

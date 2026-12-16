@@ -297,7 +297,10 @@ export class MeshPeerServer {
       return { status: 400, body: { error: 'Invalid caller deviceId' } };
     }
 
-    const cleanRemoteIp = String(remoteAddress || '').replace(/^::ffff:/, '');
+    const rawRemote = String(remoteAddress || '').replace(/^::ffff:/, '');
+    const isP2pRemote = rawRemote.startsWith('p2p:');
+    const p2pUdpAddress = isP2pRemote ? rawRemote.slice(4) : '';
+    const cleanRemoteIp = isP2pRemote ? '' : rawRemote;
     const lanAddresses = Array.isArray(body?.lanAddresses) ? [...body.lanAddresses] : [];
     const callerPort = Number(body?.meshPort || 0);
     if (cleanRemoteIp && cleanRemoteIp !== 'relay' && callerPort > 0 && callerPort <= 65535) {
@@ -311,6 +314,7 @@ export class MeshPeerServer {
       meshId: this.identityStore.state.meshId,
       meshSecret: this.identityStore.getMeshSecret(),
       lanAddresses,
+      publicUdpAddress: p2pUdpAddress || body?.publicUdpAddress || '',
       remoteEndpoint: body?.remoteEndpoint || '',
       relayUrl: body?.relayUrl || this.identityStore.state.relayUrl || '',
       lastSeenAt: Date.now(),
@@ -327,6 +331,7 @@ export class MeshPeerServer {
         deviceName: p.deviceName,
         platform: p.platform,
         lanAddresses: p.lanAddresses,
+        publicUdpAddress: p.publicUdpAddress || '',
         remoteEndpoint: p.remoteEndpoint,
         relayUrl: p.relayUrl,
       }));

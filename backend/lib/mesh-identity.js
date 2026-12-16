@@ -216,6 +216,12 @@ export class MeshIdentityStore {
       if (safe) relayUrl = safe.origin;
     }
 
+    let publicUdpAddress = prev?.publicUdpAddress || '';
+    if (typeof peerInput.publicUdpAddress === 'string' && peerInput.publicUdpAddress) {
+      const safe = parseSafeEndpoint(peerInput.publicUdpAddress);
+      if (safe) publicUdpAddress = safe.address;
+    }
+
     const updated = {
       deviceId: peerInput.deviceId,
       deviceName: String(peerInput.deviceName || prev?.deviceName || 'Paired Device').slice(0, 48),
@@ -225,6 +231,7 @@ export class MeshIdentityStore {
         ? peerInput.meshSecret
         : (prev?.meshSecret || this.state.meshSecret),
       lanAddresses: Array.from(lanSet).slice(-8),
+      publicUdpAddress,
       remoteEndpoint,
       relayUrl,
       addedAt: prev?.addedAt || now,
@@ -261,7 +268,7 @@ export class MeshIdentityStore {
     this.save();
   }
 
-  createPairingSession(meshPort, { extraAddresses = [] } = {}) {
+  createPairingSession(meshPort, { extraAddresses = [], publicUdpAddress = '' } = {}) {
     const now = Date.now();
     for (const [tok, sess] of this.pairingSessions) {
       if (sess.expiresAt <= now) this.pairingSessions.delete(tok);
@@ -286,6 +293,7 @@ export class MeshIdentityStore {
     params.set('k', this.state.meshSecret);
     params.set('t', pairToken);
     if (lanList.length > 0) params.set('a', lanList.join(','));
+    if (publicUdpAddress) params.set('u', publicUdpAddress);
     if (this.state.remoteEndpoint) params.set('e', this.state.remoteEndpoint);
     if (this.state.relayUrl) params.set('r', this.state.relayUrl);
 
@@ -302,6 +310,7 @@ export class MeshIdentityStore {
       qrSize: qr.size,
       qrVersion: qr.version,
       lanAddresses: lanList,
+      publicUdpAddress,
       expiresAt,
       ttlMs: PAIRING_TTL_MS,
     };
@@ -341,6 +350,7 @@ export function parsePairingInput(rawInput) {
   const meshSecret = params.get('k') || '';
   const pairToken = params.get('t') || '';
   const rawAddrs = (params.get('a') || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const publicUdpAddress = parseSafeEndpoint(params.get('u') || '')?.address || '';
   const remoteEndpoint = params.get('e') || '';
   const relayUrl = params.get('r') || '';
 
@@ -360,6 +370,7 @@ export function parsePairingInput(rawInput) {
     meshSecret,
     pairToken,
     lanAddresses,
+    publicUdpAddress,
     remoteEndpoint: parseSafeEndpoint(remoteEndpoint)?.origin || '',
     relayUrl: parseSafeEndpoint(relayUrl)?.origin || '',
   };

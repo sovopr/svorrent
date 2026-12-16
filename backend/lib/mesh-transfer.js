@@ -3,7 +3,8 @@ import path from 'node:path';
 import { randomHex } from './mesh-crypto.js';
 import { childPath, hasSafeParent } from './safe-path.js';
 
-const CHUNK_BYTES = 2 * 1024 * 1024;
+const LAN_CHUNK_BYTES = 2 * 1024 * 1024;
+const P2P_UDP_CHUNK_BYTES = 256 * 1024;
 
 function sanitizeFileName(name) {
   const base = path.basename(String(name || 'media.mkv'))
@@ -81,7 +82,10 @@ export class MeshTransferManager {
           record.status = 'cancelled';
           return;
         }
-        const end = Math.min(record.totalBytes - 1, offset + CHUNK_BYTES - 1);
+        const route = this.meshClient.getCachedRoute?.(record.deviceId)
+          || await this.meshClient.resolveBestRoute(record.deviceId);
+        const step = route?.transport === 'p2p' ? P2P_UDP_CHUNK_BYTES : LAN_CHUNK_BYTES;
+        const end = Math.min(record.totalBytes - 1, offset + step - 1);
         const res = await this.meshClient.fetchRange(record.deviceId, record.itemId, offset, end, {
           signal: record.abortController.signal,
           timeoutMs: 25000,

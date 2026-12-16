@@ -4,6 +4,7 @@ import { MeshCatalog } from './mesh-catalog.js';
 import { MeshResumeStore } from './mesh-resume.js';
 import { MeshTranscoder } from './mesh-transcode.js';
 import { MeshPeerServer } from './mesh-server.js';
+import { MeshP2pUdp } from './mesh-p2p-udp.js';
 import { MeshRelayClient } from './mesh-relay.js';
 import { MeshClient } from './mesh-client.js';
 import { MeshStreamProxyManager, QUALITY_PRESETS } from './mesh-stream-proxy.js';
@@ -65,9 +66,17 @@ export class MeshManager {
       peerServer: this.peerServer,
     });
 
+    this.p2pUdp = new MeshP2pUdp({
+      identityStore: this.identityStore,
+      peerServer: this.peerServer,
+      preferredPort: preferredPort ? preferredPort + 4 : 0,
+      disablePublicRendezvous: disableStun,
+    });
+
     this.meshClient = new MeshClient({
       identityStore: this.identityStore,
       discovery: this.discovery,
+      getP2pUdp: () => this.p2pUdp,
       getRelayClient: () => this.relayClient,
       getMeshPort: () => this.peerServer.port,
     });
@@ -92,6 +101,7 @@ export class MeshManager {
 
   async start() {
     const boundPort = await this.peerServer.start();
+    await this.p2pUdp.start().catch((err) => console.warn('[mesh] P2P UDP start error:', err.message));
     this.discovery.start();
     this.relayClient.start();
 
@@ -128,6 +138,7 @@ export class MeshManager {
       this._syncTimer = null;
     }
     this.discovery.stop();
+    this.p2pUdp.stop();
     this.relayClient.stop();
     this.streamProxy.closeAll();
     this.transcoder.shutdown();
@@ -155,7 +166,12 @@ export class MeshManager {
   }
 
   createPairingSession() {
-    return this.identityStore.createPairingSession(this.peerServer.port);
+    const session = this.identityStore.createPairingSession(this.peerServer.port, {
+      publicUdpAddress: this.p2pUdp.getPublicAddressString(),
+    });
+    // Start temporary BEP-15 UDP rendezvous so phones on 5G / other Wi-Fi can punch straight in!
+    this.p2pUdp.startPairingRendezvous(session.pairToken, this.identityStore.getMeshSecret(), session.ttlMs);
+    return session;
   }
 
   async pairWithCode(code) {
@@ -234,6 +250,7 @@ export class MeshManager {
 
   async syncAllPeers({ silent = false } = {}) {
     this.discovery.broadcastBeacon();
+    this.p2pUdp.announceMeshRendezvous().catch(() => {});
     if (this.identityStore.state.relayUrl) {
       await this.relayClient.refreshPresence().catch(() => {});
     }
@@ -322,6 +339,7 @@ export class MeshManager {
 
     const peers = this.identityStore.getPeers().map((p) => {
       const nearby = nearbyMap.get(p.deviceId);
+      const punchedUdp = this.p2pUdp.getPunchedPeer(p.deviceId);
       const cachedRoute = this.meshClient.getCachedRoute(p.deviceId);
       const onlineState = this._peerOnlineState.get(p.deviceId);
       const relayOnline = this.relayClient.onlineDeviceIds.has(p.deviceId);
@@ -334,6 +352,10 @@ export class MeshManager {
         online = true;
         transport = nearby.transport || 'lan';
         rttMs = cachedRoute?.rttMs ?? 2;
+      } else if (punchedUdp) {
+        online = true;
+        transport = 'p2p';
+        rttMs = punchedUdp.rttMs;
       } else if (onlineState?.online && (Date.now() - onlineState.checkedAt < 65_000)) {
         online = true;
         transport = onlineState.transport || 'wan';
@@ -391,7 +413,8 @@ export class MeshManager {
         items: localItems,
         transcode: transcodeCaps,
         relayConnected: this.relayClient.connected,
-        publicStunAddress: this.publicStunAddress,
+        publicStunAddress: this.p2pUdp.publicEndpoint || this.publicStunAddress,
+        publicUdpAddress: this.p2pUdp.getPublicAddressString(),
       },
       peers,
       unpairedNearby,

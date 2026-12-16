@@ -80,6 +80,7 @@ private fun formatMeshTransport(transport: String, online: Boolean): String {
         "lan" -> "Nearby · Wi-Fi"
         "hotspot" -> "Nearby · Hotspot"
         "usb" -> "Nearby · USB"
+        "p2p" -> "Online · Direct P2P"
         "wan" -> "Online · Direct"
         "relay" -> "Online · Relay"
         else -> "Online"
@@ -258,7 +259,10 @@ fun DevicesScreen(
                     if (state.local.lanAddresses.isNotEmpty()) {
                         MeshChip(state.local.lanAddresses.first())
                     } else {
-                        MeshChip("Mobile data · join Wi-Fi or Hotspot to pair nearby")
+                        MeshChip("Mobile data · Direct P2P")
+                    }
+                    if (state.local.publicUdpAddress.isNotBlank()) {
+                        MeshChip("P2P ready")
                     }
                     if (state.local.relayUrl.isNotBlank()) {
                         MeshChip(if (state.local.relayConnected) "Relay connected" else "Relay configured")

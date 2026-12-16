@@ -129,7 +129,8 @@ class MeshSystemTest {
     @Test
     fun pairingPayloadParsesBothQrUriAndSv1Code() {
         val uri = "svorrent://pair?v=1&d=dev_mac_01&n=MacBook+Pro&p=macos&m=mesh_1234567890ab" +
-            "&k=" + "c".repeat(64) + "&t=tok_999&a=192.168.1.10:51590,172.20.10.2:51590&r=https%3A%2F%2Frelay.example.com%3A51595"
+            "&k=" + "c".repeat(64) + "&t=tok_999&a=192.168.1.10:51590,172.20.10.2:51590" +
+            "&u=103.169.236.163:62535&r=https%3A%2F%2Frelay.example.com%3A51595"
         val sv1 = "SV1-" + Base64.getUrlEncoder().withoutPadding().encodeToString(uri.toByteArray(Charsets.UTF_8))
 
         val p1 = MeshProtocol.parsePairingInput(uri)
@@ -138,6 +139,7 @@ class MeshSystemTest {
         assertEquals("dev_mac_01", p1.deviceId)
         assertEquals("MacBook Pro", p1.deviceName)
         assertEquals(2, p1.lanAddresses.size)
+        assertEquals("103.169.236.163:62535", p1.publicUdpAddress)
         assertEquals("https://relay.example.com:51595", p1.relayUrl)
         assertEquals(p1, p2)
     }
@@ -224,6 +226,7 @@ class MeshSystemTest {
             rawCause = "failed to connect to /10.29.35.104"
         )
         assertTrue(mobileErr.contains("mobile data"))
+        assertTrue(mobileErr.contains("Direct P2P UDP"))
         assertTrue(mobileErr.contains("10.29.35.104:51590"))
 
         val wifiErr = MeshProtocol.formatPairingUnreachableError(
@@ -234,6 +237,97 @@ class MeshSystemTest {
             rawCause = "connect timed out"
         )
         assertTrue(wifiErr.contains("192.168.1.25"))
+        assertTrue(wifiErr.contains("Direct P2P UDP"))
         assertTrue(wifiErr.contains("Hotspot"))
+    }
+
+    @Test
+    fun p2pUdpHolePunchAndReliableTransferSurvivePacketLoss() {
+        val sharedSecret = "d".repeat(64)
+        val payload = ByteArray(256 * 1024) { idx -> ((idx * 31 + 17) and 0xFF).toByte() }
+        val expectedHash = MeshProtocol.bytesToHex(
+            java.security.MessageDigest.getInstance("SHA-256").digest(payload)
+        )
+
+        val host = MeshP2pUdp(
+            getLocalDeviceId = { "dev_mac_host" },
+            getLocalMeshSecret = { sharedSecret },
+            getPeerSecrets = { listOf(sharedSecret) },
+            onVirtualRequest = { method, path, _, _, _ ->
+                if (method == "GET" && path == "/mesh/media/sample") {
+                    RudpVirtualResponse(
+                        status = 206,
+                        headers = mapOf("Content-Type" to "application/octet-stream"),
+                        body = payload
+                    )
+                } else {
+                    RudpVirtualResponse(404, emptyMap(), ByteArray(0))
+                }
+            },
+            preferredPort = 0,
+            disablePublicRendezvous = true,
+            simulateDropRate = 0.10
+        )
+        val client = MeshP2pUdp(
+            getLocalDeviceId = { "dev_android_client" },
+            getLocalMeshSecret = { sharedSecret },
+            getPeerSecrets = { listOf(sharedSecret) },
+            preferredPort = 0,
+            disablePublicRendezvous = true
+        )
+
+        try {
+            val hostPort = host.start()
+            client.start()
+            assertTrue(hostPort in 1..65535)
+
+            val punched = client.punchToPeerBlocking(
+                targetDeviceId = "dev_mac_host",
+                secret = sharedSecret,
+                directEndpoints = listOf("127.0.0.1:$hostPort"),
+                timeoutMs = 3000L
+            )
+            assertEquals("dev_mac_host", punched.deviceId)
+            assertEquals(hostPort, punched.port)
+
+            val resp = client.requestPeerBlocking(
+                targetDeviceId = "dev_mac_host",
+                secret = sharedSecret,
+                endpoint = punched,
+                method = "GET",
+                path = "/mesh/media/sample",
+                timeoutMs = 10_000L
+            )
+            assertEquals(206, resp.status)
+            assertEquals(payload.size, resp.body.size)
+            val actualHash = MeshProtocol.bytesToHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(resp.body)
+            )
+            assertEquals(expectedHash, actualHash)
+
+            // Verify RFC 5389 STUN XOR-MAPPED-ADDRESS decoding (103.169.236.163:62535)
+            val txId = ByteArray(12) { (it + 1).toByte() }
+            val cookie = 0x2112a442
+            val stun = java.nio.ByteBuffer.allocate(32).apply {
+                putShort(0x0101)
+                putShort(12)
+                putInt(cookie)
+                put(txId)
+                putShort(0x0020)
+                putShort(8)
+                put(0)
+                put(1)
+                putShort((62535 xor (cookie ushr 16)).toShort())
+                put((103 xor ((cookie ushr 24) and 0xFF)).toByte())
+                put((169 xor ((cookie ushr 16) and 0xFF)).toByte())
+                put((236 xor ((cookie ushr 8) and 0xFF)).toByte())
+                put((163 xor (cookie and 0xFF)).toByte())
+            }.array()
+            val mapped = MeshP2pUdp.parseStunBindingResponse(stun, stun.size, txId)
+            assertEquals("103.169.236.163" to 62535, mapped)
+        } finally {
+            client.stop()
+            host.stop()
+        }
     }
 }

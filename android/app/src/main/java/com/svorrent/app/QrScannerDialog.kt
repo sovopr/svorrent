@@ -352,7 +352,7 @@ fun QrScannerDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (isLinking) "QR detected — linking device…" else hintText,
+                            text = if (isLinking) "QR detected — connecting via Wi-Fi or Direct P2P…" else hintText,
                             color = Color(0xFFA3A4A8),
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center

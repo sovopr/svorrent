@@ -4,6 +4,7 @@ import {
   createAuthHeaders,
   parseSafeEndpoint,
 } from './mesh-crypto.js';
+import { deriveRendezvousHash } from './mesh-p2p-udp.js';
 
 const SAFE_MESH_PATH_RE = /^\/mesh\/[a-zA-Z0-9_/?=&.%-]{1,256}$/;
 
@@ -77,12 +78,13 @@ export function httpRequestRaw(endpoint, { method = 'GET', path: reqPath = '/mes
 }
 
 export class MeshClient {
-  constructor({ identityStore, discovery = null, getRelayClient = null, getMeshPort = null }) {
+  constructor({ identityStore, discovery = null, getP2pUdp = null, getRelayClient = null, getMeshPort = null }) {
     this.identityStore = identityStore;
     this.discovery = discovery;
+    this.getP2pUdp = getP2pUdp;
     this.getRelayClient = getRelayClient;
     this.getMeshPort = getMeshPort;
-    // Cached best active route per peer: deviceId -> { transport: 'lan'|'hotspot'|'usb'|'wan'|'relay', address, rttMs, verifiedAt }
+    // Cached best active route per peer: deviceId -> { transport: 'lan'|'hotspot'|'usb'|'p2p'|'wan'|'relay', address, rttMs, verifiedAt }
     this.activeRoutes = new Map();
   }
 
@@ -101,6 +103,7 @@ export class MeshClient {
   async pairWithPayload(parsed) {
     const localPort = Number(this.getMeshPort?.() || 0);
     const local = this.identityStore.getLocalInfo(localPort);
+    const p2pUdp = this.getP2pUdp?.();
     const body = {
       pairToken: parsed.pairToken,
       deviceId: local.deviceId,
@@ -108,6 +111,7 @@ export class MeshClient {
       platform: local.platform,
       meshPort: localPort,
       lanAddresses: local.lanAddresses,
+      publicUdpAddress: p2pUdp?.getPublicAddressString() || '',
       remoteEndpoint: local.remoteEndpoint || '',
       relayUrl: local.relayUrl || parsed.relayUrl || '',
     };
@@ -127,7 +131,7 @@ export class MeshClient {
           method: 'POST',
           path: '/mesh/pair/accept',
           body,
-          timeoutMs: 4500,
+          timeoutMs: 2200,
         });
         const json = JSON.parse(res.body.toString('utf8') || '{}');
         if (res.status >= 200 && res.status < 300 && json.ok) {
@@ -138,6 +142,42 @@ export class MeshClient {
         lastErr = new Error(json.error || `Pairing rejected (${res.status})`);
         if (res.status === 400 || res.status === 401 || res.status === 403) {
           throw lastErr;
+        }
+      } catch (err) {
+        if (err === lastErr) throw err;
+        lastErr = err;
+      }
+    }
+
+    // Tier 2: Direct P2P UDP Hole-Punching across different Wi-Fi / 5G networks (zero server!)
+    let punchedUdpAddr = '';
+    if (!responseData && p2pUdp) {
+      try {
+        const punched = await p2pUdp.punchToPeer({
+          targetDeviceId: parsed.deviceId,
+          secret: parsed.meshSecret,
+          directEndpoints: parsed.publicUdpAddress ? [parsed.publicUdpAddress] : [],
+          rendezvousHash: deriveRendezvousHash('pair', parsed.pairToken),
+          timeoutMs: 7500,
+        });
+        const udpRes = await p2pUdp.requestPeer({
+          targetDeviceId: parsed.deviceId,
+          secret: parsed.meshSecret,
+          endpoint: punched,
+          method: 'POST',
+          path: '/mesh/pair/accept',
+          headers: { 'content-type': 'application/json' },
+          body: Buffer.from(JSON.stringify(body), 'utf8'),
+          timeoutMs: 8000,
+        });
+        const json = JSON.parse(udpRes.body.toString('utf8') || '{}');
+        if (udpRes.status >= 200 && udpRes.status < 300 && json.ok) {
+          responseData = json;
+          usedAddr = 'p2p';
+          punchedUdpAddr = punched.address;
+        } else {
+          lastErr = new Error(json.error || `P2P pairing rejected (${udpRes.status})`);
+          if (udpRes.status === 400 || udpRes.status === 401 || udpRes.status === 403) throw lastErr;
         }
       } catch (err) {
         if (err === lastErr) throw err;
@@ -190,9 +230,10 @@ export class MeshClient {
       meshId: parsed.meshId,
       meshSecret: parsed.meshSecret,
       lanAddresses: [
-        ...(usedAddr && usedAddr !== 'relay' ? [usedAddr] : []),
+        ...(usedAddr && usedAddr !== 'relay' && usedAddr !== 'p2p' ? [usedAddr] : []),
         ...(host.lanAddresses || parsed.lanAddresses || []),
       ],
+      publicUdpAddress: punchedUdpAddr || parsed.publicUdpAddress || '',
       remoteEndpoint: host.remoteEndpoint || parsed.remoteEndpoint || '',
       relayUrl: host.relayUrl || parsed.relayUrl || '',
       lastSeenAt: Date.now(),
@@ -212,11 +253,11 @@ export class MeshClient {
     }
 
     if (usedAddr) {
-      const safe = usedAddr === 'relay' ? null : parseSafeEndpoint(usedAddr);
+      const safe = (usedAddr === 'relay' || usedAddr === 'p2p') ? null : parseSafeEndpoint(usedAddr);
       this.activeRoutes.set(peer.deviceId, {
-        transport: usedAddr === 'relay' ? 'relay' : (safe?.isPrivateLan ? 'lan' : 'wan'),
-        address: usedAddr,
-        rttMs: 5,
+        transport: usedAddr === 'relay' ? 'relay' : (usedAddr === 'p2p' ? 'p2p' : (safe?.isPrivateLan ? 'lan' : 'wan')),
+        address: usedAddr === 'p2p' ? (punchedUdpAddr || parsed.publicUdpAddress) : usedAddr,
+        rttMs: usedAddr === 'p2p' ? 35 : 5,
         verifiedAt: Date.now(),
       });
     }
@@ -282,7 +323,47 @@ export class MeshClient {
       } catch {}
     }
 
-    // Tier 2: Direct WAN endpoint (Tailscale / port-forwarded / STUN)
+    // Tier 2: Direct P2P UDP Hole-Punched Tunnel (works across different Wi-Fi & 5G <-> Wi-Fi with zero server!)
+    const p2pUdp = this.getP2pUdp?.();
+    if (p2pUdp) {
+      try {
+        let udpTarget = p2pUdp.getPunchedPeer(deviceId);
+        if (!udpTarget) {
+          udpTarget = await p2pUdp.punchToPeer({
+            targetDeviceId: deviceId,
+            secret,
+            directEndpoints: peer.publicUdpAddress ? [peer.publicUdpAddress] : [],
+            rendezvousHash: deriveRendezvousHash('mesh-p2p', secret),
+            timeoutMs: 3500,
+          });
+        }
+        const t0 = Date.now();
+        const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
+        const res = await p2pUdp.requestPeer({
+          targetDeviceId: deviceId,
+          secret,
+          endpoint: udpTarget,
+          method: 'GET',
+          path: '/mesh/ping',
+          headers,
+          timeoutMs: 4000,
+        });
+        if (res.status === 200) {
+          const json = JSON.parse(res.body.toString('utf8') || '{}');
+          const p2pRoute = {
+            transport: 'p2p',
+            address: udpTarget.address,
+            rttMs: Math.max(1, Date.now() - t0),
+            capabilities: json.capabilities || {},
+            verifiedAt: Date.now(),
+          };
+          this.activeRoutes.set(deviceId, p2pRoute);
+          return p2pRoute;
+        }
+      } catch {}
+    }
+
+    // Tier 3: Direct WAN endpoint (Tailscale / port-forwarded)
     if (peer.remoteEndpoint) {
       try {
         const wanWin = await pingDirect(peer.remoteEndpoint, 'wan', 2500);
@@ -334,6 +415,25 @@ export class MeshClient {
     const attempt = async (route) => {
       const authHeaders = createAuthHeaders(secret, { method, path: safePath, deviceId: localId });
       const mergedHeaders = { ...headers, ...authHeaders };
+
+      if (route.transport === 'p2p') {
+        const p2pUdp = this.getP2pUdp?.();
+        if (!p2pUdp) throw new Error('P2P UDP transport unavailable');
+        const bodyBuf = body === null || body === undefined
+          ? null
+          : (Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8'));
+        return p2pUdp.requestPeer({
+          targetDeviceId: deviceId,
+          secret,
+          endpoint: route.address,
+          method,
+          path: safePath,
+          headers: mergedHeaders,
+          body: bodyBuf,
+          timeoutMs,
+          signal,
+        });
+      }
 
       if (route.transport === 'relay') {
         const relayClient = this.getRelayClient?.();
@@ -424,7 +524,8 @@ export class MeshClient {
   async probeBandwidth(deviceId, { probeBytes = 512 * 1024 } = {}) {
     const route = await this.resolveBestRoute(deviceId, { forceRefresh: true });
     const samples = [];
-    const sliceSizes = [Math.min(256 * 1024, probeBytes), probeBytes];
+    const maxSlice = route.transport === 'p2p' ? Math.min(256 * 1024, probeBytes) : probeBytes;
+    const sliceSizes = [Math.min(128 * 1024, maxSlice), maxSlice];
 
     for (const bytes of sliceSizes) {
       const t0 = performance.now();

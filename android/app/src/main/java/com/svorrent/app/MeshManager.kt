@@ -97,6 +97,7 @@ object MeshManager {
 
     private val peers = ConcurrentHashMap<String, PairedDeviceInfo>()
     private val pairingTokens = ConcurrentHashMap<String, Long>()
+    private val directTokens = ConcurrentHashMap<String, DirectTokenEntry>()
     private val nearbyPeers = ConcurrentHashMap<String, NearbyPeerBeacon>()
     private val activeRoutes = ConcurrentHashMap<String, PeerRoute>()
     private val resumeEntries = ConcurrentHashMap<String, MeshResumeEntry>()
@@ -114,6 +115,11 @@ object MeshManager {
 
     private val VIDEO_EXTENSIONS = setOf(".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts", ".flv", ".wmv", ".m2ts")
     private val SUB_EXTENSIONS = setOf(".srt", ".vtt", ".ass", ".ssa")
+
+    private data class DirectTokenEntry(
+        val itemId: String,
+        val expiresAt: Long
+    )
 
     private data class NearbyPeerBeacon(
         val deviceId: String,
@@ -692,6 +698,24 @@ object MeshManager {
             // Streaming file range directly from disk avoids allocating full file in RAM
             val qIdx = rawPath.indexOf('?')
             val pathname = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
+            val directMatch = Regex("^/mesh/direct/([a-f0-9]{64})(?:/.*)?$").matchEntire(pathname)
+            if ((method == "GET" || method == "HEAD") && directMatch != null) {
+                val cleanRemote = remoteIp.removePrefix("::ffff:")
+                val isLocalPeer = cleanRemote == "127.0.0.1" || cleanRemote == "::1" ||
+                    cleanRemote.startsWith("fe80:", ignoreCase = true) || MeshProtocol.isPrivateIpv4(cleanRemote)
+                if (!isLocalPeer) {
+                    writeHttpResponse(output, 403, mapOf("Content-Type" to "application/json"), """{"error":"Direct stream restricted to local LAN"}""".toByteArray())
+                    return
+                }
+                val entry = directTokens[directMatch.groupValues[1]]
+                if (entry == null || entry.expiresAt < System.currentTimeMillis()) {
+                    directTokens.remove(directMatch.groupValues[1])
+                    writeHttpResponse(output, 403, mapOf("Content-Type" to "application/json"), """{"error":"Direct stream token expired or invalid"}""".toByteArray())
+                    return
+                }
+                serveDirectMediaFile(output, method, entry.itemId, headers["range"])
+                return
+            }
             val mediaMatch = Regex("^/mesh/media/([a-zA-Z0-9_-]{8,64})$").matchEntire(pathname)
             if ((method == "GET" || method == "HEAD") && mediaMatch != null) {
                 val (authOk, authMsg) = MeshProtocol.verifyAuthHeaders(headers, method, rawPath, ::resolvePeerSecret)
@@ -885,7 +909,35 @@ object MeshManager {
                     put("resumeSync", true)
                     put("hlsTranscode", false)
                     put("remotePlay", true)
+                    put("directToken", true)
                 })
+            })
+        }
+
+        if (method == "POST" && pathname == "/mesh/direct/token") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val reqItemId = req.optString("itemId", "").trim()
+            val resolved = resolvedLocalItems[reqItemId] ?: run {
+                buildLocalCatalog()
+                resolvedLocalItems[reqItemId]
+            }
+            if (resolved == null || !resolved.file.exists()) {
+                return json(404, JSONObject().put("error", "Media item not found"))
+            }
+            val now = System.currentTimeMillis()
+            directTokens.entries.removeIf { it.value.expiresAt <= now }
+            if (directTokens.size >= 64) {
+                directTokens.keys.firstOrNull()?.let { directTokens.remove(it) }
+            }
+            val token = MeshProtocol.randomHex(32)
+            val expiresAt = now + 6L * 60L * 60L * 1000L
+            directTokens[token] = DirectTokenEntry(reqItemId, expiresAt)
+            val safeName = resolved.file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "video.mkv" }
+            return json(200, JSONObject().apply {
+                put("ok", true)
+                put("token", token)
+                put("path", "/mesh/direct/$token/$safeName")
+                put("expiresAt", expiresAt)
             })
         }
 
@@ -2271,6 +2323,12 @@ object MeshManager {
 
         val effectiveQuality = if (forceLocal) "original" else quality
         val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true, forceLocalOnly = forceLocal)
+        peers[targetDeviceId] = peer.copy(
+            online = true,
+            transport = route.transport,
+            rttMs = route.rttMs,
+            lastSeenAt = System.currentTimeMillis()
+        )
         val sessionId = MeshProtocol.randomHex(12)
 
         fun fetchFirstSubtitle(): String? {

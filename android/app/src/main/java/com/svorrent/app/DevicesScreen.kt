@@ -71,6 +71,7 @@ private fun formatMeshPlatform(platform: String): String = when (platform.lowerc
     "macos" -> "macOS"
     "windows" -> "Windows"
     "android" -> "Android"
+    "ios" -> "iOS"
     "linux" -> "Linux"
     else -> "Device"
 }
@@ -78,6 +79,7 @@ private fun formatMeshPlatform(platform: String): String = when (platform.lowerc
 private fun formatMeshTransport(transport: String, online: Boolean): String {
     if (!online || transport == "offline") return "Offline"
     return when (transport) {
+        "awdl" -> "Nearby · AirDrop P2P"
         "lan" -> "Nearby · Wi-Fi"
         "hotspot" -> "Nearby · Hotspot"
         "usb" -> "Nearby · USB"
@@ -440,8 +442,13 @@ fun DevicesScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(s.title, color = MeshTextPrimary, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val streamMetric = if (s.mode == "direct-lan" && s.bufferAheadBytes == 0L) {
+                            "Direct zero-copy"
+                        } else {
+                            "${Formatters.formatBytes(s.bufferAheadBytes)} buffered"
+                        }
                         Text(
-                            text = "${s.deviceName} · ${s.transport.uppercase()} · ${s.preset} · ${Formatters.formatBytes(s.bufferAheadBytes)} buffered",
+                            text = "${s.deviceName} · ${s.transport.uppercase()} · ${s.preset} · $streamMetric",
                             color = MeshTextMuted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
@@ -542,7 +549,14 @@ fun DevicesScreen(
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(if (forceLocalServer) MeshSurface2 else MeshSurface)
                                 .border(1.dp, if (forceLocalServer) MeshBorderStrong else MeshBorder, RoundedCornerShape(4.dp))
-                                .clickable { forceLocalServer = !forceLocalServer }
+                                .clickable {
+                                    forceLocalServer = !forceLocalServer
+                                    Toast.makeText(
+                                        context,
+                                        if (forceLocalServer) "Force local ON · Local Wi-Fi / Hotspot only" else "Force local OFF · Automatic nearby or remote",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                                 .padding(horizontal = 9.dp, vertical = 4.dp)
                         ) {
                             Text(
@@ -651,6 +665,9 @@ fun DevicesScreen(
                                                 startTimeSec = item.resumePositionSec,
                                                 forceLocal = forceLocalServer
                                             )
+                                            val trLabel = formatMeshTransport(stream.transport, online = true)
+                                            val qLabel = if (stream.preset == "original") "Original (Native)" else stream.preset
+                                            Toast.makeText(context, "$trLabel · $qLabel", Toast.LENGTH_SHORT).show()
                                             onOpenStreamUrl(stream.localUrl, stream.title, stream.subtitlePath, item.resumePositionSec)
                                         } catch (t: Throwable) {
                                             Toast.makeText(context, t.message ?: "Stream failed", Toast.LENGTH_LONG).show()

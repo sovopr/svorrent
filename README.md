@@ -59,13 +59,13 @@ Tagged releases include `SHA256SUMS.txt` and support SHA-256-verified in-app upd
 - Download the stable [`Svorrent.apk`](https://github.com/sovopr/svorrent/releases/latest/download/Svorrent.apk) or the latest rolling [`main-latest` APK](https://github.com/sovopr/svorrent/releases/download/main-latest/Svorrent.apk) and install directly on Android 8.0+.
 - Standalone native Jetpack Compose + `libtorrent4j` C++ client with simultaneous Wi-Fi + Mobile Data (5G/LTE) socket bonding, persistent foreground service downloads, camera QR pairing, VLC/MX Player streaming, and in-app updates.
 
-#### iOS / iPadOS (Unsigned `.ipa` Sideloading)
+#### iOS / iPadOS (Unsigned `.ipa` Sideloading & Auto-Updates)
 - Download [**`Svorrent.ipa`**](https://github.com/sovopr/svorrent/releases/download/ios-main/Svorrent.ipa) (unsigned `arm64` build for iOS/iPadOS 16.0+) or build it locally on macOS with `bash scripts/build-ipa.sh`.
-- **SideStore / AltStore**: Download or AirDrop `Svorrent.ipa` to your iPhone/iPad -> **Share -> SideStore / AltStore** to sign and install with your Apple ID.
+- **SideStore / AltStore (with Automatic Updates)**: Add the official Svorrent Source URL `https://github.com/sovopr/svorrent/releases/download/ios-main/altstore-source.json` in SideStore/AltStore (or tap **Networks -> Add to SideStore / AltStore** inside the app) so every new `main` build appears as a 1-tap update automatically — or AirDrop `Svorrent.ipa` -> **Share -> SideStore / AltStore**.
 - **Sideloadly**: Connect your iPhone/iPad to macOS or Windows, drag `Svorrent.ipa` into Sideloadly, enter your Apple ID, and click **Start**.
 - **TrollStore**: Open `Svorrent.ipa` directly in TrollStore (permanent install, no 7-day refresh required).
 - On first launch, allow **Local Network** (for same-Wi-Fi/Hotspot direct streaming) and **Camera** (for scanning pairing QR codes).
-- Includes Homepage trending discovery, poster-first Search, full Devices Mesh (LAN + P2P UDP + Cloud E2EE TLS), background localhost stream proxy for **VLC**, **Infuse**, **Outplayer**, or built-in **AVPlayer**, **Save to iOS Files** (`On My iPhone -> Svorrent`), **Remote Cast**, **Send to Mac/PC** remote torrent queueing, and a pure-Swift on-device BitTorrent engine.
+- Full feature parity across 5 tabs (**Homepage**, **Search**, **Downloads**, **Devices**, **Networks**): crisp Retina Spotlight + Trending Releases, poster-first Search, persistent Download History, full Devices Mesh (LAN + P2P UDP + Cloud E2EE TLS) defaulting to untouched **Original (Native)** Remux playback in **VLC / Infuse / Outplayer / AVPlayer**, Google Pay-style instant QR capture with haptics & sound, **Save to iOS Files**, **Remote Cast**, **Send to Mac/PC**, pure-Swift on-device BitTorrent engine, and in-app update notifications with 1-tap SideStore/AltStore/TrollStore handoff.
 
 ---
 

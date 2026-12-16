@@ -228,5 +228,17 @@ final class MeshSystemTests: XCTestCase {
         XCTAssertTrue(SearchRepository.upscaleAppleArtworkUrl(appleRaw).hasSuffix("/480x720bb.jpg"))
         let imdbRaw = "https://m.media-amazon.com/images/M/MV5BMTg1._V1_QL75_UX190_CR0,0,190,281_.jpg"
         XCTAssertTrue(SearchRepository.upscaleImdbArtworkUrl(imdbRaw).hasSuffix("._V1_UX480_.jpg"))
+
+        // Auto-updater version & rolling build comparisons
+        XCTAssertTrue(IosAutoUpdater.isNewerSemver(current: "1.0.12", candidate: "1.0.13"))
+        XCTAssertFalse(IosAutoUpdater.isNewerSemver(current: "1.0.12", candidate: "1.0.12"))
+        XCTAssertTrue(IosAutoUpdater.isMainBuildNewer(
+            currentVersion: "1.0.12", currentBuild: 100, currentSha: "aaaaaaa",
+            remoteVersion: "1.0.12", remoteBuild: 200, remoteShortSha: "bbbbbbb"
+        ))
+        XCTAssertFalse(IosAutoUpdater.isMainBuildNewer(
+            currentVersion: "1.0.12", currentBuild: 200, currentSha: "bbbbbbb",
+            remoteVersion: "1.0.12", remoteBuild: 200, remoteShortSha: "bbbbbbb"
+        ))
     }
 }

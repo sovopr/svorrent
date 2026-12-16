@@ -39,6 +39,9 @@
 		<string>infuse</string>
 		<string>outplayer</string>
 		<string>nplayer-http</string>
+		<string>sidestore</string>
+		<string>altstore</string>
+		<string>apple-magnifier</string>
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
@@ -57,6 +60,8 @@
 	<string>Svorrent uses the camera to scan pairing QR codes on your Mac, Windows PC, or Android device.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Svorrent discovers and streams media directly across your paired Mac, Windows, and Android devices on your local Wi-Fi or Hotspot.</string>
+	<key>SvorrentGitSha</key>
+	<string>$(SVORRENT_GIT_SHA)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

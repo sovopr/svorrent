@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SearchView: View {
     @ObservedObject var mesh = MeshManager.shared
+    @ObservedObject var history = DownloadHistoryStore.shared
     @Binding var externalQuery: String
     @Binding var externalCard: MediaPosterCard?
     @Binding var externalNonce: Int
@@ -183,13 +184,15 @@ struct SearchView: View {
                                         Spacer()
                                     }
 
+                                    let wasDownloaded = history.isDownloaded(infoHash: item.infoHash, title: item.title)
                                     HStack(spacing: 6) {
+                                        if wasDownloaded { SvorrentChip(text: "Downloaded") }
                                         ForEach(item.tags, id: \.self) { t in SvorrentChip(text: t) }
                                         Spacer()
-                                        SvorrentActionButton(title: "Download", systemImage: "arrow.down", primary: true) {
+                                        SvorrentActionButton(title: wasDownloaded ? "Download again" : "Download", systemImage: "arrow.down", primary: !wasDownloaded) {
                                             if onlinePeers.isEmpty {
                                                 SwiftTorrentEngine.shared.addMagnet(item.magnet, preferredTitle: item.title)
-                                                onToast("Added to iPhone downloads")
+                                                onToast("Download started")
                                                 onDownloadStarted()
                                             } else {
                                                 selectedItemForAction = item

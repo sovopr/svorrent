@@ -17,7 +17,9 @@ struct SvorrentApp: App {
 struct SvorrentRootView: View {
     @ObservedObject var mesh = MeshManager.shared
     @ObservedObject var engine = SwiftTorrentEngine.shared
+    @ObservedObject var updater = IosAutoUpdater.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var currentTab = "homepage"
     @State private var externalSearchQuery = ""
@@ -40,6 +42,7 @@ struct SvorrentRootView: View {
                                 navTab("Downloads", id: "downloads", badge: engine.torrents.isEmpty ? nil : engine.torrents.count)
                                 let onlineCount = mesh.peers.filter { $0.online }.count
                                 navTab("Devices", id: "devices", badge: onlineCount > 0 ? onlineCount : nil)
+                                navTab("Networks", id: "networks", badge: nil)
                             }
                             Spacer()
                             if mesh.local.cloudRelayConnected {
@@ -68,11 +71,47 @@ struct SvorrentRootView: View {
                                 navTab("Downloads", id: "downloads", badge: engine.torrents.isEmpty ? nil : engine.torrents.count)
                                 let onlineCount = mesh.peers.filter { $0.online }.count
                                 navTab("Devices", id: "devices", badge: onlineCount > 0 ? onlineCount : nil)
+                                navTab("Networks", id: "networks", badge: nil)
                             }
                             .padding(.horizontal, 12)
                         }
                     }
                     Rectangle().fill(SvorrentTheme.border).frame(height: 1)
+
+                    // Global in-app Update Available banner (mirrors Desktop & Android)
+                    if updater.state.status == "available" && !updater.state.dismissed {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(SvorrentTheme.textPrimary)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Update available (\(updater.state.latestSha))")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(SvorrentTheme.textPrimary)
+                                Text(updater.state.latestMessage)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(SvorrentTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            SvorrentActionButton(title: updater.updateActionTitle(), primary: true) {
+                                updater.openUpdate()
+                            }
+                            Button {
+                                updater.dismissBanner()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(SvorrentTheme.textMuted)
+                                    .frame(width: 26, height: 26)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, sizeClass == .regular ? 24 : 14)
+                        .padding(.vertical, 8)
+                        .background(SvorrentTheme.surface)
+                        Rectangle().fill(SvorrentTheme.border).frame(height: 1)
+                    }
                 }
                 .background(SvorrentTheme.bgDark)
 
@@ -103,11 +142,13 @@ struct SvorrentRootView: View {
                             onPlayStream: { activePlayerRequest = $0 },
                             onToast: showToast
                         )
-                    default:
+                    case "devices":
                         DevicesView(
                             onPlayStream: { activePlayerRequest = $0 },
                             onToast: showToast
                         )
+                    default:
+                        NetworksView(onToast: showToast)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -156,6 +197,14 @@ struct SvorrentRootView: View {
         .sheet(item: $activePlayerRequest) { req in
             BuiltInVideoPlayerSheet(urlString: req.url, startTimeSec: req.startTimeSec)
                 .ignoresSafeArea()
+        }
+        .task {
+            await updater.checkForUpdatesIfStale()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                Task { await updater.checkForUpdatesIfStale() }
+            }
         }
     }
 

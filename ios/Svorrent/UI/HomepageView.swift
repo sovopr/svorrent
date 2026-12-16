@@ -2,6 +2,7 @@ import SwiftUI
 
 struct HomepageView: View {
     @ObservedObject var mesh = MeshManager.shared
+    @ObservedObject var history = DownloadHistoryStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     let onSelectCard: (MediaPosterCard) -> Void
@@ -418,6 +419,10 @@ struct HomepageView: View {
                                     .foregroundColor(SvorrentTheme.textPrimary)
                                     .lineLimit(1)
                                 HStack(spacing: 5) {
+                                    let wasDownloaded = history.isDownloaded(infoHash: item.infoHash, title: item.title)
+                                    if wasDownloaded {
+                                        SvorrentChip(text: "Downloaded")
+                                    }
                                     ForEach(item.tags, id: \.self) { tag in
                                         SvorrentChip(text: tag)
                                     }
@@ -446,8 +451,9 @@ struct HomepageView: View {
                                 .lineLimit(1)
                                 .frame(width: 96, alignment: .leading)
 
+                            let wasDownloaded = history.isDownloaded(infoHash: item.infoHash, title: item.title)
                             SvorrentActionButton(
-                                title: "Download",
+                                title: wasDownloaded ? "Again" : "Download",
                                 systemImage: "arrow.down.circle",
                                 primary: false
                             ) {
@@ -472,7 +478,9 @@ struct HomepageView: View {
                                 .foregroundColor(SvorrentTheme.textPrimary)
                                 .lineLimit(2)
 
+                            let wasDownloaded = history.isDownloaded(infoHash: item.infoHash, title: item.title)
                             HStack(spacing: 6) {
+                                if wasDownloaded { SvorrentChip(text: "Downloaded") }
                                 ForEach(item.tags, id: \.self) { tag in SvorrentChip(text: tag) }
                                 Text(SvorrentFormatters.bytes(item.sizeBytes))
                                     .font(.system(size: 11, design: .monospaced))
@@ -488,7 +496,7 @@ struct HomepageView: View {
                                     .font(.system(size: 10.5))
                                     .foregroundColor(SvorrentTheme.textMuted)
                                 Spacer()
-                                SvorrentActionButton(title: "Download", systemImage: "arrow.down.circle", primary: true) {
+                                SvorrentActionButton(title: wasDownloaded ? "Download again" : "Download", systemImage: "arrow.down.circle", primary: !wasDownloaded) {
                                     selectedItemForAction = item
                                 }
                             }

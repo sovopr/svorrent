@@ -565,7 +565,13 @@ final class SwiftTorrentEngine: ObservableObject {
             rt.state.status = "completed"
             rt.state.downloadSpeed = 0
         }
+        let completedHash = rt.infoHash
+        let completedName = rt.state.name
         rt.lock.unlock()
+
+        if finished {
+            DownloadHistoryStore.shared.recordCompleted(infoHash: completedHash, title: completedName)
+        }
 
         publish()
         if finished {

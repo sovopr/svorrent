@@ -477,15 +477,16 @@ object MeshProtocol {
 
         val presetKbps = when (requestedQuality) {
             "1080p" -> 8000
-            "720p" -> 4000
-            "480p" -> 1800
+            "720p" -> 4500
+            "480p" -> 2200
             else -> 0
         }
         if (presetKbps > 0) {
+            val cappedKbps = if (probe.transport == "cloud") min(presetKbps, 6200) else presetKbps
             return MeshStreamPlan(
                 mode = if (probe.hostSupportsTranscode) "hls-transcode" else "direct-buffered",
                 preset = requestedQuality,
-                targetBitrateKbps = presetKbps,
+                targetBitrateKbps = cappedKbps,
                 isLocal = isLocal,
                 transport = probe.transport,
                 concurrency = if (probe.transport == "cloud") 3 else if (isLocal) 2 else 4,
@@ -513,18 +514,19 @@ object MeshProtocol {
         }
 
         val headroom = measured.toDouble() / movieBps.toDouble()
-        if (requestedQuality == "auto" && headroom < 1.15 && probe.hostSupportsTranscode) {
-            val safeKbps = max(1000, ((measured * 0.68) / 1000.0).toInt())
+        if (requestedQuality == "auto" && headroom < 1.05 && probe.hostSupportsTranscode) {
+            val safeKbps = max(1400, ((measured * 0.80) / 1000.0).toInt())
             val chosen = when {
-                safeKbps >= 7500 -> "1080p"
-                safeKbps >= 3500 -> "720p"
+                safeKbps >= 3800 -> "1080p"
+                safeKbps >= 1800 -> "720p"
                 else -> "480p"
             }
-            val cap = when (chosen) {
+            val rawCap = when (chosen) {
                 "1080p" -> 8000
-                "720p" -> 4000
-                else -> 1800
+                "720p" -> 4500
+                else -> 2200
             }
+            val cap = if (probe.transport == "cloud") min(rawCap, 6200) else rawCap
             return MeshStreamPlan(
                 mode = "hls-transcode",
                 preset = chosen,
@@ -534,12 +536,12 @@ object MeshProtocol {
                 concurrency = if (probe.transport == "cloud") 3 else 4,
                 chunkSize = if (probe.transport == "cloud") 192 * 1024 else if (probe.transport == "p2p") 256 * 1024 else 1024 * 1024,
                 prebufferBytes = min(fileSize, 4 * 1024 * 1024L),
-                prebufferSeconds = 8,
-                recommendation = "Auto-fitted to $chosen HLS for bufferless remote playback"
+                prebufferSeconds = 6,
+                recommendation = "Auto-fitted to $chosen High-Profile HLS"
             )
         }
 
-        val bufferSec = if (headroom >= 1.15) {
+        val bufferSec = if (headroom >= 1.05) {
             (10.0 + (probe.rttMs / 25.0) + probe.jitterRatio * 16.0).roundToInt().coerceIn(10, 28)
         } else {
             val deficit = max(0.05, 1.0 - (measured.toDouble() / movieBps.toDouble()) * 0.9)
@@ -551,7 +553,7 @@ object MeshProtocol {
             else -> 1024 * 1024
         }
         val rawPrebuf = ((movieBps / 8.0) * bufferSec).roundToLong()
-        val maxCushion = min(fileSize, if (headroom >= 1.15) 48 * 1024 * 1024L else 256 * 1024 * 1024L)
+        val maxCushion = min(fileSize, if (headroom >= 1.05) 48 * 1024 * 1024L else 256 * 1024 * 1024L)
         val prebuf = min(fileSize, max(min(fileSize, chunkSize.toLong()), min(maxCushion, rawPrebuf)))
         val waitSec = max(1, ceil((prebuf * 8.0) / measured.toDouble()).toInt())
 

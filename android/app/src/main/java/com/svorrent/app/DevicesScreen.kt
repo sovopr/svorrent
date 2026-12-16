@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val MeshBgDark = Color(0xFF121314)
@@ -115,12 +116,14 @@ fun DevicesScreen(
     var pairCodeInput by remember { mutableStateOf("") }
     var pairingBusy by remember { mutableStateOf(false) }
     var scannerError by remember { mutableStateOf<String?>(null) }
+    var scannerLinkedName by remember { mutableStateOf<String?>(null) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
             scannerError = null
+            scannerLinkedName = null
             showLinkDialog = false
             showQrScanner = true
         } else {
@@ -139,6 +142,7 @@ fun DevicesScreen(
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
             scannerError = null
+            scannerLinkedName = null
             showLinkDialog = false
             showQrScanner = true
         } else {
@@ -664,18 +668,24 @@ fun DevicesScreen(
         if (showQrScanner) {
             QrScannerDialog(
                 isLinking = pairingBusy,
+                linkedDeviceName = scannerLinkedName,
                 errorMessage = scannerError,
                 onClearError = { scannerError = null },
                 onQrScanned = { rawQr ->
                     if (!pairingBusy) {
                         scannerError = null
+                        scannerLinkedName = null
                         pairingBusy = true
                         scope.launch {
                             try {
                                 val paired = MeshManager.pairWithCode(rawQr)
+                                scannerLinkedName = paired.deviceName
                                 Toast.makeText(context, "Linked ${paired.deviceName}", Toast.LENGTH_SHORT).show()
+                                delay(650L)
                                 showQrScanner = false
+                                scannerLinkedName = null
                             } catch (t: Throwable) {
+                                scannerLinkedName = null
                                 scannerError = t.message ?: "Pairing failed"
                             } finally {
                                 pairingBusy = false
@@ -685,6 +695,7 @@ fun DevicesScreen(
                 },
                 onSwitchToManual = {
                     scannerError = null
+                    scannerLinkedName = null
                     showQrScanner = false
                     pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
                     linkTab = "enter"
@@ -693,6 +704,7 @@ fun DevicesScreen(
                 },
                 onDismiss = {
                     scannerError = null
+                    scannerLinkedName = null
                     showQrScanner = false
                 }
             )

@@ -662,28 +662,51 @@ export class MeshClient {
     };
   }
 
-  // Phase 2: Probe real throughput, RTT, and jitter across 2 consecutive slices
+  // Phase 2: Probe real sustained throughput (parallel burst over Cloud/P2P avoids single-RTT underestimation)
   async probeBandwidth(deviceId, { probeBytes = 512 * 1024 } = {}) {
     const route = await this.resolveBestRoute(deviceId, { forceRefresh: true });
     const samples = [];
-    const maxSlice = route.transport === 'cloud'
-      ? Math.min(128 * 1024, probeBytes)
-      : (route.transport === 'p2p' ? Math.min(256 * 1024, probeBytes) : probeBytes);
-    const sliceSizes = route.transport === 'cloud'
-      ? [64 * 1024, maxSlice]
-      : [Math.min(128 * 1024, maxSlice), maxSlice];
 
-    for (const bytes of sliceSizes) {
-      const t0 = performance.now();
-      const res = await this.requestPeer(deviceId, {
+    if (route.transport === 'cloud' || route.transport === 'p2p') {
+      const parallelCount = route.transport === 'cloud' ? 3 : 2;
+      const sliceSize = route.transport === 'cloud' ? 192 * 1024 : 256 * 1024;
+      // Short warmup to prime TLS/broker/UDP window (excluded from sustained speed)
+      await this.requestPeer(deviceId, {
         method: 'GET',
-        path: `/mesh/probe?bytes=${bytes}`,
-        timeoutMs: 8000,
-      });
+        path: `/mesh/probe?bytes=${route.transport === 'cloud' ? 64 * 1024 : 128 * 1024}`,
+        timeoutMs: 6000,
+      }).catch(() => null);
+
+      const t0 = performance.now();
+      const burst = await Promise.all(
+        Array.from({ length: parallelCount }, () =>
+          this.requestPeer(deviceId, {
+            method: 'GET',
+            path: `/mesh/probe?bytes=${sliceSize}`,
+            timeoutMs: 10000,
+          }).catch(() => null)
+        )
+      );
       const elapsedMs = Math.max(1, performance.now() - t0);
-      if (res.status === 200 && res.body.length > 0) {
-        const bytesPerSec = (res.body.length / elapsedMs) * 1000;
-        samples.push({ bytes: res.body.length, elapsedMs, bytesPerSec });
+      const totalBytes = burst.reduce((sum, r) => sum + (r && r.status === 200 && r.body ? r.body.length : 0), 0);
+      if (totalBytes > 0) {
+        const bytesPerSec = (totalBytes / elapsedMs) * 1000;
+        samples.push({ bytes: totalBytes, elapsedMs, bytesPerSec });
+      }
+    } else {
+      const sliceSizes = [Math.min(256 * 1024, probeBytes), probeBytes];
+      for (const bytes of sliceSizes) {
+        const t0 = performance.now();
+        const res = await this.requestPeer(deviceId, {
+          method: 'GET',
+          path: `/mesh/probe?bytes=${bytes}`,
+          timeoutMs: 8000,
+        });
+        const elapsedMs = Math.max(1, performance.now() - t0);
+        if (res.status === 200 && res.body.length > 0) {
+          const bytesPerSec = (res.body.length / elapsedMs) * 1000;
+          samples.push({ bytes: res.body.length, elapsedMs, bytesPerSec });
+        }
       }
     }
 

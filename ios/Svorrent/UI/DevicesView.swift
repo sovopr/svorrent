@@ -17,6 +17,7 @@ struct DevicesView: View {
     @State private var pairCodeInput = ""
     @State private var pairingBusy = false
     @State private var scannerError: String?
+    @State private var scannerLinkedName: String?
 
     @State private var showSettingsSheet = false
     @State private var castTarget: (String, MeshMediaItem)?
@@ -48,6 +49,7 @@ struct DevicesView: View {
                             HStack(spacing: 8) {
                                 SvorrentActionButton(title: "Scan QR", systemImage: "camera", primary: true) {
                                     scannerError = nil
+                                    scannerLinkedName = nil
                                     showQrScanner = true
                                 }
                                 SvorrentActionButton(title: "My QR / Code", systemImage: "qrcode") {
@@ -368,27 +370,38 @@ struct DevicesView: View {
             if showQrScanner {
                 QrScannerOverlayView(
                     isLinking: pairingBusy,
+                    linkedDeviceName: scannerLinkedName,
                     errorMessage: scannerError,
                     onClearError: { scannerError = nil },
                     onQrScanned: { raw in
                         guard !pairingBusy else { return }
                         scannerError = nil
+                        scannerLinkedName = nil
                         pairingBusy = true
                         Task {
                             do {
                                 let paired = try await mesh.pairWithCode(raw)
                                 await MainActor.run {
+                                    scannerLinkedName = paired.deviceName
                                     onToast("Linked \(paired.deviceName)")
+                                }
+                                try? await Task.sleep(nanoseconds: 650_000_000)
+                                await MainActor.run {
                                     showQrScanner = false
+                                    scannerLinkedName = nil
                                 }
                             } catch {
-                                await MainActor.run { scannerError = error.localizedDescription }
+                                await MainActor.run {
+                                    scannerLinkedName = nil
+                                    scannerError = error.localizedDescription
+                                }
                             }
                             await MainActor.run { pairingBusy = false }
                         }
                     },
                     onSwitchToManual: {
                         scannerError = nil
+                        scannerLinkedName = nil
                         showQrScanner = false
                         pairSession = mesh.createPairingSession()
                         linkTab = "enter"
@@ -397,6 +410,7 @@ struct DevicesView: View {
                     },
                     onDismiss: {
                         scannerError = nil
+                        scannerLinkedName = nil
                         showQrScanner = false
                     }
                 )

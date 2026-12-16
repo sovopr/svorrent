@@ -46,7 +46,9 @@ import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
@@ -169,6 +171,7 @@ object MeshManager {
         val chunkState = IntArray(totalChunks) // 0=missing, 1=fetching, 2=ready
         val chunkLocks = ConcurrentHashMap<Int, Any>()
         val hlsCache = ConcurrentHashMap<Int, ByteArray>()
+        val hlsInFlight = ConcurrentHashMap.newKeySet<Int>()
         @Volatile var hlsPlaylistRaw: String? = null
         @Volatile var activeTransport: String = plan.transport
         @Volatile var status: String = "buffering"
@@ -1083,8 +1086,8 @@ object MeshManager {
                 if (colon > 0) headers[line.substring(0, colon).trim().lowercase(Locale.US)] = line.substring(colon + 1).trim()
             }
 
-            // HLS playlist: /proxy/<sessionId>/hls/index.m3u8
-            val hlsPlMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/hls/index\\.m3u8$").matchEntire(rawPath)
+            // HLS playlist: /proxy/<sessionId>/hls/<name>.m3u8 (including index.m3u8)
+            val hlsPlMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/hls/[^/]+\\.m3u8$").matchEntire(rawPath)
             if (hlsPlMatch != null) {
                 val sess = proxySessions[hlsPlMatch.groupValues[1]]
                 if (sess == null || sess.closed.get()) {
@@ -1115,8 +1118,14 @@ object MeshManager {
                 val qs = buildHlsQuery(sess.plan)
                 val bytes = sess.hlsCache[segIdx] ?: run {
                     val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/seg/$segIdx.ts$qs", timeoutMs = 30_000)
-                    r.body.also { sess.hlsCache[segIdx] = it }
+                    r.body.also {
+                        sess.hlsCache[segIdx] = it
+                        if (sess.hlsCache.size > 12) {
+                            sess.hlsCache.keys.filter { k -> k < segIdx - 2 || k > segIdx + 8 }.forEach { k -> sess.hlsCache.remove(k) }
+                        }
+                    }
                 }
+                prefetchHlsSegments(sess, segIdx + 1, 2)
                 recordLocalResume(sess.item.itemId, sess.item.title, segIdx * 4, sess.item.duration, sess.deviceId)
                 writeHttpResponse(output, 200, mapOf("Content-Type" to "video/mp2t", "Content-Length" to bytes.size.toString()), bytes)
                 return
@@ -2259,6 +2268,7 @@ object MeshManager {
                 sess.hlsPlaylistRaw = String(plRes.body, Charsets.UTF_8)
                 val seg0 = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/seg/0.ts$qs", timeoutMs = 30_000)
                 if (seg0.status == 200) sess.hlsCache[0] = seg0.body
+                prefetchHlsSegments(sess, 1, 2)
             } else {
                 // Parallel pre-buffer of head cushion + tail Cues/moov seek index BEFORE opening VLC!
                 val headCount = max(1, min(sess.totalChunks, ceil(plan.prebufferBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
@@ -2280,14 +2290,66 @@ object MeshManager {
         sessionToUiState(sess)
     }
 
-    private fun probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute): MeshBandwidthProbe {
-        val speeds = ArrayList<Double>()
-        val probeSizes = when (route.transport) {
-            "cloud" -> listOf(64 * 1024, 128 * 1024)
-            "p2p" -> listOf(128 * 1024, 256 * 1024)
-            else -> listOf(256 * 1024, 512 * 1024)
+    private fun prefetchHlsSegments(sess: LocalProxySession, startIdx: Int, count: Int) {
+        val qs = buildHlsQuery(sess.plan)
+        for (idx in startIdx until (startIdx + count)) {
+            if (sess.closed.get() || sess.hlsCache.containsKey(idx) || !sess.hlsInFlight.add(idx)) continue
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val r = requestPeerBlocking(
+                        sess.deviceId,
+                        "GET",
+                        "/mesh/media/${sess.item.itemId}/hls/seg/$idx.ts$qs",
+                        timeoutMs = 30_000
+                    )
+                    if (r.status == 200 && r.body.isNotEmpty() && !sess.closed.get()) {
+                        sess.hlsCache[idx] = r.body
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    sess.hlsInFlight.remove(idx)
+                }
+            }
         }
-        for (sz in probeSizes) {
+    }
+
+    private fun probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute): MeshBandwidthProbe {
+        if (route.transport == "cloud" || route.transport == "p2p") {
+            val parallelCount = if (route.transport == "cloud") 3 else 2
+            val sliceSize = if (route.transport == "cloud") 192 * 1024 else 256 * 1024
+            val warmupSize = if (route.transport == "cloud") 64 * 1024 else 128 * 1024
+            runCatching { requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$warmupSize", timeoutMs = 6000) }
+
+            val totalBytes = AtomicLong(0L)
+            val latch = CountDownLatch(parallelCount)
+            val t0 = System.nanoTime()
+            for (i in 0 until parallelCount) {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sliceSize", timeoutMs = 10_000)
+                        if (r.status == 200 && r.body.isNotEmpty()) {
+                            totalBytes.addAndGet(r.body.size.toLong())
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            latch.await(12, TimeUnit.SECONDS)
+            val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
+            val bytesPerSec = if (totalBytes.get() > 0L) (totalBytes.get().toDouble() / elapsedMs.toDouble()) * 1000.0 else 500_000.0
+            return MeshBandwidthProbe(
+                transport = route.transport,
+                rttMs = route.rttMs,
+                bitsPerSec = (bytesPerSec * 8.0).toLong(),
+                jitterRatio = 0.08,
+                hostSupportsTranscode = route.hostSupportsTranscode
+            )
+        }
+
+        val speeds = ArrayList<Double>()
+        for (sz in listOf(256 * 1024, 512 * 1024)) {
             val t0 = System.nanoTime()
             val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sz", timeoutMs = 8000)
             val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
@@ -2295,7 +2357,8 @@ object MeshManager {
                 speeds.add((r.body.size.toDouble() / elapsedMs.toDouble()) * 1000.0)
             }
         }
-        val avgBytesPerSec = if (speeds.isNotEmpty()) speeds.average() else 2_000_000.0
+        val bestBytesPerSec = speeds.maxOrNull() ?: 4_000_000.0
+        val avgBytesPerSec = if (speeds.isNotEmpty()) speeds.average() else bestBytesPerSec
         val maxSpeed = speeds.maxOrNull() ?: avgBytesPerSec
         val minSpeed = speeds.minOrNull() ?: avgBytesPerSec
         val jitter = if (speeds.size >= 2 && avgBytesPerSec > 0.0) {
@@ -2304,7 +2367,7 @@ object MeshManager {
         return MeshBandwidthProbe(
             transport = route.transport,
             rttMs = route.rttMs,
-            bitsPerSec = (avgBytesPerSec * 8.0).toLong(),
+            bitsPerSec = (bestBytesPerSec * 8.0).toLong(),
             jitterRatio = jitter,
             hostSupportsTranscode = route.hostSupportsTranscode
         )
@@ -2472,8 +2535,10 @@ object MeshManager {
 
     private fun sessionToUiState(s: LocalProxySession): MeshActiveStreamState {
         val safeName = URLEncoder.encode(s.item.fileName, "UTF-8").replace("+", "%20")
+        val stem = s.item.fileName.substringBeforeLast('.').replace('/', ' ').trim().ifEmpty { "stream" }
+        val hlsName = URLEncoder.encode(stem, "UTF-8").replace("+", "%20")
         val url = if (s.plan.mode == "hls-transcode") {
-            "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/hls/index.m3u8"
+            "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/hls/$hlsName.m3u8"
         } else {
             "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/$safeName"
         }

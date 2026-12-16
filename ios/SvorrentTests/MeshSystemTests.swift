@@ -198,7 +198,18 @@ final class MeshSystemTests: XCTestCase {
             requestedQuality: "auto"
         )
         XCTAssertEqual(cloudPlan.mode, "hls-transcode")
-        XCTAssertEqual(cloudPlan.preset, "720p")
+        XCTAssertEqual(cloudPlan.preset, "1080p")
+        XCTAssertTrue(cloudPlan.targetBitrateKbps >= 3800 && cloudPlan.targetBitrateKbps <= 6200)
         XCTAssertEqual(cloudPlan.chunkSize, 192 * 1024)
+
+        let cloudMidPlan = MeshProtocol.computeStreamPlan(
+            fileSize: 40 * 1024 * 1024 * 1024,
+            mediaBitrateBps: 45_000_000,
+            durationSec: 7200,
+            probe: MeshBandwidthProbe(transport: "cloud", rttMs: 160, bitsPerSec: 3_000_000, jitterRatio: 0.1, hostSupportsTranscode: true),
+            requestedQuality: "auto"
+        )
+        XCTAssertEqual(cloudMidPlan.mode, "hls-transcode")
+        XCTAssertEqual(cloudMidPlan.preset, "720p")
     }
 }

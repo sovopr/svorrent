@@ -14,8 +14,8 @@ export const QUALITY_PRESETS = {
   auto: { id: 'auto', label: 'Auto (Smart)' },
   original: { id: 'original', label: 'Original' },
   '1080p': { id: '1080p', label: '1080p · 8 Mbps', maxHeight: 1080, bitrateKbps: 8000 },
-  '720p': { id: '720p', label: '720p · 4 Mbps', maxHeight: 720, bitrateKbps: 4000 },
-  '480p': { id: '480p', label: '480p · 1.8 Mbps', maxHeight: 480, bitrateKbps: 1800 },
+  '720p': { id: '720p', label: '720p · 4.5 Mbps', maxHeight: 720, bitrateKbps: 4500 },
+  '480p': { id: '480p', label: '480p · 2.2 Mbps', maxHeight: 480, bitrateKbps: 2200 },
 };
 
 // Intelligent buffer & quality planner (Phase 1 LAN + Phase 2 WAN + Phase 3 Auto-Fit Transcode)
@@ -37,10 +37,11 @@ export function computeStreamPlan({
   // Explicit transcoded quality preset requested
   if (requestedQuality !== 'auto' && requestedQuality !== 'original' && QUALITY_PRESETS[requestedQuality]) {
     const preset = QUALITY_PRESETS[requestedQuality];
+    const cloudCapKbps = probe.transport === 'cloud' ? Math.min(preset.bitrateKbps, 6200) : preset.bitrateKbps;
     return {
       mode: hostSupportsTranscode ? 'hls-transcode' : 'direct-buffered',
       preset: preset.id,
-      targetBitrateKbps: preset.bitrateKbps,
+      targetBitrateKbps: cloudCapKbps,
       isLocal,
       transport: probe.transport,
       concurrency: probe.transport === 'cloud' ? 3 : (isLocal ? 2 : 4),
@@ -81,33 +82,36 @@ export function computeStreamPlan({
   // Tier 2 / 3: Remote WAN / Relay
   const headroomRatio = measuredBps / movieBps;
 
-  // If connection cannot keep up with raw movie bitrate and user picked Auto, choose fitting hardware HLS preset
-  if (requestedQuality === 'auto' && headroomRatio < 1.15 && hostSupportsTranscode) {
-    const safeBitrateKbps = Math.max(1000, Math.floor((measuredBps * 0.68) / 1000));
+  // If connection cannot keep up with raw movie bitrate and user picked Auto, choose fitting high-profile HLS preset
+  if (requestedQuality === 'auto' && headroomRatio < 1.05 && hostSupportsTranscode) {
+    const safeBitrateKbps = Math.max(1400, Math.floor((measuredBps * 0.80) / 1000));
     let chosen = '480p';
-    if (safeBitrateKbps >= 7500) chosen = '1080p';
-    else if (safeBitrateKbps >= 3500) chosen = '720p';
+    if (safeBitrateKbps >= 3800) chosen = '1080p';
+    else if (safeBitrateKbps >= 1800) chosen = '720p';
 
+    const maxPresetKbps = probe.transport === 'cloud'
+      ? Math.min(QUALITY_PRESETS[chosen].bitrateKbps, 6200)
+      : QUALITY_PRESETS[chosen].bitrateKbps;
     return {
       mode: 'hls-transcode',
       preset: chosen,
-      targetBitrateKbps: Math.min(QUALITY_PRESETS[chosen].bitrateKbps, safeBitrateKbps),
+      targetBitrateKbps: Math.min(maxPresetKbps, safeBitrateKbps),
       isLocal: false,
       transport: probe.transport,
-      concurrency: 4,
-      chunkSize: DEFAULT_WAN_CHUNK_BYTES,
+      concurrency: probe.transport === 'cloud' ? 3 : 4,
+      chunkSize: probe.transport === 'cloud' ? 192 * 1024 : DEFAULT_WAN_CHUNK_BYTES,
       prebufferBytes: Math.min(fileSize, 4 * 1024 * 1024),
-      prebufferSeconds: 8,
+      prebufferSeconds: 6,
       measuredBitsPerSec: measuredBps,
       mediaBitrateBps: movieBps,
       headroomRatio: Number(headroomRatio.toFixed(2)),
-      recommendation: `Remote link (${(measuredBps / 1e6).toFixed(1)} Mbps) is below movie bitrate (${(movieBps / 1e6).toFixed(1)} Mbps) — auto-fitting to ${chosen} HLS for bufferless playback`,
+      recommendation: `Remote link (${(measuredBps / 1e6).toFixed(1)} Mbps) is below movie bitrate (${(movieBps / 1e6).toFixed(1)} Mbps) — auto-fitting to ${chosen} High-Profile HLS`,
     };
   }
 
   // Direct WAN with intelligent disk-backed pre-buffer (parallel chunk prefetching defeats high-RTT stalls)
   let bufferSec;
-  if (headroomRatio >= 1.15) {
+  if (headroomRatio >= 1.05) {
     // Enough bandwidth, scale cushion with RTT & jitter (10s to 28s)
     bufferSec = Math.round(Math.max(10, Math.min(28, 10 + (rttMs / 25) + jitter * 16)));
   } else {

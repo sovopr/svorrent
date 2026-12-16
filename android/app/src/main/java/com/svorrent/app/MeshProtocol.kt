@@ -574,4 +574,27 @@ object MeshProtocol {
             else -> "application/octet-stream"
         }
     }
+
+    fun formatPairingUnreachableError(
+        targetDeviceName: String,
+        targetLanAddresses: List<String>,
+        localLanAddresses: List<String>,
+        hasRelayConfigured: Boolean,
+        rawCause: String?
+    ): String {
+        val targetAddr = targetLanAddresses.firstOrNull() ?: "host"
+        if (localLanAddresses.isEmpty() && !hasRelayConfigured) {
+            return "Phone appears to be on mobile data while $targetDeviceName is on Wi-Fi ($targetAddr). Connect both to the same Wi-Fi or turn on your phone's Hotspot, or set a Remote Relay URL."
+        }
+        if (localLanAddresses.isNotEmpty() && !hasRelayConfigured) {
+            val localIp = localLanAddresses.first().substringBefore(":")
+            return "Could not reach $targetDeviceName ($targetAddr) from $localIp. Ensure both devices are on the same Wi-Fi without client isolation, or connect your computer to your phone's Hotspot."
+        }
+        val detail = rawCause?.take(120)?.ifBlank { null }
+        return if (detail != null) {
+            "Could not connect to $targetDeviceName ($targetAddr): $detail"
+        } else {
+            "Could not connect to $targetDeviceName ($targetAddr). Check that Svorrent is open on both devices."
+        }
+    }
 }

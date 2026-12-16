@@ -23,6 +23,8 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FlashOff
 import androidx.compose.material.icons.outlined.FlashOn
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -30,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
@@ -54,6 +57,8 @@ private tailrec fun Context.findLifecycleOwner(): LifecycleOwner? = when (this) 
 @Composable
 fun QrScannerDialog(
     isLinking: Boolean,
+    errorMessage: String?,
+    onClearError: () -> Unit,
     onQrScanned: (String) -> Unit,
     onSwitchToManual: () -> Unit,
     onDismiss: () -> Unit
@@ -67,13 +72,15 @@ fun QrScannerDialog(
     var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var hasFlash by remember { mutableStateOf(false) }
     var torchOn by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("Point camera at the QR code on Svorrent desktop") }
+    var hintText by remember { mutableStateOf("Point camera at the QR code in Svorrent -> Devices -> Link device") }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
-    // Allow re-scanning if pairing failed and dialog stayed open
-    LaunchedEffect(isLinking) {
-        if (!isLinking) {
+    // Pause scanning while linking or displaying an error so it doesn't rapidly re-trigger
+    LaunchedEffect(isLinking, errorMessage) {
+        if (!isLinking && errorMessage == null) {
             scanLock.set(false)
+        } else {
+            scanLock.set(true)
         }
     }
 
@@ -89,138 +96,22 @@ fun QrScannerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
             dismissOnBackPress = true,
             dismissOnClickOutside = false
         )
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF0B0C0E))
+                .background(Color(0xFF121314))
+                .statusBarsPadding()
+                .navigationBarsPadding()
         ) {
-            if (cameraError == null && lifecycleOwner != null) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        val previewView = PreviewView(ctx).apply {
-                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                        }
-                        val future = ProcessCameraProvider.getInstance(ctx)
-                        future.addListener({
-                            try {
-                                val provider = future.get()
-                                cameraProviderRef = provider
-
-                                val preview = Preview.Builder().build().also { p ->
-                                    p.setSurfaceProvider(previewView.surfaceProvider)
-                                }
-
-                                val resSelector = ResolutionSelector.Builder()
-                                    .setResolutionStrategy(
-                                        ResolutionStrategy(
-                                            AndroidSize(1280, 720),
-                                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                                        )
-                                    )
-                                    .build()
-
-                                val analysis = ImageAnalysis.Builder()
-                                    .setResolutionSelector(resSelector)
-                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                    .build()
-
-                                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                                    analyzeQrImage(
-                                        imageProxy = imageProxy,
-                                        scanLock = scanLock,
-                                        onDecoded = { decoded ->
-                                            if (QrFrameDecoder.isSvorrentPairingText(decoded)) {
-                                                if (scanLock.compareAndSet(false, true)) {
-                                                    ContextCompat.getMainExecutor(ctx).execute {
-                                                        statusText = "QR detected — linking device…"
-                                                        onQrScanned(decoded)
-                                                    }
-                                                }
-                                            } else {
-                                                ContextCompat.getMainExecutor(ctx).execute {
-                                                    statusText = "Not a Svorrent pairing QR — aim at the Devices QR code"
-                                                }
-                                            }
-                                        }
-                                    )
-                                }
-
-                                provider.unbindAll()
-                                val cam = provider.bindToLifecycle(
-                                    lifecycleOwner,
-                                    CameraSelector.DEFAULT_BACK_CAMERA,
-                                    preview,
-                                    analysis
-                                )
-                                cameraRef = cam
-                                hasFlash = cam.cameraInfo.hasFlashUnit()
-                            } catch (t: Throwable) {
-                                cameraError = t.message ?: "Could not start camera preview"
-                            }
-                        }, ContextCompat.getMainExecutor(ctx))
-
-                        previewView
-                    }
-                )
-            } else {
-                Box(
-                    modifier = Modifier.fillMaxSize().padding(28.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = cameraError ?: "Camera unavailable on this device",
-                        color = Color(0xFFA3A4A8),
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-
-            // Crisp monochrome corner-bracket viewfinder reticle
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val frameSide = minOf(size.width, size.height) * 0.68f
-                val left = (size.width - frameSide) / 2f
-                val top = (size.height - frameSide) / 2f
-                val right = left + frameSide
-                val bottom = top + frameSide
-                val scrim = Color(0x99000000)
-
-                // Dark scrim outside the reticle
-                drawRect(scrim, Offset(0f, 0f), androidx.compose.ui.geometry.Size(size.width, top))
-                drawRect(scrim, Offset(0f, bottom), androidx.compose.ui.geometry.Size(size.width, size.height - bottom))
-                drawRect(scrim, Offset(0f, top), androidx.compose.ui.geometry.Size(left, frameSide))
-                drawRect(scrim, Offset(right, top), androidx.compose.ui.geometry.Size(size.width - right, frameSide))
-
-                val corner = 26.dp.toPx()
-                val stroke = 3.dp.toPx()
-                val bracket = Color(0xFFEDEDEB)
-
-                // Top-left
-                drawLine(bracket, Offset(left, top), Offset(left + corner, top), stroke, StrokeCap.Round)
-                drawLine(bracket, Offset(left, top), Offset(left, top + corner), stroke, StrokeCap.Round)
-                // Top-right
-                drawLine(bracket, Offset(right, top), Offset(right - corner, top), stroke, StrokeCap.Round)
-                drawLine(bracket, Offset(right, top), Offset(right, top + corner), stroke, StrokeCap.Round)
-                // Bottom-left
-                drawLine(bracket, Offset(left, bottom), Offset(left + corner, bottom), stroke, StrokeCap.Round)
-                drawLine(bracket, Offset(left, bottom), Offset(left, bottom - corner), stroke, StrokeCap.Round)
-                // Bottom-right
-                drawLine(bracket, Offset(right, bottom), Offset(right - corner, bottom), stroke, StrokeCap.Round)
-                drawLine(bracket, Offset(right, bottom), Offset(right, bottom - corner), stroke, StrokeCap.Round)
-            }
-
-            // Top bar: Title + Flash toggle + Close
+            // Zone 1: Clean top bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -231,12 +122,15 @@ fun QrScannerDialog(
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     if (hasFlash) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(Color(0xCC17181A))
+                                .background(Color(0xFF17181A))
                                 .border(1.dp, Color(0xFF34373D), RoundedCornerShape(6.dp))
                                 .clickable {
                                     torchOn = !torchOn
@@ -255,7 +149,7 @@ fun QrScannerDialog(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xCC17181A))
+                            .background(Color(0xFF17181A))
                             .border(1.dp, Color(0xFF34373D), RoundedCornerShape(6.dp))
                             .clickable(onClick = onDismiss)
                             .padding(8.dp)
@@ -270,31 +164,212 @@ fun QrScannerDialog(
                 }
             }
 
-            // Bottom bar: Guidance + manual entry fallback
+            HorizontalDivider(color = Color(0xFF26282C), thickness = 1.dp)
+
+            // Zone 2: Framed rounded camera viewfinder (zero overlapping text/buttons)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF0A0B0D))
+                    .border(1.dp, Color(0xFF26282C), RoundedCornerShape(12.dp))
+            ) {
+                if (cameraError == null && lifecycleOwner != null) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            val previewView = PreviewView(ctx).apply {
+                                scaleType = PreviewView.ScaleType.FILL_CENTER
+                                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            }
+                            val future = ProcessCameraProvider.getInstance(ctx)
+                            future.addListener({
+                                try {
+                                    val provider = future.get()
+                                    cameraProviderRef = provider
+
+                                    val preview = Preview.Builder().build().also { p ->
+                                        p.setSurfaceProvider(previewView.surfaceProvider)
+                                    }
+
+                                    val resSelector = ResolutionSelector.Builder()
+                                        .setResolutionStrategy(
+                                            ResolutionStrategy(
+                                                AndroidSize(1280, 720),
+                                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                            )
+                                        )
+                                        .build()
+
+                                    val analysis = ImageAnalysis.Builder()
+                                        .setResolutionSelector(resSelector)
+                                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                        .build()
+
+                                    analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                                        analyzeQrImage(
+                                            imageProxy = imageProxy,
+                                            scanLock = scanLock,
+                                            onDecoded = { decoded ->
+                                                if (QrFrameDecoder.isSvorrentPairingText(decoded)) {
+                                                    if (scanLock.compareAndSet(false, true)) {
+                                                        ContextCompat.getMainExecutor(ctx).execute {
+                                                            hintText = "QR detected — linking device…"
+                                                            onQrScanned(decoded)
+                                                        }
+                                                    }
+                                                } else {
+                                                    ContextCompat.getMainExecutor(ctx).execute {
+                                                        hintText = "Not a Svorrent pairing QR — aim at the Devices QR code"
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }
+
+                                    provider.unbindAll()
+                                    val cam = provider.bindToLifecycle(
+                                        lifecycleOwner,
+                                        CameraSelector.DEFAULT_BACK_CAMERA,
+                                        preview,
+                                        analysis
+                                    )
+                                    cameraRef = cam
+                                    hasFlash = cam.cameraInfo.hasFlashUnit()
+                                } catch (t: Throwable) {
+                                    cameraError = t.message ?: "Could not start camera preview"
+                                }
+                            }, ContextCompat.getMainExecutor(ctx))
+
+                            previewView
+                        }
+                    )
+
+                    // Subtle centered corner reticle inside viewport
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val frameSide = minOf(size.width, size.height) * 0.58f
+                        val left = (size.width - frameSide) / 2f
+                        val top = (size.height - frameSide) / 2f
+                        val right = left + frameSide
+                        val bottom = top + frameSide
+                        val scrim = Color(0x73000000)
+
+                        drawRect(scrim, Offset(0f, 0f), Size(size.width, top))
+                        drawRect(scrim, Offset(0f, bottom), Size(size.width, size.height - bottom))
+                        drawRect(scrim, Offset(0f, top), Size(left, frameSide))
+                        drawRect(scrim, Offset(right, top), Size(size.width - right, frameSide))
+
+                        val corner = 22.dp.toPx()
+                        val stroke = 2.5.dp.toPx()
+                        val bracket = Color(0xFFEDEDEB)
+
+                        drawLine(bracket, Offset(left, top), Offset(left + corner, top), stroke, StrokeCap.Round)
+                        drawLine(bracket, Offset(left, top), Offset(left, top + corner), stroke, StrokeCap.Round)
+                        drawLine(bracket, Offset(right, top), Offset(right - corner, top), stroke, StrokeCap.Round)
+                        drawLine(bracket, Offset(right, top), Offset(right, top + corner), stroke, StrokeCap.Round)
+                        drawLine(bracket, Offset(left, bottom), Offset(left + corner, bottom), stroke, StrokeCap.Round)
+                        drawLine(bracket, Offset(left, bottom), Offset(left, bottom - corner), stroke, StrokeCap.Round)
+                        drawLine(bracket, Offset(right, bottom), Offset(right - corner, bottom), stroke, StrokeCap.Round)
+                        drawLine(bracket, Offset(right, bottom), Offset(right, bottom - corner), stroke, StrokeCap.Round)
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = cameraError ?: "Camera unavailable on this device",
+                            color = Color(0xFFA3A4A8),
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+
+            // Zone 3: Solid dark bottom panel with guaranteed clearance above Android nav bar
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .background(Color(0xFF121314))
+                    .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 36.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = if (isLinking) "Linking device…" else statusText,
-                    color = Color(0xFFEDEDEB),
-                    fontSize = 13.sp,
-                    textAlign = TextAlign.Center
-                )
+                if (errorMessage != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF17181A))
+                            .border(1.dp, Color(0xFF34373D), RoundedCornerShape(8.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Could not pair",
+                            color = Color(0xFFEDEDEB),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = errorMessage,
+                            color = Color(0xFFA3A4A8),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color(0xFF1E2023))
+                                    .border(1.dp, Color(0xFF34373D), RoundedCornerShape(5.dp))
+                                    .clickable {
+                                        hintText = "Point camera at the QR code in Svorrent -> Devices -> Link device"
+                                        onClearError()
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Outlined.Refresh, null, tint = Color(0xFFEDEDEB), modifier = Modifier.size(14.dp))
+                                Text("Retry scan", color = Color(0xFFEDEDEB), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF17181A))
+                            .border(1.dp, Color(0xFF26282C), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isLinking) "QR detected — linking device…" else hintText,
+                            color = Color(0xFFA3A4A8),
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier
+                        .fillMaxWidth()
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xDD17181A))
+                        .background(Color(0xFF17181A))
                         .border(1.dp, Color(0xFF34373D), RoundedCornerShape(6.dp))
                         .clickable(onClick = onSwitchToManual)
-                        .padding(horizontal = 14.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        .padding(vertical = 11.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Keyboard,
@@ -302,10 +377,11 @@ fun QrScannerDialog(
                         tint = Color(0xFFEDEDEB),
                         modifier = Modifier.size(15.dp)
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "Enter code manually",
                         color = Color(0xFFEDEDEB),
-                        fontSize = 12.5.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }

@@ -1,6 +1,9 @@
 package com.svorrent.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import kotlinx.coroutines.CoroutineScope
@@ -381,23 +384,52 @@ object MeshManager {
 
     fun collectLocalLanAddresses(port: Int = meshPort): List<String> {
         if (port <= 0) return emptyList()
-        val out = LinkedHashSet<String>()
+        val preferred = LinkedHashSet<String>()
+        val secondary = LinkedHashSet<String>()
         runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             while (ifaces.hasMoreElements()) {
                 val nif = ifaces.nextElement()
                 if (!nif.isUp || nif.isLoopback) continue
+                val ifaceName = (nif.name ?: "").lowercase(Locale.US)
+                // Skip cellular carrier CGNAT interfaces (not reachable as LAN peers)
+                if (ifaceName.startsWith("rmnet") || ifaceName.startsWith("ccmni") ||
+                    ifaceName.startsWith("pdp") || ifaceName.startsWith("v4-rmnet")
+                ) {
+                    continue
+                }
+                val isPrimaryLan = ifaceName.startsWith("wlan") || ifaceName.startsWith("ap") ||
+                    ifaceName.startsWith("swlan") || ifaceName.startsWith("rndis") ||
+                    ifaceName.startsWith("usb") || ifaceName.startsWith("eth")
                 val addrs = nif.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress ?: continue
-                        if (!ip.startsWith("169.254.")) out.add("$ip:$port")
+                        if (ip.startsWith("169.254.")) continue
+                        if (isPrimaryLan) preferred.add("$ip:$port") else secondary.add("$ip:$port")
                     }
                 }
             }
         }
-        return out.toList()
+        return (preferred + secondary).toList()
+    }
+
+    private fun findLocalLanNetwork(): Network? {
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return null
+            val all = cm.allNetworks
+            var fallback: Network? = null
+            for (net in all) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return net
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) && fallback == null) fallback = net
+            }
+            return fallback
+        } catch (_: Throwable) {
+            return null
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1451,6 +1483,19 @@ object MeshManager {
     // -----------------------------------------------------------------------
     // Peer HTTP Client + LAN-first Path Racing & Failover
     // -----------------------------------------------------------------------
+    private fun openBoundConnection(url: URL, preferWifi: Boolean): HttpURLConnection {
+        if (preferWifi) {
+            val wifiNet = findLocalLanNetwork()
+            if (wifiNet != null) {
+                try {
+                    return wifiNet.openConnection(url) as HttpURLConnection
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return url.openConnection() as HttpURLConnection
+    }
+
     private fun directHttpCall(
         address: String,
         method: String,
@@ -1460,30 +1505,44 @@ object MeshManager {
         timeoutMs: Int = 8000
     ): HttpResp {
         val ep = MeshProtocol.parseSafeEndpoint(address) ?: throw IllegalArgumentException("Invalid peer endpoint")
-        val conn = (URL("${ep.origin}$path").openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = min(timeoutMs, 3500)
-            readTimeout = timeoutMs
-            for ((k, v) in headers) setRequestProperty(k, v)
-            if (body != null && body.isNotEmpty()) {
-                doOutput = true
-                if (!headers.keys.any { it.equals("content-type", ignoreCase = true) }) {
-                    setRequestProperty("Content-Type", "application/json")
+        val targetUrl = URL("${ep.origin}$path")
+
+        fun runOnce(preferWifi: Boolean): HttpResp {
+            val conn = openBoundConnection(targetUrl, preferWifi).apply {
+                requestMethod = method
+                connectTimeout = min(timeoutMs, 3500)
+                readTimeout = timeoutMs
+                for ((k, v) in headers) setRequestProperty(k, v)
+                if (body != null && body.isNotEmpty()) {
+                    doOutput = true
+                    if (!headers.keys.any { it.equals("content-type", ignoreCase = true) }) {
+                        setRequestProperty("Content-Type", "application/json")
+                    }
                 }
             }
+            if (body != null && body.isNotEmpty()) {
+                conn.outputStream.use { it.write(body) }
+            }
+            val status = conn.responseCode
+            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+            val respBody = stream?.use { it.readBytes() } ?: ByteArray(0)
+            val respHeaders = HashMap<String, String>()
+            for ((k, v) in conn.headerFields) {
+                if (k != null && !v.isNullOrEmpty()) respHeaders[k.lowercase(Locale.US)] = v.first()
+            }
+            conn.disconnect()
+            return HttpResp(status, respHeaders, respBody)
         }
-        if (body != null && body.isNotEmpty()) {
-            conn.outputStream.use { it.write(body) }
+
+        if (ep.isPrivateLan && findLocalLanNetwork() != null) {
+            return try {
+                runOnce(preferWifi = true)
+            } catch (_: Throwable) {
+                // Fallback to default routing (handles local Hotspot / USB tether bridge where Wi-Fi client transport is inactive)
+                runOnce(preferWifi = false)
+            }
         }
-        val status = conn.responseCode
-        val stream = if (status in 200..399) conn.inputStream else conn.errorStream
-        val respBody = stream?.use { it.readBytes() } ?: ByteArray(0)
-        val respHeaders = HashMap<String, String>()
-        for ((k, v) in conn.headerFields) {
-            if (k != null && !v.isNullOrEmpty()) respHeaders[k.lowercase(Locale.US)] = v.first()
-        }
-        conn.disconnect()
-        return HttpResp(status, respHeaders, respBody)
+        return runOnce(preferWifi = false)
     }
 
     private fun resolveBestRouteBlocking(targetDeviceId: String, forceRefresh: Boolean = false): PeerRoute {
@@ -1685,7 +1744,16 @@ object MeshManager {
             }
         }
 
-        val accepted = responseJson ?: throw (lastErr ?: IllegalStateException("Could not reach host device"))
+        val accepted = responseJson ?: run {
+            val friendly = MeshProtocol.formatPairingUnreachableError(
+                targetDeviceName = parsed.deviceName,
+                targetLanAddresses = parsed.lanAddresses,
+                localLanAddresses = collectLocalLanAddresses(),
+                hasRelayConfigured = parsed.relayUrl.isNotBlank() || relayUrl.isNotBlank(),
+                rawCause = lastErr?.message
+            )
+            throw IllegalStateException(friendly)
+        }
 
         meshId = parsed.meshId
         meshSecret = parsed.meshSecret

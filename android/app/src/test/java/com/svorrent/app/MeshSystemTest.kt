@@ -213,4 +213,27 @@ class MeshSystemTest {
         val extracted = QrFrameDecoder.extractTightLuminance(padded, side, side, rowStride, pixelStride = 1)
         assertEquals(uri, QrFrameDecoder.decodeLuminance(extracted, side, side))
     }
+
+    @Test
+    fun pairingErrorDiagnosticExplainsMobileDataVsWifiClearly() {
+        val mobileErr = MeshProtocol.formatPairingUnreachableError(
+            targetDeviceName = "MacBook Pro",
+            targetLanAddresses = listOf("10.29.35.104:51590"),
+            localLanAddresses = emptyList(),
+            hasRelayConfigured = false,
+            rawCause = "failed to connect to /10.29.35.104"
+        )
+        assertTrue(mobileErr.contains("mobile data"))
+        assertTrue(mobileErr.contains("10.29.35.104:51590"))
+
+        val wifiErr = MeshProtocol.formatPairingUnreachableError(
+            targetDeviceName = "MacBook Pro",
+            targetLanAddresses = listOf("10.29.35.104:51590"),
+            localLanAddresses = listOf("192.168.1.25:51590"),
+            hasRelayConfigured = false,
+            rawCause = "connect timed out"
+        )
+        assertTrue(wifiErr.contains("192.168.1.25"))
+        assertTrue(wifiErr.contains("Hotspot"))
+    }
 }

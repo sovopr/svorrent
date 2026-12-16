@@ -9,6 +9,9 @@ import { mimeForFile } from './mesh-catalog.js';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_PROBE_BYTES = 2 * 1024 * 1024;
+const ALLOWED_PROBE_SIZES = [64 * 1024, 128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024, MAX_PROBE_BYTES];
+// Pre-allocated static probe buffer avoids per-request allocation from caller-supplied sizes
+const STATIC_PROBE_BUFFER = Buffer.alloc(MAX_PROBE_BYTES, 0x53);
 
 export function parseHttpRange(rangeHeader, fileSize) {
   if (!rangeHeader || typeof rangeHeader !== 'string') return null;
@@ -392,8 +395,11 @@ export class MeshPeerServer {
     // 3. Bandwidth & jitter probe (Phase 2)
     if ((method === 'GET' || method === 'POST') && pathname === '/mesh/probe') {
       const reqBytes = Number(searchParams.get('bytes') || body?.bytes || 524288);
-      const size = Math.max(16 * 1024, Math.min(MAX_PROBE_BYTES, Number.isFinite(reqBytes) ? Math.floor(reqBytes) : 524288));
-      const payload = Buffer.alloc(size, 0x53); // 'S' deterministic probe bytes
+      let size = ALLOWED_PROBE_SIZES[3]; // default 512 KB
+      if (Number.isFinite(reqBytes) && reqBytes > 0) {
+        size = ALLOWED_PROBE_SIZES.find((s) => s >= reqBytes) || MAX_PROBE_BYTES;
+      }
+      const payload = STATIC_PROBE_BUFFER.subarray(0, size);
       return {
         status: 200,
         headers: {

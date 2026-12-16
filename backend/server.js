@@ -2089,12 +2089,6 @@ app.head('/api/mesh/proxy/:sessionId/:filename', (req, res) => {
   meshManager.streamProxy.handleProxyMediaRequest(req, res);
 });
 
-app.get('/api/mesh/local-play/:itemId', (req, res) => {
-  const item = meshManager.catalog.resolveItem(req.params.itemId);
-  if (!item) return res.status(404).json({ error: 'Local media item not found' });
-  res.sendFile(item.filePath);
-});
-
 app.post('/api/mesh/copy/start', async (req, res) => {
   try {
     const transfer = await meshManager.startCopy({

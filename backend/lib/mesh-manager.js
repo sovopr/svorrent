@@ -9,7 +9,7 @@ import { MeshClient } from './mesh-client.js';
 import { MeshStreamProxyManager, QUALITY_PRESETS } from './mesh-stream-proxy.js';
 import { MeshTransferManager } from './mesh-transfer.js';
 import { discoverPublicAddress } from './mesh-stun.js';
-import { launchMediaUrl } from './playability.js';
+import { launchMediaPlayer, launchMediaUrl } from './playability.js';
 
 export class MeshManager {
   constructor({
@@ -135,14 +135,12 @@ export class MeshManager {
   }
 
   async _handleIncomingRemotePlay({ sourceDeviceId, itemId, quality = 'auto', startTimeSec = 0 }) {
-    // If source is THIS device, play locally; otherwise stream from sourceDeviceId!
+    // If source is THIS device, launch local file directly in VLC; otherwise stream from sourceDeviceId
     if (sourceDeviceId === this.identityStore.state.deviceId) {
       const localItem = this.catalog.resolveItem(itemId);
       if (!localItem) throw new Error('Requested local media item not found');
-      const localPort = this.getLocalApiPort();
-      const url = `http://127.0.0.1:${localPort}/api/mesh/local-play/${encodeURIComponent(itemId)}`;
       await new Promise((resolve, reject) => {
-        this.launchPlayerFn(url, { startTimeSec }, (err) => (err ? reject(err) : resolve()));
+        launchMediaPlayer(localItem.filePath, (err) => (err ? reject(err) : resolve()));
       });
       return { launched: true, mode: 'local', itemId };
     }

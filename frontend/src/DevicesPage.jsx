@@ -72,6 +72,7 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
   const [searchQuery, setSearchQuery] = useState('');
   const [quality, setQuality] = useState('original');
   const [busyItems, setBusyItems] = useState({});
+  const [lanShareBusy, setLanShareBusy] = useState(false);
 
   // Link Device modal
   const [linkOpen, setLinkOpen] = useState(false);
@@ -119,6 +120,21 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
     const interval = setInterval(() => fetchStatus({ silent: true }), hasActiveOps ? 1500 : 5000);
     return () => clearInterval(interval);
   }, [isActive, fetchStatus, status?.activeStreams?.length, status?.transfers]);
+
+  const handleToggleLanShare = async () => {
+    if (lanShareBusy) return;
+    setLanShareBusy(true);
+    const active = Boolean(status?.local?.lanShare?.active);
+    try {
+      const data = await apiPost(active ? '/mesh/lan-share/stop' : '/mesh/lan-share/start');
+      setStatus(data);
+      notifyRef.current?.(active ? 'Local file server stopped' : 'Local file server ready on Wi-Fi');
+    } catch (err) {
+      notifyRef.current?.(err.message || 'Could not update local file server', 'error');
+    } finally {
+      setLanShareBusy(false);
+    }
+  };
 
   const handleSyncAll = async () => {
     if (syncing) return;
@@ -342,6 +358,7 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
   }, [peers, selectedDeviceId, searchQuery]);
 
   const localItems = status?.local?.items || [];
+  const lanShare = status?.local?.lanShare;
 
   return (
     <section className="devices-page">
@@ -356,6 +373,15 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
           <button id="btn-link-device" className="btn btn-primary btn-sm" onClick={openLinkModal}>
             <Icon name="qr" size={14} />
             <span>Link device</span>
+          </button>
+          <button
+            id="btn-lan-share"
+            className="btn btn-sm"
+            onClick={handleToggleLanShare}
+            disabled={lanShareBusy}
+          >
+            <Icon name="wifi" size={14} />
+            <span>{lanShare?.active ? 'Stop local server' : 'Local server'}</span>
           </button>
           <button id="btn-mesh-settings" className="btn btn-sm" onClick={openSettingsModal}>
             <Icon name="settings" size={14} />
@@ -396,6 +422,42 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
           </span>
         )}
       </div>
+
+      {/* Direct Local HTTP File Server (same Wi-Fi / Hotspot, works in Safari / VLC / Infuse without pairing) */}
+      {lanShare?.active && (
+        <div className="mesh-lan-share-card">
+          <div className="mesh-lan-share-info">
+            <div className="mesh-lan-share-head">
+              <span className="mesh-section-title">Local Wi-Fi File Server</span>
+              <span className="mesh-chip">Direct HTTP · Zero transcoding</span>
+            </div>
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              Scan with iPad/iPhone/Android camera or open in Safari, VLC, or Infuse on the same Wi-Fi or Hotspot for native full-speed playback.
+            </p>
+            <div className="mesh-lan-share-url-row">
+              <code className="mesh-lan-share-url">{lanShare.primaryUrl}</code>
+              <button
+                className="btn btn-sm"
+                onClick={() => copyText(lanShare.primaryUrl, 'Local server URL')}
+              >
+                Copy URL
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={handleToggleLanShare}
+                disabled={lanShareBusy}
+              >
+                Stop
+              </button>
+            </div>
+          </div>
+          {lanShare.qrMatrix?.modules && (
+            <div className="mesh-lan-share-qr">
+              <QrMatrixSvg modules={lanShare.qrMatrix.modules} />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Saved paired devices */}
       <div className="mesh-section">

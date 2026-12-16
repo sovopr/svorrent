@@ -3092,6 +3092,65 @@ main:focus-visible,
   font-size: 11.5px;
 }
 
+.mesh-lan-share-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--radius);
+}
+
+.mesh-lan-share-info {
+  flex: 1 1 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mesh-lan-share-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mesh-lan-share-url-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mesh-lan-share-url {
+  padding: 5px 8px;
+  font-size: 11.5px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  word-break: break-all;
+}
+
+.mesh-lan-share-qr {
+  width: 112px;
+  height: 112px;
+  flex: 0 0 auto;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.mesh-lan-share-qr .mesh-qr-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
 .mesh-chip {
   display: inline-flex;
   align-items: center;

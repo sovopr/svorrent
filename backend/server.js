@@ -1998,6 +1998,26 @@ app.post('/api/mesh/pair/connect', async (req, res) => {
   }
 });
 
+app.post('/api/mesh/lan-share/start', async (_req, res) => {
+  try {
+    const lanShare = meshManager.startLanShare();
+    const status = await meshManager.getStatus();
+    res.json({ success: true, lanShare, ...status });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/mesh/lan-share/stop', async (_req, res) => {
+  try {
+    const lanShare = meshManager.stopLanShare();
+    const status = await meshManager.getStatus();
+    res.json({ success: true, lanShare, ...status });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/api/mesh/device/rename', async (req, res) => {
   try {
     const deviceName = meshManager.renameDevice(req.body?.name || '');

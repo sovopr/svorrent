@@ -307,4 +307,151 @@ test('tick toggles uTP dynamically for single vs multi-interface bonding and att
   }
 });
 
+test('rebalanceActiveTorrents immediately shifts uTP/slower peers to newly connected adapter while preserving top peer', () => {
+  const originalNetworkInterfaces = os.networkInterfaces;
+  os.networkInterfaces = () => ({
+    en0: [{ family: 'IPv4', internal: false, address: '10.0.0.5' }],
+    feth0: [{ family: 'IPv4', internal: false, address: '10.96.201.170' }],
+  });
+
+  try {
+    const pickedTargets = [];
+    const removedPeers = [];
+    const wireFast = {
+      destroyed: false,
+      type: 'tcpOutgoing',
+      remoteAddress: '198.51.100.1',
+      remotePort: 51413,
+      peerChoking: false,
+      conn: { localAddress: '::ffff:10.0.0.5' },
+      downloadSpeed: () => 2 * 1024 * 1024,
+      destroy: () => { wireFast.destroyed = true; },
+    };
+    const wireSlow = {
+      destroyed: false,
+      type: 'tcpOutgoing',
+      remoteAddress: '198.51.100.2',
+      remotePort: 51414,
+      peerChoking: false,
+      conn: { localAddress: '10.0.0.5' },
+      downloadSpeed: () => 120 * 1024,
+      destroy: () => { wireSlow.destroyed = true; },
+    };
+    const wireUtp = {
+      destroyed: false,
+      type: 'utpOutgoing',
+      remoteAddress: '198.51.100.3',
+      remotePort: 51415,
+      peerChoking: false,
+      conn: {},
+      downloadSpeed: () => 500 * 1024,
+      destroy: () => { wireUtp.destroyed = true; },
+    };
+
+    const peersMap = new Map([
+      ['198.51.100.1:51413', { id: '198.51.100.1:51413', addr: '198.51.100.1:51413', connected: true, retries: 0, wire: wireFast, conn: wireFast.conn }],
+      ['198.51.100.2:51414', { id: '198.51.100.2:51414', addr: '198.51.100.2:51414', connected: true, retries: 0, wire: wireSlow, conn: wireSlow.conn }],
+      ['198.51.100.3:51415', { id: '198.51.100.3:51415', addr: '198.51.100.3:51415', connected: true, retries: 0, wire: wireUtp, conn: wireUtp.conn }],
+      ['198.51.100.9:6881', { id: '198.51.100.9:6881', addr: '198.51.100.9:6881', connected: false, retries: 2, conn: null }],
+    ]);
+
+    const manager = Object.create(NetworkManager.prototype);
+    const client = {
+      maxConns: 120,
+      utp: true,
+      torrents: [{
+        infoHash: 'a'.repeat(40),
+        destroyed: false,
+        paused: false,
+        done: false,
+        wires: [wireFast, wireSlow, wireUtp],
+        _peers: peersMap,
+        _knownPeers: new Set(['198.51.100.9:6881']),
+        _queue: [],
+        removePeer: (id) => {
+          removedPeers.push(id);
+          const p = peersMap.get(id);
+          if (p?.wire) p.wire.destroy();
+          peersMap.delete(id);
+        },
+        addPeer: (addr) => {
+          assert.equal(client.utp, false, 'uTP must be disabled before redialing onto bonded interface');
+          const chosen = manager.pickInterface();
+          pickedTargets.push({ addr, iface: chosen?.id });
+          return true;
+        },
+      }],
+    };
+
+    manager.getClient = () => client;
+    manager.hardwarePorts = new Map([['en0', 'Wi-Fi'], ['feth0', 'Android USB']]);
+    manager.disabledIds = new Set();
+    manager.stats = new Map();
+    manager.wireToInterface = new WeakMap([
+      [wireFast, 'en0'],
+      [wireSlow, 'en0'],
+      [wireUtp, 'en0'],
+    ]);
+    manager.socketToInterface = new WeakMap();
+    manager.wireToSocket = new WeakMap();
+    manager.baseMaxConns = 120;
+    manager.roundRobinIndex = 0;
+
+    // Verify ::ffff: IPv4-mapped IPv6 localAddress attributes cleanly in trackWire
+    manager.trackWire(client.torrents[0], wireFast);
+    assert.equal(manager.wireToInterface.get(wireFast), 'en0');
+
+    // Rebalance for newly joined feth0
+    const count = manager.rebalanceActiveTorrents(['feth0'], ['en0', 'feth0']);
+    assert.ok(count >= 1);
+    assert.equal(client.utp, false);
+    assert.equal(wireFast.destroyed, false, 'top fastest TCP peer must stay untouched');
+    assert.ok(pickedTargets.every((p) => p.iface === 'feth0'));
+    assert.ok(pickedTargets.some((p) => p.addr === '198.51.100.9:6881'));
+  } finally {
+    os.networkInterfaces = originalNetworkInterfaces;
+  }
+});
+
+test('pickInterface counts in-flight pending outgoing sockets so initial peer bursts balance immediately', () => {
+  const originalNetworkInterfaces = os.networkInterfaces;
+  os.networkInterfaces = () => ({
+    en0: [{ family: 'IPv4', internal: false, address: '10.0.0.5' }],
+    feth0: [{ family: 'IPv4', internal: false, address: '10.96.201.170' }],
+  });
+
+  try {
+    const pendingSock1 = { destroyed: false };
+    const pendingSock2 = { destroyed: false };
+    const manager = Object.create(NetworkManager.prototype);
+    manager.hardwarePorts = new Map([['en0', 'Wi-Fi'], ['feth0', 'Android USB']]);
+    manager.disabledIds = new Set();
+    manager.stats = new Map();
+    manager.wireToInterface = new WeakMap();
+    manager.wireToSocket = new WeakMap();
+    manager.socketToInterface = new WeakMap([
+      [pendingSock1, 'en0'],
+      [pendingSock2, 'en0'],
+    ]);
+    manager.roundRobinIndex = 0;
+    manager.getClient = () => ({
+      torrents: [{
+        destroyed: false,
+        paused: false,
+        done: false,
+        wires: [],
+        _peers: new Map([
+          ['p1', { connected: false, destroyed: false, conn: pendingSock1 }],
+          ['p2', { connected: false, destroyed: false, conn: pendingSock2 }],
+        ]),
+      }],
+    });
+
+    // en0 already has 2 pending sockets and 0 established wires -> must pick feth0 immediately
+    assert.equal(manager.pickInterface().id, 'feth0');
+  } finally {
+    os.networkInterfaces = originalNetworkInterfaces;
+  }
+});
+
 

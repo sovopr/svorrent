@@ -41,7 +41,7 @@ export function createSession(dataDir) {
     }
 
     const entries = torrents
-      .filter((t) => t._isPermanentDownload && !t.destroyed && !t._deletedManually && !t._deleting)
+      .filter((t) => t._isPermanentDownload && t.infoHash && !t.destroyed && !t._deletedManually && !t._deleting)
       .map((t) => {
         const hashKey = (t.infoHash || '').toLowerCase();
         const existing = existingMap.get(hashKey);
@@ -56,11 +56,15 @@ export function createSession(dataDir) {
         }
 
         let torrentFileStr = null;
-        if (t._cachedTorrentFileBase64) {
+        // WebTorrent sets a metadata-less stub torrentFile on magnet add before `ready`/`info`.
+        // Only persist and cache torrentFile once metadata is actually present, and invalidate
+        // the cached base64 string whenever WebTorrent replaces the torrentFile buffer reference.
+        if (t.torrentFile && (t.ready || t.info)) {
+          if (t._cachedTorrentFileRef !== t.torrentFile || !t._cachedTorrentFileBase64) {
+            t._cachedTorrentFileRef = t.torrentFile;
+            t._cachedTorrentFileBase64 = Buffer.from(t.torrentFile).toString('base64');
+          }
           torrentFileStr = t._cachedTorrentFileBase64;
-        } else if (t.torrentFile) {
-          torrentFileStr = Buffer.from(t.torrentFile).toString('base64');
-          t._cachedTorrentFileBase64 = torrentFileStr;
         } else if (t._savedTorrentFile) {
           torrentFileStr = t._savedTorrentFile;
         } else if (existing?.torrentFile) {

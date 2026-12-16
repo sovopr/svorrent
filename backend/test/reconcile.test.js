@@ -616,6 +616,25 @@ test('createSession skips unchanged writes and saveAsync persists updates cleanl
     const reloaded = session.load();
     assert.equal(reloaded.length, 1);
     assert.equal(reloaded[0].bitfield, Buffer.from([0x03]).toString('base64'));
+
+    // Pre-metadata torrentFile stub (ready=false, no info) must not be persisted or cached over real metadata
+    const preMeta = {
+      _isPermanentDownload: true,
+      infoHash: 'b'.repeat(40),
+      magnetURI: `magnet:?xt=urn:btih:${'b'.repeat(40)}`,
+      name: 'Pending.mkv',
+      path: '/tmp/dl',
+      ready: false,
+      done: false,
+      torrentFile: Buffer.from('metadata-less-stub'),
+    };
+    assert.equal(session.save([preMeta]), true);
+    assert.equal(session.load()[0].torrentFile, null);
+
+    preMeta.ready = true;
+    preMeta.torrentFile = Buffer.from('full-metadata-torrent');
+    assert.equal(session.save([preMeta]), true);
+    assert.equal(session.load()[0].torrentFile, Buffer.from('full-metadata-torrent').toString('base64'));
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

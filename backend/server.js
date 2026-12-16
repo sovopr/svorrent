@@ -57,12 +57,17 @@ import {
 import { AutoUpdater } from './lib/updater.js';
 import {
   searchFederated,
+  searchTitleCatalog,
+  isDirectTorrentQuery,
   resolveMagnet,
   discoverTorrents,
   registerDiscoverPoster,
   fetchRegisteredPoster,
   warmDiscoverCache,
+  classifySearchResultHealth,
+  rerankSearchResults,
 } from './lib/indexer.js';
+import { scrapeInfoHashesBatch, normalizeHexHashes } from './lib/tracker-scrape.js';
 
 function parseClientString(v) {
   if (!v) return 'Unknown';
@@ -261,6 +266,7 @@ const saveSession = ({ sync = false } = {}) => {
 
 function pauseTorrentAndReleaseHandles(torrent) {
   if (!torrent || torrent.destroyed) return Promise.resolve(false);
+  torrent._activeSince = null;
   setTorrentPaused(torrent, true);
   return releaseStoreFileHandlesAsync(torrent);
 }
@@ -662,9 +668,144 @@ function enrichMagnetWithTrackers(magnetURI) {
   return additions.length > 0 ? `${magnetURI}&${additions.join('&')}` : magnetURI;
 }
 
+function normalizeTrackerKey(url) {
+  return String(url || '').trim().replace(/\/+$/, '');
+}
+
+function attachDiscoveryTelemetry(torrent) {
+  if (!torrent || torrent.destroyed || !torrent.discovery) return;
+  if (!torrent._trackerStats) torrent._trackerStats = new Map();
+
+  if (torrent._discoveryHookedFor !== torrent.discovery) {
+    torrent._discoveryHookedFor = torrent.discovery;
+    torrent.discovery.on('peer', (peer) => {
+      if (typeof peer === 'string' && peer.includes(':')) {
+        if (!torrent._knownPeers) torrent._knownPeers = new Set();
+        const before = torrent._knownPeers.size;
+        if (before < 250) {
+          torrent._knownPeers.add(peer);
+        }
+        if (torrent._knownPeers.size > before || before >= 250) {
+          torrent._discoveredTotal = Math.max(torrent._knownPeers.size, (torrent._discoveredTotal || 0) + 1);
+        }
+      }
+    });
+  }
+
+  const trackerClient = torrent.discovery.tracker;
+  if (trackerClient && torrent._trackerHookedFor !== trackerClient) {
+    torrent._trackerHookedFor = trackerClient;
+    trackerClient.on('update', (data) => {
+      if (!data || !data.announce) return;
+      const key = normalizeTrackerKey(data.announce);
+      if (!key) return;
+      torrent._trackerStats.set(key, {
+        url: data.announce,
+        status: 'Working',
+        seeds: Number.isFinite(Number(data.complete)) ? Math.max(0, Number(data.complete)) : 0,
+        peers: Number.isFinite(Number(data.incomplete)) ? Math.max(0, Number(data.incomplete)) : 0,
+        lastUpdate: Date.now(),
+        error: null,
+      });
+    });
+    trackerClient.on('warning', (err) => {
+      const msg = err?.message ? String(err.message) : '';
+      if (!msg) return;
+      // Match tracker URL embedded in warning message when present (e.g. "tracker.opentrackr.org")
+      const announces = Array.isArray(torrent.announce) ? torrent.announce : [];
+      for (const announceUrl of announces) {
+        try {
+          const parsed = new URL(announceUrl);
+          if (msg.includes(announceUrl) || (parsed.hostname && msg.includes(parsed.hostname))) {
+            const key = normalizeTrackerKey(announceUrl);
+            const prev = torrent._trackerStats.get(key);
+            if (!prev || prev.status !== 'Working') {
+              torrent._trackerStats.set(key, {
+                url: announceUrl,
+                status: 'Unreachable',
+                seeds: prev?.seeds ?? null,
+                peers: prev?.peers ?? null,
+                lastUpdate: Date.now(),
+                error: msg.slice(0, 120),
+              });
+            }
+          }
+        } catch {}
+      }
+    });
+  }
+}
+
+function getTorrentSwarmDiagnostics(torrent) {
+  if (!torrent || torrent.destroyed) return null;
+  attachDiscoveryTelemetry(torrent);
+
+  const isPaused = !!(torrent.paused || torrent._pausedManually);
+  const connectedPeers = torrent.wires ? torrent.wires.length : 0;
+  let connectingPeers = 0;
+  if (torrent._peers && typeof torrent._peers.values === 'function') {
+    for (const peer of torrent._peers.values()) {
+      if (peer && !peer.connected && !peer.destroyed) connectingPeers++;
+    }
+  }
+  const discoveredPeers = Math.max(
+    torrent._discoveredTotal || 0,
+    torrent._knownPeers?.size || 0,
+    torrent._peers?.size || 0,
+    connectedPeers,
+  );
+
+  let trackersWorking = 0;
+  let trackerSeeds = null;
+  let trackerPeers = null;
+  if (torrent._trackerStats) {
+    for (const entry of torrent._trackerStats.values()) {
+      if (entry.status === 'Working') {
+        trackersWorking++;
+        if (entry.seeds !== null && (trackerSeeds === null || entry.seeds > trackerSeeds)) {
+          trackerSeeds = entry.seeds;
+        }
+        if (entry.peers !== null && (trackerPeers === null || entry.peers > trackerPeers)) {
+          trackerPeers = entry.peers;
+        }
+      }
+    }
+  }
+
+  const trackersTotal = Array.isArray(torrent.announce) ? torrent.announce.length : 0;
+  const dhtNodes = client.dht?._rpc?.nodes?.toArray?.()?.length ?? client.dht?._rpc?.nodes?.length ?? 0;
+
+  let waitingSeconds = 0;
+  if (!isPaused && !torrent.done && connectedPeers === 0) {
+    const refTs = torrent._lastWireAt || torrent._activeSince || torrent._addedAt || Date.now();
+    waitingSeconds = Math.max(0, Math.floor((Date.now() - refTs) / 1000));
+  }
+
+  const confirmedZeroSeeds = trackersWorking >= 2 && trackerSeeds === 0;
+  const likelyDead = !isPaused && !torrent.done && connectedPeers === 0 && (
+    waitingSeconds >= 25 || (confirmedZeroSeeds && waitingSeconds >= 12)
+  );
+
+  return {
+    discoveredPeers,
+    connectingPeers,
+    trackerSeeds,
+    trackerPeers,
+    trackersWorking,
+    trackersTotal,
+    dhtNodes,
+    waitingSeconds,
+    confirmedZeroSeeds,
+    likelyDead,
+  };
+}
+
 function setupTorrentHooks(torrent) {
   if (!torrent || torrent._hooksConfigured) return;
   torrent._hooksConfigured = true;
+  if (!torrent._activeSince && !torrent._pausedManually && !torrent.paused) {
+    torrent._activeSince = Date.now();
+  }
 
   installSwarmPipelineAccelerator(torrent);
 
@@ -696,29 +837,22 @@ function setupTorrentHooks(torrent) {
       wire.destroy();
       return;
     }
+    torrent._lastWireAt = Date.now();
     if (!torrent._storeMayHaveOpenHandles) torrent._storeMayHaveOpenHandles = true;
     if (wire.remoteAddress && wire.remotePort) {
       if (!torrent._knownPeers) torrent._knownPeers = new Set();
-      if (torrent._knownPeers.size < 150) {
+      if (torrent._knownPeers.size < 250) {
         torrent._knownPeers.add(`${wire.remoteAddress}:${wire.remotePort}`);
       }
     }
   });
 
-  const recordDiscoveredPeers = () => {
-    if (torrent.discovery) {
-      torrent.discovery.on('peer', (peer) => {
-        if (typeof peer === 'string' && peer.includes(':')) {
-          if (!torrent._knownPeers) torrent._knownPeers = new Set();
-          if (torrent._knownPeers.size < 150) {
-            torrent._knownPeers.add(peer);
-          }
-        }
-      });
-    }
-  };
-  if (torrent.discovery) recordDiscoveredPeers();
-  else torrent.once('infoHash', recordDiscoveredPeers);
+  attachDiscoveryTelemetry(torrent);
+  torrent.once('infoHash', () => {
+    attachDiscoveryTelemetry(torrent);
+    queueMicrotask(() => attachDiscoveryTelemetry(torrent));
+  });
+  torrent.once('trackerAnnounce', () => attachDiscoveryTelemetry(torrent));
 
   const applyPriorities = () => {
     if (!torrent.pieces || torrent.pieces.length === 0) return;
@@ -934,7 +1068,7 @@ async function addTorrent(magnetURI, opts = {}) {
 // ---------------------------------------------------------------------------
 
 // 1. Search federated indexers with bounded provider timeouts and deduplication
-function enrichSearchResults(results) {
+function enrichSearchResults(results, { query = '' } = {}) {
   const completedHashes = new Set();
   if (client && client.torrents) {
     for (const t of client.torrents) {
@@ -944,7 +1078,8 @@ function enrichSearchResults(results) {
     }
   }
 
-  return results.map((item) => {
+  return results.map((rawItem) => {
+    const item = rawItem.health ? rawItem : classifySearchResultHealth(rawItem, null, { query });
     const hash = (item.infoHash || extractInfoHash(item.magnet) || '').toLowerCase();
     const isDownloaded = Boolean(
       (hash && completedHashes.has(hash)) ||
@@ -958,7 +1093,7 @@ function enrichSearchResults(results) {
   });
 }
 
-// 1. Search Torrents across multiple providers
+// 1. Search Torrents across multiple providers with live UDP tracker verification
 app.get('/api/search', async (req, res) => {
   const query = req.query.q;
   if (!query) {
@@ -968,21 +1103,102 @@ app.get('/api/search', async (req, res) => {
   try {
     const rawLimit = req.query.limit ? parseInt(req.query.limit, 10) : undefined;
     const searchLimit = Number.isInteger(rawLimit) && rawLimit > 0 ? rawLimit : undefined;
+    const shouldVerify = !disablePublicDiscovery && req.query.verify !== '0';
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 4200);
 
-    const results = await searchFederated(query, {
-      limit: searchLimit,
+    let results = await searchFederated(query, {
       bitSearchPages: 2,
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
 
-    res.json(enrichSearchResults(results));
+    if (shouldVerify && results.length > 0) {
+      try {
+        const candidateHashes = normalizeHexHashes(
+          results.map((r) => r.infoHash || extractInfoHash(r.magnet) || ''),
+          50,
+        );
+        if (candidateHashes.length > 0) {
+          const liveMap = await scrapeInfoHashesBatch(candidateHashes, {
+            timeoutMs: 1100,
+            quorumGraceMs: 220,
+          });
+          if (liveMap.size > 0) {
+            results = results.map((item) => {
+              const hash = (item.infoHash || extractInfoHash(item.magnet) || '').toLowerCase();
+              const liveStats = hash ? liveMap.get(hash) || null : null;
+              return classifySearchResultHealth(item, liveStats, { query });
+            });
+            results = rerankSearchResults(results, query);
+          }
+        }
+      } catch (verifyErr) {
+        console.warn('[search] live tracker verify skipped:', verifyErr.message);
+      }
+    }
+
+    // Strip dead (0 live seeders) and fake/malware torrents directly so users only see active releases.
+    results = results.filter((item) => item.risk !== 'malware' && item.health !== 'malware' && item.health !== 'dead');
+
+    if (searchLimit) {
+      results = results.slice(0, searchLimit);
+    }
+
+    res.json(enrichSearchResults(results, { query }));
   } catch (error) {
     console.error('Search error:', error);
     res.status(500).json({ error: 'Failed to search torrents' });
+  }
+});
+
+// 1a. On-demand batch live tracker verification for additional search pages / Discover items
+app.post('/api/search/verify', async (req, res) => {
+  const rawHashes = Array.isArray(req.body?.hashes) ? req.body.hashes : [];
+  const hashes = normalizeHexHashes(rawHashes, 50);
+  if (hashes.length === 0 || disablePublicDiscovery) {
+    return res.json({ verified: {} });
+  }
+  try {
+    const liveMap = await scrapeInfoHashesBatch(hashes, {
+      timeoutMs: 1400,
+      quorumGraceMs: 220,
+    });
+    res.json({ verified: Object.fromEntries(liveMap) });
+  } catch (err) {
+    console.warn('[search:verify] error:', err.message);
+    res.json({ verified: {} });
+  }
+});
+
+// 1aa. Movie / TV title poster lookup (step 1 before showing torrents for a specific title)
+app.get('/api/search/titles', async (req, res) => {
+  const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (!query) {
+    return res.status(400).json({ error: 'Search query is required' });
+  }
+  if (disablePublicDiscovery || isDirectTorrentQuery(query)) {
+    return res.json({ titles: [], direct: true });
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3500);
+  try {
+    const rawTitles = await searchTitleCatalog(query, { limit: 12, signal: controller.signal });
+    clearTimeout(timeoutId);
+    const titles = rawTitles.map((card) => {
+      const posterId = registerDiscoverPoster(card.poster);
+      return {
+        ...card,
+        poster: posterId ? `/api/discover/poster?id=${posterId}` : '',
+      };
+    });
+    res.json({ titles, direct: false });
+  } catch (err) {
+    clearTimeout(timeoutId);
+    console.warn('[search:titles] error:', err.message);
+    res.json({ titles: [], direct: false });
   }
 });
 
@@ -1016,11 +1232,14 @@ app.get('/api/discover', async (req, res) => {
       };
     });
 
+    const enrichedTrending = enrichSearchResults(payload.torrents)
+      .filter((item) => item.risk !== 'malware' && item.health !== 'malware' && item.health !== 'dead');
+
     res.json({
       category: payload.category,
       window: payload.window,
       spotlight,
-      torrents: enrichSearchResults(payload.torrents),
+      torrents: enrichedTrending,
     });
   } catch (error) {
     console.error('Discover error:', error);
@@ -1193,6 +1412,7 @@ app.get('/api/torrents', (req, res) => {
       } : null,
       adoptingBrowser: !!t._adoptingBrowser,
       adoptedFromBrowser: t._adoptedFromBrowser || null,
+      swarm: getTorrentSwarmDiagnostics(t),
     };
   });
 
@@ -1323,15 +1543,28 @@ app.get('/api/torrent/:id/nerd-stats', async (req, res) => {
     };
   }
 
+  const swarm = getTorrentSwarmDiagnostics(torrent);
   const announceUrls = torrent.announce || [];
-  const trackerList = announceUrls.map((url) => ({
-    url,
-    status: 'Announced',
-    seeds: torrent.numPeers || 0,
-    peers: torrent.wires ? torrent.wires.length : 0,
-  }));
+  const trackerList = announceUrls.map((url) => {
+    const stats = torrent._trackerStats?.get(normalizeTrackerKey(url));
+    if (stats) {
+      return {
+        url,
+        status: stats.status,
+        seeds: stats.seeds,
+        peers: stats.peers,
+        ...(stats.error ? { error: stats.error } : {}),
+      };
+    }
+    return {
+      url,
+      status: torrent.paused || torrent._pausedManually ? 'Paused' : 'Announcing',
+      seeds: null,
+      peers: null,
+    };
+  });
 
-  const dhtNodes = client.dht?._rpc?.nodes?.toArray?.()?.length ?? client.dht?._rpc?.nodes?.length ?? 0;
+  const dhtNodes = swarm?.dhtNodes ?? 0;
 
   const files = (torrent.files || []).map((f) => ({
     name: f.name,
@@ -1362,6 +1595,7 @@ app.get('/api/torrent/:id/nerd-stats', async (req, res) => {
     pieces: pieceStats,
     trackers: trackerList,
     dhtNodes,
+    swarm,
     files,
   });
 });
@@ -1532,6 +1766,8 @@ app.post('/api/torrent/:id/resume', async (req, res) => {
   const torrent = await client.get(req.params.id);
   if (!torrent) return res.status(404).json({ error: 'Torrent not found' });
 
+  torrent._activeSince = Date.now();
+  torrent._lastWireAt = null;
   setTorrentPaused(torrent, false);
 
   saveSession({ sync: true });

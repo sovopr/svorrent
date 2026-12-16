@@ -75,6 +75,8 @@ object SvorrentEngine {
     private val hadFilesOnDisk = ConcurrentHashMap.newKeySet<String>()
     private val removingHashes = ConcurrentHashMap.newKeySet<String>()
     private val recordedHistoryInSession = ConcurrentHashMap.newKeySet<String>()
+    private val activeSinceMs = ConcurrentHashMap<String, Long>()
+    private val lastPeerSeenMs = ConcurrentHashMap<String, Long>()
     private val swarmCache = ConcurrentHashMap<String, SwarmSnapshot>()
 
     private val _reconcileMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -206,7 +208,7 @@ object SvorrentEngine {
         sp.setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
         sp.setBoolean(settings_pack.bool_types.prefer_rc4.swigValue(), true)
 
-        sp.setInteger(settings_pack.int_types.connections_limit.swigValue(), 75)
+        sp.setInteger(settings_pack.int_types.connections_limit.swigValue(), 120)
         sp.setInteger(settings_pack.int_types.active_downloads.swigValue(), 6)
         sp.setInteger(settings_pack.int_types.active_seeds.swigValue(), 4)
         sp.setInteger(settings_pack.int_types.active_limit.swigValue(), 12)
@@ -293,7 +295,8 @@ object SvorrentEngine {
         return try {
             val trimmed = rawInput.trim()
             val magnetUri = when {
-                trimmed.startsWith("magnet:?", ignoreCase = true) -> trimmed
+                trimmed.startsWith("magnet:?", ignoreCase = true) ->
+                    SearchRepository.sanitizeMagnetUri(trimmed, fallbackTitle = preferredTitle ?: "").ifBlank { trimmed }
                 trimmed.matches(Regex("^[0-9a-fA-F]{40}$")) ->
                     SearchRepository.buildMagnetUri(
                         trimmed.lowercase(Locale.US),
@@ -331,6 +334,8 @@ object SvorrentEngine {
                     .apply()
             }
             pausedByUser.remove(hashHex)
+            activeSinceMs[hashHex] = System.currentTimeMillis()
+            lastPeerSeenMs.remove(hashHex)
 
             val currentList = _torrents.value
             if (currentList.none { it.infoHash == hashHex }) {
@@ -378,6 +383,8 @@ object SvorrentEngine {
             try {
                 if (pausedByUser.contains(key)) {
                     pausedByUser.remove(key)
+                    activeSinceMs[key] = System.currentTimeMillis()
+                    lastPeerSeenMs.remove(key)
                     handle.unsetFlags(TorrentFlags.AUTO_MANAGED)
                     handle.resume()
                     handle.forceReannounce()
@@ -386,6 +393,7 @@ object SvorrentEngine {
                     }
                 } else {
                     pausedByUser.add(key)
+                    activeSinceMs.remove(key)
                     handle.unsetFlags(TorrentFlags.AUTO_MANAGED)
                     handle.pause()
                 }
@@ -410,6 +418,8 @@ object SvorrentEngine {
         hadFilesOnDisk.remove(key)
         knownRelativePaths.remove(key)
         recordedHistoryInSession.remove(key)
+        activeSinceMs.remove(key)
+        lastPeerSeenMs.remove(key)
         swarmCache.remove(key)
         if (::appContext.isInitialized) {
             appContext.getSharedPreferences("svorrent_disk_seen", Context.MODE_PRIVATE)
@@ -734,6 +744,21 @@ object SvorrentEngine {
             totalDown += downRate
             totalUp += upRate
 
+            val connectedPeers = max(torrentPeers.size, status.numPeers())
+            val nowMs = System.currentTimeMillis()
+            if (connectedPeers > 0) {
+                lastPeerSeenMs[infoHash] = nowMs
+            } else if (!isPaused && !isDone && !activeSinceMs.containsKey(infoHash)) {
+                activeSinceMs[infoHash] = nowMs
+            }
+            val waitingSec = if (!isPaused && !isDone && connectedPeers == 0) {
+                val refTs = lastPeerSeenMs[infoHash] ?: activeSinceMs[infoHash] ?: nowMs
+                ((nowMs - refTs) / 1000L).coerceAtLeast(0L).toInt()
+            } else {
+                0
+            }
+            val likelyDead = !isPaused && !isDone && connectedPeers == 0 && waitingSec >= 25
+
             items.add(
                 TorrentItem(
                     infoHash = infoHash,
@@ -741,7 +766,7 @@ object SvorrentEngine {
                     progress = prog,
                     downloadSpeed = downRate,
                     uploadSpeed = upRate,
-                    numPeers = max(torrentPeers.size, status.numPeers()),
+                    numPeers = connectedPeers,
                     timeRemainingSec = etaSec,
                     done = isDone,
                     paused = isPaused,
@@ -754,7 +779,9 @@ object SvorrentEngine {
                     canPlay = canPlay,
                     playReason = playReason,
                     files = fileItems,
-                    trackers = emptyList()
+                    trackers = emptyList(),
+                    waitingSeconds = waitingSec,
+                    likelyDead = likelyDead
                 )
             )
 

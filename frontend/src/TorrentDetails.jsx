@@ -165,7 +165,19 @@ function DetailsInner({ torrentId, onClose, onReveal }) {
 
         {tab === 'peers' &&
           (peers.length === 0 ? (
-            <p className="empty">No peers connected.</p>
+            <p className="empty">
+              No peers connected.
+              {stats.swarm && (stats.swarm.discoveredPeers > 0 || stats.swarm.trackerSeeds !== null) && (
+                <>
+                  {' '}
+                  {stats.swarm.discoveredPeers > 0 && `${stats.swarm.discoveredPeers} discovered, ${stats.swarm.connectingPeers} connecting`}
+                  {stats.swarm.trackerSeeds !== null && (
+                    `${stats.swarm.discoveredPeers > 0 ? ' · ' : ''}Trackers report ${stats.swarm.trackerSeeds} seeds / ${stats.swarm.trackerPeers ?? 0} leechers`
+                  )}
+                  .
+                </>
+              )}
+            </p>
           ) : (
             <ul className="details-peer-list">
               {peers.map((p, i) => {
@@ -209,7 +221,18 @@ function DetailsInner({ torrentId, onClose, onReveal }) {
                     <td className="mono ellipsis" title={tr.url}>
                       {tr.url}
                     </td>
-                    <td className="muted">{tr.status}</td>
+                    <td
+                      className={
+                        tr.status === 'Working'
+                          ? 'tracker-status-ok'
+                          : tr.status === 'Unreachable'
+                          ? 'tracker-status-err'
+                          : 'muted'
+                      }
+                      title={tr.error || tr.status}
+                    >
+                      {tr.status}
+                    </td>
                     <td className="col-num mono">{tr.seeds ?? '—'}</td>
                     <td className="col-num mono">{tr.peers ?? '—'}</td>
                   </tr>

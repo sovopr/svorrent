@@ -25,6 +25,13 @@ import {
   extractSpotlightCandidates,
   formatRelativeAgeFromMs,
   parseNyaaRssXml,
+  parseBitSearchHtml,
+  isCamOrTelesync,
+  isSuspectedFakeOrMalware,
+  classifySearchResultHealth,
+  rerankSearchResults,
+  isDirectTorrentQuery,
+  parseImdbTitleSearch,
   scoreTrendingRelease,
   rankMultiSourceTrending,
 } from '../lib/indexer.js';
@@ -492,4 +499,152 @@ test('rankMultiSourceTrending rewards multi-source consensus, freshness, HD qual
   const hdScore = scoreTrendingRelease({ title: 'Movie 2026 1080p WEB-DL', age: '1 day ago', seeds: 500, peers: 50, magnet: 'magnet:?xt=urn:btih:a' }, { winKey: '1D' });
   const camScore = scoreTrendingRelease({ title: 'Movie 2026 HDCAM', age: '1 day ago', seeds: 500, peers: 50, magnet: 'magnet:?xt=urn:btih:b' }, { winKey: '1D' });
   assert.ok(hdScore > camScore + 40);
+});
+
+test('parseBitSearchHtml extracts real seeders/leechers without bleeding into downloads counter, plus age and clean magnet', () => {
+  const hash = 'cd327245a48bfdad3cd8f568456361c169a27b56';
+  const html = `
+    <div class="torrent-result-card">
+      <h3><a href="/torrent/123">Godzilla.Minus.Zero.2026.TS.1080p.mkv</a></h3>
+      <div class="torrent-result-meta">
+        <span><i class="fas fa-download"></i><span>4.59 GB</span></span>
+        <span><i class="fas fa-calendar"></i><span>11/18/2026</span></span>
+      </div>
+      <div class="torrent-result-meta">
+        <span class="text-green-600"><i class="fas fa-arrow-up"></i><span class="font-medium"><span data-swarm-id="123" data-swarm-field="seeders">4</span></span><span>seeders</span></span>
+        <span class="text-red-600"><i class="fas fa-arrow-down"></i><span class="font-medium"><span data-swarm-id="123" data-swarm-field="leechers">18</span></span><span>leechers</span></span>
+        <span class="text-blue-600"><i class="fas fa-download"></i><span class="font-medium">3037</span><span>downloads</span></span>
+      </div>
+      <a href="magnet:?xt=urn:btih:${hash.toUpperCase()}&amp;xt=urn:btih:${hash}&amp;dn=Godzilla&amp;tr=DHT&amp;tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce">Magnet</a>
+    </div>
+  `;
+
+  const nowMs = Date.parse('11/25/2026');
+  const items = parseBitSearchHtml(html, nowMs);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].seeds, 4);
+  assert.equal(items[0].peers, 18);
+  assert.equal(items[0].size, '4.59 GB');
+  assert.equal(items[0].age, '7 days ago');
+  assert.equal(items[0].infoHash, hash);
+  assert.ok(!items[0].magnet.includes('tr=DHT'), 'invalid tr=DHT must be stripped');
+  assert.equal((items[0].magnet.match(/xt=urn:btih:/gi) || []).length, 1, 'duplicate xt params must be collapsed');
+});
+
+test('isSuspectedFakeOrMalware and isCamOrTelesync detect fake executables, cross-source aliases, and theater cams', () => {
+  assert.equal(
+    isSuspectedFakeOrMalware('Godzilla Minus Zero 2026 1080p HD h264- ETHEL.exe', { size: '1.07 GB', query: 'Godzilla Minus Zero' }).flagged,
+    true,
+  );
+  // Caught via cross-provider alias title even when primary source strips .exe
+  assert.equal(
+    isSuspectedFakeOrMalware('Godzilla Minus Zero 2026 1080p HD h264- ETHEL', {
+      size: '1.8 GB',
+      query: 'Godzilla Minus Zero',
+      aliasTitles: ['Godzilla Minus Zero 2026 1080p HD h264- ETHEL.exe'],
+    }).flagged,
+    true,
+  );
+  // Tiny fake HD movie trap
+  assert.equal(
+    isSuspectedFakeOrMalware('Movie.2026.1080p.BluRay.x264', { size: '3.2 MB', query: 'Movie 2026' }).flagged,
+    true,
+  );
+  // Legitimate movie and Linux ISO must not be flagged
+  assert.equal(
+    isSuspectedFakeOrMalware('Oppenheimer 2023 1080p BluRay x264-GalaxyRG', { size: '2.4 GB', query: 'Oppenheimer' }).flagged,
+    false,
+  );
+  assert.equal(
+    isSuspectedFakeOrMalware('ubuntu-24.04.1-desktop-amd64.iso', { size: '5.8 GB', query: 'ubuntu' }).flagged,
+    false,
+  );
+
+  // CAM / TS detection
+  assert.equal(isCamOrTelesync('Godzilla.Minus.Zero.2026.TS.1080p.mkv'), true);
+  assert.equal(isCamOrTelesync('Godzilla.Minus.Zero.2026.1080p.CAMRip.LAT.DUB.1XBET.mp4'), true);
+  assert.equal(isCamOrTelesync('Oppenheimer.2023.2160p.UHD.BluRay.REMUX.DTS-HD.MA.5.1'), false);
+});
+
+test('classifySearchResultHealth and rerankSearchResults surface verified healthy releases above dead, inflated, and malware hits', () => {
+  const query = 'Oppenheimer 2023';
+  const deadFake = classifySearchResultHealth(
+    { provider: 'BitSearch', title: 'Oppenheimer.2023.1080p.BluRay.x264', size: '2.9 GB', seeds: 2905, peers: 2905 },
+    { liveSeeds: 0, livePeers: 0, trackersResponded: 4 },
+    { query },
+  );
+  assert.equal(deadFake.health, 'dead');
+  assert.equal(deadFake.seeds, 0);
+  assert.equal(deadFake.claimedSeeds, 2905);
+
+  const inflated = classifySearchResultHealth(
+    { provider: 'BitSearch', title: 'Oppenheimer.2023.1080p.BluRay.ExKinoRay', size: '3.5 GB', seeds: 2022, peers: 2022 },
+    { liveSeeds: 2, livePeers: 1, trackersResponded: 4 },
+    { query },
+  );
+  assert.equal(inflated.health, 'inflated');
+  assert.equal(inflated.seeds, 2);
+
+  const healthy = classifySearchResultHealth(
+    { provider: 'LimeTorrents', providers: ['LimeTorrents', '1337x'], title: 'Oppenheimer 2023 1080p BluRay x264 GalaxyRG', size: '2.5 GB', seeds: 995, peers: 113 },
+    { liveSeeds: 875, livePeers: 108, trackersResponded: 4 },
+    { query },
+  );
+  assert.equal(healthy.health, 'verified');
+  assert.equal(healthy.seeds, 875);
+  assert.equal(healthy.sourceCount, 2);
+
+  const malware = classifySearchResultHealth(
+    { provider: 'BitSearch', title: 'Oppenheimer 2023 1080p HD h264.exe', size: '1.1 GB', seeds: 500, peers: 100 },
+    { liveSeeds: 50, livePeers: 10, trackersResponded: 4 },
+    { query },
+  );
+  assert.equal(malware.health, 'malware');
+  assert.equal(malware.risk, 'malware');
+
+  // Specialty tracker with 0 on generic public UDP trackers should stay unverified rather than falsely dead
+  const niche = classifySearchResultHealth(
+    { provider: 'TokyoTosho', title: 'Frieren BD 1080p HEVC', size: '8.2 GB', seeds: 305, peers: 64 },
+    { liveSeeds: 0, livePeers: 0, trackersResponded: 4 },
+    { query: 'Frieren' },
+  );
+  assert.equal(niche.health, 'unverified');
+  assert.equal(niche.liveVerified, false);
+  assert.equal(niche.seeds, 305);
+
+  const ranked = rerankSearchResults([malware, deadFake, inflated, healthy], query);
+  assert.equal(ranked[0].title, healthy.title);
+  assert.equal(ranked[ranked.length - 1].title, malware.title);
+});
+
+test('isDirectTorrentQuery and parseImdbTitleSearch support poster-first movie/TV search while bypassing technical queries', () => {
+  assert.equal(isDirectTorrentQuery('godzilla'), false);
+  assert.equal(isDirectTorrentQuery('Breaking Bad'), false);
+  assert.equal(isDirectTorrentQuery('Godzilla Minus One 2023'), false);
+  assert.equal(isDirectTorrentQuery('godzilla 1080p web-dl'), true);
+  assert.equal(isDirectTorrentQuery('ubuntu 24.04'), true);
+  assert.equal(isDirectTorrentQuery('Breaking Bad S01E01'), true);
+  assert.equal(isDirectTorrentQuery('0123456789abcdef0123456789abcdef01234567'), true);
+
+  const cards = parseImdbTitleSearch(
+    {
+      d: [
+        { id: 'tt32561550', l: 'Godzilla x Kong: Supernova', y: 2027, q: 'feature', s: 'Sam Neill', i: { imageUrl: 'https://m.media-amazon.com/images/M/a._V1_.jpg' } },
+        { id: 'tt23289160', l: 'Godzilla Minus One', y: 2023, q: 'feature', s: 'Minami Hamabe', i: { imageUrl: 'https://m.media-amazon.com/images/M/b._V1_.jpg' } },
+        { id: 'tt0903747', l: 'Breaking Bad', y: 2008, q: 'TV series', s: 'Bryan Cranston', i: { imageUrl: 'https://m.media-amazon.com/images/M/c._V1_.jpg' } },
+        { id: 'tt9999999', l: 'Godzilla The Game', y: 2015, q: 'video game', qid: 'videoGame', i: { imageUrl: 'https://m.media-amazon.com/images/M/d._V1_.jpg' } },
+        { id: 'nm0000001', l: 'Godzilla Actor', i: { imageUrl: 'https://m.media-amazon.com/images/M/e._V1_.jpg' } },
+      ],
+    },
+    'godzilla',
+    { currentYear: 2026 },
+  );
+
+  // Video games, people (nm*), and unrelated titles are excluded; released titles rank before upcoming 2027
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].title, 'Godzilla Minus One');
+  assert.equal(cards[0].searchQuery, 'Godzilla Minus One 2023');
+  assert.equal(cards[0].kind, 'Movie');
+  assert.equal(cards[1].title, 'Godzilla x Kong: Supernova');
+  assert.equal(cards[1].searchQuery, 'Godzilla x Kong Supernova 2027');
 });

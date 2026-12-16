@@ -6,32 +6,115 @@ import {
   SEARCH_QUALITY_FILTERS,
   SEARCH_TAG_FILTERS,
   apiGet,
+  apiPost,
+  applyLiveVerificationMap,
   filterSearchResults,
   getCompletedHashSet,
   getPageNumbers,
   getSearchFilterCounts,
+  isDirectTorrentQuery,
   nextSortState,
   normalizeTorrentItems,
+  preloadDiscoverPosters,
+  resolveDiscoverPosterUrl,
   sortTorrentRows,
 } from './lib';
+
+function TitlePosterCard({ card, onSelect }) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const posterUrl = resolveDiscoverPosterUrl(card.poster);
+  const metaParts = [card.year, card.kind || card.genre].filter(Boolean);
+
+  return (
+    <button
+      type="button"
+      className="discover-card"
+      onClick={() => onSelect(card)}
+      title={`View torrents for ${card.title}${card.year ? ` (${card.year})` : ''}`}
+    >
+      <div className="discover-poster-wrap">
+        {posterUrl && !imgFailed ? (
+          <img
+            src={posterUrl}
+            alt={card.title}
+            className="discover-poster"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
+          />
+        ) : (
+          <div className="discover-poster-fallback" aria-hidden="true">
+            <span>{card.title}</span>
+          </div>
+        )}
+        <span className="discover-card-cta">
+          <Icon name="search" size={12} /> View torrents
+        </span>
+      </div>
+      <div className="discover-card-body">
+        <div className="discover-card-title">{card.title}</div>
+        {metaParts.length > 0 && <div className="discover-card-meta">{metaParts.join(' · ')}</div>}
+      </div>
+    </button>
+  );
+}
+
+function SelectedTitleHeader({ card, canGoBack, onBack }) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const posterUrl = resolveDiscoverPosterUrl(card.poster);
+  const metaParts = [card.year, card.kind || card.genre, card.cast].filter(Boolean);
+
+  return (
+    <div className="selected-title-bar">
+      <div className="selected-title-main">
+        {posterUrl && !imgFailed && (
+          <img
+            src={posterUrl}
+            alt=""
+            className="selected-title-thumb"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
+          />
+        )}
+        <div className="selected-title-info">
+          <div className="selected-title-name">{card.title}</div>
+          {metaParts.length > 0 && <div className="selected-title-meta">{metaParts.join(' · ')}</div>}
+        </div>
+      </div>
+      {canGoBack && (
+        <button type="button" className="btn btn-outline btn-sm" onClick={onBack}>
+          All titles
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function SearchPage({
   notify,
   onDownloadAdded,
   initialQuery,
   initialQuerySeq = 0,
+  initialTitleCard = null,
   isActive = true,
   downloads = [],
 }) {
   const [query, setQuery] = useState(initialQuery || '');
+  const [titles, setTitles] = useState([]);
+  const [titlesTerm, setTitlesTerm] = useState('');
+  const [selectedTitle, setSelectedTitle] = useState(null);
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [titlesLoading, setTitlesLoading] = useState(false);
   const [searchedTerm, setSearchedTerm] = useState('');
+  const [torrentsSearched, setTorrentsSearched] = useState(false);
   const [error, setError] = useState('');
   const [sort, setSort] = useState({ key: 'relevance', dir: 'desc' });
   const [source, setSource] = useState('all');
   const [qualityFilter, setQualityFilter] = useState('all');
   const [selectedTags, setSelectedTags] = useState([]);
+  const [hideCam, setHideCam] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
 
@@ -41,6 +124,8 @@ export function SearchPage({
   const tableRef = useRef(null);
   const searchId = useRef(0);
   const searchController = useRef(null);
+  const verifyAttemptedRef = useRef(new Set());
+  const skipNextQueryEffect = useRef(false);
   const resultId = useRef(0);
   const debounce = useRef(null);
 
@@ -60,7 +145,7 @@ export function SearchPage({
     searchId.current += 1;
   }, []);
 
-  const runSearch = useCallback(async (raw) => {
+  const runTorrentSearch = useCallback(async (raw, { keepTitles = false } = {}) => {
     const term = raw.trim();
     cancelSearch();
     if (!term) return;
@@ -68,8 +153,14 @@ export function SearchPage({
     const id = searchId.current;
     const controller = new AbortController();
     searchController.current = controller;
+    if (!keepTitles) {
+      setTitles([]);
+      setTitlesTerm('');
+    }
+    setTitlesLoading(false);
     setLoading(true);
     setError('');
+    setTorrentsSearched(false);
 
     try {
       const data = await apiGet(`/search?q=${encodeURIComponent(term)}`, { signal: controller.signal, timeoutMs: 15000 });
@@ -78,13 +169,16 @@ export function SearchPage({
         throw new Error('The server returned invalid search results. Please try again.');
       }
       resultId.current = id;
+      verifyAttemptedRef.current = new Set();
       setResults(normalizeTorrentItems(data, id));
       clearRowState();
       setSource('all');
       setQualityFilter('all');
       setSelectedTags([]);
+      setHideCam(false);
       setPage(1);
       setSearchedTerm(term);
+      setTorrentsSearched(true);
     } catch (err) {
       if (mounted.current && searchId.current === id && !controller.signal.aborted) {
         setError(err.message || 'Could not search. Please try again.');
@@ -93,6 +187,70 @@ export function SearchPage({
       if (mounted.current && searchId.current === id) setLoading(false);
     }
   }, [cancelSearch, clearRowState]);
+
+  const runTitleSearch = useCallback(async (raw) => {
+    const term = raw.trim();
+    cancelSearch();
+    if (!term) return;
+
+    setSelectedTitle(null);
+    if (isDirectTorrentQuery(term)) {
+      await runTorrentSearch(term);
+      return;
+    }
+
+    const id = searchId.current;
+    const controller = new AbortController();
+    searchController.current = controller;
+    setTitlesLoading(true);
+    setLoading(false);
+    setResults([]);
+    setTorrentsSearched(false);
+    setError('');
+
+    try {
+      const data = await apiGet(`/search/titles?q=${encodeURIComponent(term)}`, {
+        signal: controller.signal,
+        timeoutMs: 6000,
+      });
+      if (!mounted.current || searchId.current !== id) return;
+      const cards = Array.isArray(data?.titles) ? data.titles : [];
+      if (cards.length > 0 && !data?.direct) {
+        preloadDiscoverPosters(cards);
+        setTitles(cards);
+        setTitlesTerm(term);
+        setSearchedTerm(term);
+        setTitlesLoading(false);
+        return;
+      }
+    } catch {
+      if (!mounted.current || searchId.current !== id || controller.signal.aborted) return;
+    }
+
+    // No title poster hits (or direct/offline query): fall straight through to torrent results.
+    if (mounted.current && searchId.current === id) {
+      setTitles([]);
+      setTitlesTerm('');
+      setTitlesLoading(false);
+      await runTorrentSearch(term);
+    }
+  }, [cancelSearch, runTorrentSearch]);
+
+  const handleSelectTitle = useCallback((card) => {
+    if (!card) return;
+    setSelectedTitle(card);
+    setResults([]);
+    runTorrentSearch(card.searchQuery || card.title, { keepTitles: true });
+  }, [runTorrentSearch]);
+
+  const handleBackToTitles = useCallback(() => {
+    cancelSearch();
+    setSelectedTitle(null);
+    setResults([]);
+    setTorrentsSearched(false);
+    setLoading(false);
+    setError('');
+  }, [cancelSearch]);
 
   useEffect(() => {
     mounted.current = true;
@@ -107,11 +265,17 @@ export function SearchPage({
     const trimmed = initialQuery.trim();
     cancelSearch();
     setLoading(false);
+    setTitlesLoading(false);
+    skipNextQueryEffect.current = true;
     setQuery(trimmed);
     if (!trimmed) {
       resultId.current = searchId.current;
+      setTitles([]);
+      setTitlesTerm('');
+      setSelectedTitle(null);
       setResults([]);
       setSearchedTerm('');
+      setTorrentsSearched(false);
       setError('');
       clearRowState();
       setSource('all');
@@ -119,19 +283,27 @@ export function SearchPage({
       setSelectedTags([]);
       setPage(1);
     } else if (initialQuerySeq > 0) {
-      runSearch(trimmed);
+      setTitles([]);
+      setTitlesTerm('');
+      setSelectedTitle(initialTitleCard || null);
+      runTorrentSearch(trimmed);
     }
-  }, [initialQuery, initialQuerySeq, cancelSearch, clearRowState, runSearch]);
+  }, [initialQuery, initialQuerySeq, initialTitleCard, cancelSearch, clearRowState, runTorrentSearch]);
 
-  // Search after user stops typing
+  // Search titles after user stops typing
   useEffect(() => {
+    if (skipNextQueryEffect.current) {
+      skipNextQueryEffect.current = false;
+      return;
+    }
     const term = query.trim();
     cancelSearch();
     setLoading(false);
+    setTitlesLoading(false);
     if (term.length < 2) return;
-    debounce.current = setTimeout(() => runSearch(term), 280);
+    debounce.current = setTimeout(() => runTitleSearch(term), 280);
     return cancelSearch;
-  }, [query, runSearch, cancelSearch]);
+  }, [query, runTitleSearch, cancelSearch]);
 
   // "/" focuses search field from anywhere on the page
   useEffect(() => {
@@ -148,11 +320,20 @@ export function SearchPage({
     return () => window.removeEventListener('keydown', onKey);
   }, [isActive]);
 
-  const sources = useMemo(() => [...new Set(results.map((r) => r.provider).filter(Boolean))].sort(), [results]);
+  const sources = useMemo(() => {
+    const set = new Set();
+    for (const r of results) {
+      if (r.provider) set.add(r.provider);
+      if (Array.isArray(r.providers)) {
+        for (const p of r.providers) if (p) set.add(p);
+      }
+    }
+    return [...set].sort();
+  }, [results]);
 
   const filterCounts = useMemo(
-    () => getSearchFilterCounts(results, { source, quality: qualityFilter, tags: selectedTags }),
-    [results, source, qualityFilter, selectedTags],
+    () => getSearchFilterCounts(results, { source, quality: qualityFilter, tags: selectedTags, hideDead: true, hideCam }),
+    [results, source, qualityFilter, selectedTags, hideCam],
   );
 
   const qualityPills = useMemo(() => {
@@ -167,12 +348,15 @@ export function SearchPage({
     [filterCounts, selectedTags],
   );
 
-  const hasActiveFilters = source !== 'all' || qualityFilter !== 'all' || selectedTags.length > 0;
+  const showHideCamPill = filterCounts.camCount > 0 && (results.length - filterCounts.hiddenDeadCount > filterCounts.camCount || hideCam);
+
+  const hasActiveFilters = source !== 'all' || qualityFilter !== 'all' || selectedTags.length > 0 || hideCam;
 
   const resetFilters = () => {
     setSource('all');
     setQualityFilter('all');
     setSelectedTags([]);
+    setHideCam(false);
     setPage(1);
   };
 
@@ -186,9 +370,11 @@ export function SearchPage({
       source,
       quality: qualityFilter,
       tags: selectedTags,
+      hideDead: true,
+      hideCam,
     });
     return sortTorrentRows(filtered, sort, 'relevance');
-  }, [results, sort, source, qualityFilter, selectedTags]);
+  }, [results, sort, source, qualityFilter, selectedTags, hideCam]);
 
   const totalResults = rows.length;
   const totalPages = Math.max(1, Math.ceil(totalResults / pageSize));
@@ -196,6 +382,26 @@ export function SearchPage({
   const startIndex = (currentPage - 1) * pageSize;
   const endIndex = Math.min(startIndex + pageSize, totalResults);
   const paginatedRows = useMemo(() => rows.slice(startIndex, endIndex), [rows, startIndex, endIndex]);
+
+  // Background live verification for unverified rows when paginating past the initial verified top 50
+  useEffect(() => {
+    const generation = resultId.current;
+    const unverifiedHashes = paginatedRows
+      .filter((r) => !r.liveVerified && /^[a-f0-9]{40}$/i.test(r.infoHash || '') && !verifyAttemptedRef.current.has(r.infoHash.toLowerCase()))
+      .map((r) => r.infoHash.toLowerCase());
+    if (unverifiedHashes.length === 0) return;
+    for (const h of unverifiedHashes) verifyAttemptedRef.current.add(h);
+
+    const controller = new AbortController();
+    apiPost('/search/verify', { hashes: unverifiedHashes }, { signal: controller.signal, timeoutMs: 4000 })
+      .then((res) => {
+        if (!mounted.current || resultId.current !== generation || !res?.verified) return;
+        setResults((prev) => applyLiveVerificationMap(prev, res.verified));
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [paginatedRows]);
 
   const goToPage = (newPage) => {
     const target = Math.min(Math.max(1, newPage), totalPages);
@@ -218,20 +424,28 @@ export function SearchPage({
     cancelSearch();
     resultId.current = searchId.current;
     setQuery('');
+    setTitles([]);
+    setTitlesTerm('');
+    setSelectedTitle(null);
     setResults([]);
     setSearchedTerm('');
+    setTorrentsSearched(false);
     setError('');
     clearRowState();
     setSort({ key: 'relevance', dir: 'desc' });
     setSource('all');
     setQualityFilter('all');
     setSelectedTags([]);
+    setHideCam(false);
     setPage(1);
     setLoading(false);
+    setTitlesLoading(false);
     inputRef.current?.focus();
   };
 
   const hasResults = results.length > 0;
+  const showingTitles = !selectedTitle && !torrentsSearched && !loading && titles.length > 0;
+  const isBusy = loading || titlesLoading;
 
   return (
     <section className="search-page" aria-label="Torrent search">
@@ -240,7 +454,7 @@ export function SearchPage({
         role="search"
         onSubmit={(e) => {
           e.preventDefault();
-          runSearch(query);
+          runTitleSearch(query);
         }}
       >
         <div className="searchbar-field">
@@ -250,12 +464,13 @@ export function SearchPage({
             ref={inputRef}
             type="search"
             aria-label="Search torrents"
-            placeholder="Search torrents by name…"
+            placeholder="Search movies, shows, or torrents…"
             value={query}
             onChange={(e) => {
               if (!e.target.value) return clear();
               cancelSearch();
               setLoading(false);
+              setTitlesLoading(false);
               setError('');
               setQuery(e.target.value);
             }}
@@ -272,14 +487,50 @@ export function SearchPage({
           )}
         </div>
 
-        <button id="search-submit" type="submit" className="btn btn-primary" disabled={!query.trim() || loading}>
+        <button id="search-submit" type="submit" className="btn btn-primary" disabled={!query.trim() || isBusy}>
           Search
         </button>
       </form>
 
       {error && <div className="notice notice-error" role="alert">{error}</div>}
 
-      {hasResults && (
+      {selectedTitle && (
+        <SelectedTitleHeader
+          key={selectedTitle.id || selectedTitle.title}
+          card={selectedTitle}
+          canGoBack={titles.length > 0}
+          onBack={handleBackToTitles}
+        />
+      )}
+
+      {showingTitles ? (
+        <div className="search-titles-step">
+          <div className="toolbar">
+            <span className="toolbar-summary" role="status">
+              {titles.length} title{titles.length === 1 ? '' : 's'} matching “{titlesTerm}” · Select one to view torrents
+            </span>
+            <div className="toolbar-actions">
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => runTorrentSearch(titlesTerm, { keepTitles: true })}
+              >
+                Search torrents directly
+              </button>
+            </div>
+          </div>
+
+          <div className="discover-poster-grid">
+            {titles.map((card) => (
+              <TitlePosterCard
+                key={card.id}
+                card={card}
+                onSelect={handleSelectTitle}
+              />
+            ))}
+          </div>
+        </div>
+      ) : hasResults ? (
         <>
           <div className="toolbar">
             <span className="toolbar-summary" role="status">
@@ -290,6 +541,11 @@ export function SearchPage({
                 : `${totalResults} result${totalResults === 1 ? '' : 's'} for “${searchedTerm}”`}
             </span>
             <div className="toolbar-actions">
+              {!selectedTitle && titles.length > 0 && (
+                <button type="button" className="btn btn-outline btn-sm" onClick={handleBackToTitles}>
+                  Show titles
+                </button>
+              )}
               {hasActiveFilters && (
                 <button type="button" className="btn btn-outline btn-sm search-filter-reset" onClick={resetFilters}>
                   Reset filters
@@ -336,7 +592,7 @@ export function SearchPage({
             </div>
           </div>
 
-          {(qualityPills.length > 0 || tagPills.length > 0) && (
+          {(qualityPills.length > 0 || tagPills.length > 0 || showHideCamPill) && (
             <div className="search-filters" role="region" aria-label="Filter search results">
               {qualityPills.length > 0 && (
                 <div className="search-filter-row">
@@ -363,8 +619,23 @@ export function SearchPage({
                 </div>
               )}
 
-              {tagPills.length > 0 && (
+              {(tagPills.length > 0 || showHideCamPill) && (
                 <div className="search-filter-row" role="group" aria-label="Release tag filters">
+                  {showHideCamPill && (
+                    <button
+                      type="button"
+                      className={`filter-pill ${hideCam ? 'is-active' : ''}`}
+                      aria-pressed={hideCam}
+                      onClick={() => {
+                        setHideCam((v) => !v);
+                        setPage(1);
+                      }}
+                      title="Hide CAM, HDCAM, TS, and telesync theater recordings"
+                    >
+                      <span>No CAM / TS</span>
+                      <span className="filter-pill-count">{filterCounts.camCount}</span>
+                    </button>
+                  )}
                   {tagPills.map((f) => {
                     const active = selectedTags.includes(f.id);
                     return (
@@ -384,11 +655,7 @@ export function SearchPage({
               )}
             </div>
           )}
-        </>
-      )}
 
-      {hasResults ? (
-        <>
           <TorrentTable
             rows={paginatedRows}
             sort={sort}
@@ -400,7 +667,11 @@ export function SearchPage({
             tableRef={tableRef}
             emptyView={
               <div className="empty empty-filtered">
-                <p>No results match the current filters.</p>
+                <p>
+                  {hasActiveFilters
+                    ? 'No results match the current filters.'
+                    : `No active torrents found for “${searchedTerm}”.`}
+                </p>
                 {hasActiveFilters && (
                   <button type="button" className="btn btn-outline btn-sm" onClick={resetFilters}>
                     Reset filters
@@ -453,14 +724,23 @@ export function SearchPage({
             </nav>
           )}
         </>
-      ) : loading ? (
-        <p className="empty" role="status">Searching…</p>
-      ) : !error && searchedTerm && query.trim() ? (
-        <p className="empty" role="status">Nothing found for “{searchedTerm}”. Try fewer or different keywords.</p>
+      ) : isBusy ? (
+        <p className="empty" role="status">
+          {titlesLoading ? 'Finding titles…' : `Searching torrents for “${selectedTitle ? selectedTitle.title : query.trim()}”…`}
+        </p>
+      ) : !error && torrentsSearched && searchedTerm && query.trim() ? (
+        <div className="empty-block" role="status">
+          <p>No active torrents found for “{searchedTerm}”.</p>
+          {selectedTitle && titles.length > 0 && (
+            <button type="button" className="btn btn-outline btn-sm" onClick={handleBackToTitles}>
+              Back to all titles
+            </button>
+          )}
+        </div>
       ) : (
         !error && (
           <p className="empty">
-            Search by name. Choose a result to download.
+            Search for a movie, show, or torrent name.
           </p>
         )
       )}

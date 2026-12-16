@@ -3,7 +3,7 @@ import { useDialog } from './useDialog';
 import { TorrentDetails } from './TorrentDetails';
 import { SwarmModal } from './SwarmModal';
 import { Icon } from './Icon';
-import { apiGet, apiPost, formatBytes, formatEta, formatSpeed } from './lib';
+import { apiGet, apiPost, cleanReleaseSearchQuery, formatBytes, formatEta, formatSpeed } from './lib';
 
 const FILTERS = [
   { key: 'active', label: 'Active' },
@@ -21,9 +21,49 @@ function statusOf(t) {
     return { key: 'done', label: 'Completed · Seeding' };
   }
   if (t.paused) return { key: 'paused', label: 'Paused' };
+  if (t.swarm?.likelyDead && !t.numPeers) {
+    return { key: 'dead', label: !t.ready ? 'Likely dead · No reachable peers' : 'Stalled · No reachable peers' };
+  }
   if (!t.ready) return { key: 'meta', label: 'Fetching metadata' };
   if (!t.numPeers) return { key: 'stalled', label: 'Looking for peers' };
   return { key: 'active', label: 'Downloading' };
+}
+
+function formatSwarmHint(t) {
+  const s = t?.swarm;
+  if (!s || t.done || t.paused || t.isFolderFile || (t.numPeers || 0) > 0) return '';
+  if (s.likelyDead) {
+    if (s.confirmedZeroSeeds) {
+      return `Trackers report 0 seeds${s.discoveredPeers > 0 ? ` · ${s.discoveredPeers} tried` : ''}`;
+    }
+    if (s.discoveredPeers > 0) {
+      const tr = s.trackerSeeds !== null && s.trackerSeeds !== undefined ? ` · tracker: ${s.trackerSeeds} seeds` : '';
+      return `${s.discoveredPeers} peers tried, 0 responded${tr}`;
+    }
+    return `0 peers found (${s.dhtNodes || 0} DHT nodes)`;
+  }
+  if (s.discoveredPeers > 0) {
+    const parts = [`${s.discoveredPeers} peers found`];
+    if (s.connectingPeers > 0) parts.push(`${s.connectingPeers} connecting`);
+    if (s.trackerSeeds !== null && s.trackerSeeds !== undefined) parts.push(`tracker: ${s.trackerSeeds} seeds`);
+    return parts.join(', ');
+  }
+  if ((s.waitingSeconds || 0) >= 4) {
+    return `Searching trackers & DHT (${s.dhtNodes || 0} nodes)`;
+  }
+  return '';
+}
+
+function buildPeerTooltip(t) {
+  const s = t?.swarm;
+  if (!s || t.isFolderFile || (t.done && t.paused)) return undefined;
+  const parts = [`${t.numPeers || 0} connected`];
+  if (s.connectingPeers > 0) parts.push(`${s.connectingPeers} connecting`);
+  if (s.discoveredPeers > 0) parts.push(`${s.discoveredPeers} discovered`);
+  if (s.trackerSeeds !== null && s.trackerSeeds !== undefined) {
+    parts.push(`Trackers: ${s.trackerSeeds} seeds / ${s.trackerPeers ?? 0} leechers`);
+  }
+  return parts.join(' · ');
 }
 
 export function DownloadsManager({ torrents, setTorrents, refresh, notify, onGoSearch }) {
@@ -335,6 +375,8 @@ export function DownloadsManager({ torrents, setTorrents, refresh, notify, onGoS
                 const status = statusOf(t);
                 const isFolder = !!t.isFolderFile;
                 const displayName = !isFolder && t.playability?.fileName ? t.playability.fileName : t.name;
+                const swarmHint = formatSwarmHint(t);
+                const peerTooltip = buildPeerTooltip(t);
 
                 return (
                   <tr key={t.infoHash} className={`dl-row is-${status.key}`}>
@@ -370,7 +412,30 @@ export function DownloadsManager({ torrents, setTorrents, refresh, notify, onGoS
                         <span className="dl-status">
                           <span className="mono">{t.done ? '100%' : `${pct.toFixed(1)}%`}</span>
                           <span className="dot-sep" />
-                          <span>{status.label}</span>
+                          <span className={status.key === 'dead' ? 'dl-status-warn' : ''}>{status.label}</span>
+                          {swarmHint && (
+                            <>
+                              <span className="dot-sep" />
+                              <span className="muted">{swarmHint}</span>
+                            </>
+                          )}
+                          {status.key === 'dead' && onGoSearch && (
+                            <>
+                              <span className="dot-sep" />
+                              <button
+                                type="button"
+                                className="btn-inline-search"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onGoSearch(cleanReleaseSearchQuery(displayName));
+                                }}
+                                title="Search healthier alternatives for this title"
+                              >
+                                <Icon name="search" size={10} />
+                                <span>Find alternatives</span>
+                              </button>
+                            </>
+                          )}
                           {t.length > 0 && (
                             <>
                               <span className="dot-sep" />
@@ -431,7 +496,7 @@ export function DownloadsManager({ torrents, setTorrents, refresh, notify, onGoS
                     <td className="col-num mono col-hide-sm muted">
                       {isFolder || (t.done && t.paused) ? '—' : formatSpeed(t.uploadSpeed)}
                     </td>
-                    <td className="col-num mono col-hide-md muted">
+                    <td className="col-num mono col-hide-md muted" title={peerTooltip}>
                       {isFolder || (t.done && t.paused) ? '—' : (t.numPeers || 0)}
                     </td>
                     <td className="col-num mono muted">

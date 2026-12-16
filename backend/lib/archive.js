@@ -61,7 +61,7 @@ export class TorrentArchive {
       }
     }
 
-    if (torrent.torrentFile && !fs.existsSync(torrentPath)) {
+    if (torrent.torrentFile && (torrent.ready || torrent.info) && !fs.existsSync(torrentPath)) {
       try {
         writeAtomic(torrentPath, torrent.torrentFile);
         changed = true;

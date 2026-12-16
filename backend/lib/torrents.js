@@ -9,12 +9,31 @@ export function cleanMagnet(source) {
   if (/^(?:[a-f0-9]{40}|[a-z2-7]{32})$/i.test(value)) value = `magnet:?xt=urn:btih:${value}`;
   if (!/^magnet:\?/i.test(value)) throw new Error('Invalid magnet URI');
   const params = new URLSearchParams(value.slice(value.indexOf('?') + 1));
-  const xt = params.get('xt') || '';
-  if (/^urn:btih:3a[a-f0-9]{40}$/i.test(xt)) params.set('xt', `urn:btih:${xt.slice(-40)}`);
-  if (!/^urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})$/i.test(params.get('xt') || '')) {
+  const rawXt = params.get('xt') || '';
+  const normalizedXt = /^urn:btih:3a[a-f0-9]{40}$/i.test(rawXt)
+    ? `urn:btih:${rawXt.slice(-40)}`
+    : rawXt;
+  if (!/^urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})$/i.test(normalizedXt)) {
     throw new Error('Invalid torrent info hash');
   }
-  return `magnet:?${params.toString().replace(/xt=urn%3Abtih%3A/gi, 'xt=urn:btih:')}`;
+  // Deduplicate xt parameters (e.g. BitSearch emits both uppercase and lowercase xt)
+  // and drop malformed tracker entries such as tr=DHT.
+  const cleaned = new URLSearchParams();
+  cleaned.set('xt', normalizedXt);
+  const seenTrackers = new Set();
+  for (const [key, val] of params.entries()) {
+    if (key === 'xt') continue;
+    if (key === 'tr') {
+      const tr = val.trim();
+      if (!/^(?:udp|https?|wss?):\/\/[^\s]+$/i.test(tr)) continue;
+      if (seenTrackers.has(tr)) continue;
+      seenTrackers.add(tr);
+      cleaned.append('tr', tr);
+      continue;
+    }
+    cleaned.append(key, val);
+  }
+  return `magnet:?${cleaned.toString().replace(/xt=urn%3Abtih%3A/gi, 'xt=urn:btih:')}`;
 }
 
 export function extractInfoHash(source) {

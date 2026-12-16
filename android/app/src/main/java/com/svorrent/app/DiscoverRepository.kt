@@ -127,6 +127,11 @@ object DiscoverRepository {
     private val discoverInFlight = ConcurrentHashMap<String, CompletableDeferred<DiscoverFeedResult>>()
     private val spotlightCache = ConcurrentHashMap<String, CachedSpotlightEntry>()
     private val imdbCache = ConcurrentHashMap<String, CachedImdbEntry>()
+    private val titleSearchCache = ConcurrentHashMap<String, CachedSpotlightEntry>()
+    private const val TITLE_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000L
+    private const val TITLE_SEARCH_CACHE_MAX = 80
+    private val TITLE_BLOCKED_TYPES_RE = Regex("""videoGame|musicVideo|podcast|short|tvEpisode|^video$""", RegexOption.IGNORE_CASE)
+    private val SEARCH_STOP_WORDS = setOf("the", "and", "for", "with", "from", "into", "this", "that")
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun isAllowedPosterUrl(rawUrl: String?): Boolean {
@@ -551,6 +556,8 @@ object DiscoverRepository {
             for (idx in items.indices) {
                 val item = items[idx]
                 if (item.title.isBlank() || NSFW_SPOTLIGHT_RE.containsMatchIn(item.title)) continue
+                if (item.seeds <= 0) continue
+                if (SearchRepository.isSuspectedFakeOrMalware(item.title, item.sizeBytes).first) continue
 
                 val workKey = normalizeWorkKey(item.title, catKey)
                 val provName = item.provider.ifBlank { sourceName }
@@ -700,6 +707,114 @@ object DiscoverRepository {
             poster = poster,
             searchQuery = if (catKey == "movies" && year.isNotEmpty()) "$title $year" else title
         )
+    }
+
+    fun parseImdbTitleSearch(
+        rawJson: String,
+        query: String = "",
+        limit: Int = 12,
+        currentYear: Int = Calendar.getInstance().get(Calendar.YEAR)
+    ): List<SpotlightCardItem> {
+        val hits = runCatching { JSONObject(rawJson).optJSONArray("d") }.getOrNull() ?: return emptyList()
+        if (hits.length() == 0) return emptyList()
+
+        val rawTokens = query.trim().lowercase(Locale.US)
+            .split(NON_ALNUM_RE)
+            .filter { it.length >= 2 && !YEAR_WORD_RE.matches(it) }
+        val significant = rawTokens.filter { !SEARCH_STOP_WORDS.contains(it) }
+        val queryTokens = significant.ifEmpty { rawTokens }
+
+        val seen = HashSet<String>()
+        val released = ArrayList<SpotlightCardItem>()
+        val upcoming = ArrayList<SpotlightCardItem>()
+
+        for (i in 0 until hits.length()) {
+            val h = hits.optJSONObject(i) ?: continue
+            val id = h.optString("id", "").trim()
+            if (!id.startsWith("tt")) continue
+            val rawTitle = h.optString("l", "").replace(WHITESPACE_RE, " ").trim()
+            val rawPoster = h.optJSONObject("i")?.optString("imageUrl", "") ?: ""
+            if (rawTitle.isEmpty() || rawPoster.isEmpty()) continue
+            if (NSFW_SPOTLIGHT_RE.containsMatchIn(rawTitle)) continue
+
+            val rawType = h.optString("qid", h.optString("q", "")).trim()
+            if (TITLE_BLOCKED_TYPES_RE.containsMatchIn(rawType)) continue
+
+            val y = h.optInt("y", 0)
+            val hasYear = y > 1900
+            if (hasYear && y > currentYear + 1) continue
+
+            val key = "${rawTitle.lowercase(Locale.US)}|${if (hasYear) y else ""}"
+            if (!seen.add(key)) continue
+
+            val poster = rawPoster.replace(IMDB_IMG_RES_RE, "._V1_UX320_.jpg").takeIf { isAllowedPosterUrl(it) } ?: continue
+            val isSeries = TV_TYPE_RE.containsMatchIn(rawType)
+            val year = if (hasYear) y.toString() else ""
+            val cleanBase = rawTitle.replace(":", "").replace(WHITESPACE_RE, " ").trim()
+            val searchQuery = if (!isSeries && year.isNotEmpty()) "$cleanBase $year" else cleanBase
+            val card = SpotlightCardItem(
+                id = id,
+                title = rawTitle,
+                year = year,
+                genre = if (isSeries) "Series" else "Movie",
+                summary = "",
+                poster = poster,
+                searchQuery = searchQuery.ifEmpty { rawTitle },
+                kind = if (isSeries) "Series" else "Movie",
+                cast = h.optString("s", "").trim()
+            )
+            if (hasYear && y > currentYear) {
+                upcoming.add(card)
+            } else {
+                released.add(card)
+            }
+        }
+
+        val combined = released + upcoming
+        val filtered = if (queryTokens.isNotEmpty()) {
+            val matched = combined.filter { card ->
+                val hay = card.title.lowercase(Locale.US)
+                queryTokens.any { hay.contains(it) }
+            }
+            if (matched.isNotEmpty()) matched else combined
+        } else {
+            combined
+        }
+
+        return filtered.take(limit)
+    }
+
+    suspend fun searchTitles(query: String, limit: Int = 12): List<SpotlightCardItem> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2 || SearchFilterHelper.isDirectTorrentQuery(trimmed)) {
+            return@withContext emptyList()
+        }
+        val slug = trimmed.lowercase(Locale.US)
+            .replace(NON_ALNUM_RE, "_")
+            .trim('_')
+            .take(48)
+        if (slug.isEmpty()) return@withContext emptyList()
+
+        val now = System.currentTimeMillis()
+        titleSearchCache[slug]?.let { cached ->
+            if (now - cached.timestampMs < TITLE_SEARCH_CACHE_TTL_MS) {
+                return@withContext cached.cards.take(limit)
+            }
+        }
+
+        val firstChar = slug[0]
+        val bucket = if (firstChar in 'a'..'z' || firstChar in '0'..'9') firstChar else 'x'
+        val url = "https://v3.sg.media-imdb.com/suggestion/$bucket/${URLEncoder.encode(slug, "UTF-8")}.json"
+        val raw = withTimeoutOrNull(3000L) {
+            runCatching { SearchRepository.fetchUrlFast(url, mapOf("Accept" to "application/json")) }.getOrNull()
+        } ?: return@withContext emptyList()
+
+        val cards = parseImdbTitleSearch(raw, trimmed, limit = limit)
+        if (titleSearchCache.size >= TITLE_SEARCH_CACHE_MAX) {
+            titleSearchCache.entries.minByOrNull { it.value.timestampMs }?.key?.let { titleSearchCache.remove(it) }
+        }
+        titleSearchCache[slug] = CachedSpotlightEntry(now, cards)
+        cards
     }
 
     private suspend fun fetchExttoTrending(exttoCategory: String, winKey: String): List<SearchResultItem> {

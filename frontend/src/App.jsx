@@ -153,7 +153,7 @@ function App() {
   const down = downloads.reduce((sum, t) => sum + speed(t.downloadSpeed), 0);
   const up = downloads.reduce((sum, t) => sum + speed(t.uploadSpeed), 0);
 
-  const [searchRequest, setSearchRequest] = useState({ query: '', seq: 0 });
+  const [searchRequest, setSearchRequest] = useState({ query: '', seq: 0, card: null });
   const [repoUpdate, setRepoUpdate] = useState(null);
   const [dismissedCommit, setDismissedCommit] = useState(null);
   const [applyingRepoUpdate, setApplyingRepoUpdate] = useState(false);
@@ -193,9 +193,9 @@ function App() {
     }
   };
 
-  const handleGoSearch = (term) => {
+  const handleGoSearch = (term, card = null) => {
     if (typeof term === 'string') {
-      setSearchRequest((prev) => ({ query: term, seq: prev.seq + 1 }));
+      setSearchRequest((prev) => ({ query: term, seq: prev.seq + 1, card: card || null }));
     }
     navigate('search');
   };
@@ -351,6 +351,7 @@ function App() {
           <SearchPage
             initialQuery={searchRequest.query}
             initialQuerySeq={searchRequest.seq}
+            initialTitleCard={searchRequest.card}
             isActive={route === 'search'}
             notify={notify}
             onDownloadAdded={refreshTorrents}

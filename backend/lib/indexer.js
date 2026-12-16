@@ -100,6 +100,51 @@ export function formatMagnetUri(infoHash, name, customTrackers = DEFAULT_TRACKER
   return `magnet:?xt=urn:btih:${cleanHash}&dn=${cleanName}${trackersQuery}`;
 }
 
+export function sanitizeMagnetUri(rawMagnet, fallbackHash = '', fallbackTitle = '') {
+  const hash = extractInfoHash(rawMagnet) || extractInfoHash(fallbackHash);
+  if (!rawMagnet || typeof rawMagnet !== 'string' || !rawMagnet.trim().toLowerCase().startsWith('magnet:?')) {
+    return hash ? formatMagnetUri(hash, fallbackTitle) : '';
+  }
+  try {
+    const idx = rawMagnet.indexOf('?');
+    const params = new URLSearchParams(rawMagnet.slice(idx + 1));
+    const cleaned = new URLSearchParams();
+    if (hash) {
+      cleaned.set('xt', `urn:btih:${hash}`);
+    } else {
+      const xt = params.get('xt');
+      if (!xt) return '';
+      cleaned.set('xt', xt);
+    }
+    const seenTrackers = new Set();
+    let hasDn = false;
+    for (const [k, v] of params.entries()) {
+      if (k === 'xt') continue;
+      if (k === 'dn') {
+        if (hasDn) continue;
+        hasDn = true;
+        cleaned.set('dn', v);
+        continue;
+      }
+      if (k === 'tr') {
+        const tr = v.trim();
+        if (!/^(?:udp|https?|wss?):\/\/[^\s]+$/i.test(tr)) continue;
+        if (seenTrackers.has(tr)) continue;
+        seenTrackers.add(tr);
+        cleaned.append('tr', tr);
+        continue;
+      }
+      cleaned.append(k, v);
+    }
+    if (!hasDn && fallbackTitle) {
+      cleaned.set('dn', fallbackTitle);
+    }
+    return `magnet:?${cleaned.toString().replace(/xt=urn%3Abtih%3A/gi, 'xt=urn:btih:')}`;
+  } catch {
+    return hash ? formatMagnetUri(hash, fallbackTitle) : '';
+  }
+}
+
 export function formatBytes(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n <= 0) return '0 B';
@@ -145,6 +190,176 @@ const VIDEO_CODEC_RE = /\b(x264|x265|hevc|h264|h265|avc|truehd|atmos|dts|ac3|eac
 const RELEASE_YEAR_RE = /\b(19\d\d|20\d\d)\b/;
 const GAME_OR_SOFTWARE_RE = /\b(fitgirl|dodi|codex|skidrow|flt|plaza|cpass|telltale|dlc|switch|nsp|xci|rom|emulator|crack|keygen|patch|trainer|mod|apk|setup\.exe)\b/i;
 const REPACK_WORD_RE = /\brepack\b/i;
+
+const DOUBLE_EXT_MALWARE_RE = /\.(?:mkv|mp4|avi|mov|wmv|flv|webm|m4v|srt|iso|pdf|mp3)\.(?:exe|scr|bat|cmd|msi|vbs|pif|lnk|ps1|hta)\b/i;
+const EXECUTABLE_EXT_RE = /\.(?:exe|msi|scr|bat|cmd|vbs|pif|lnk|ps1|hta)(?:$|[\s\]\)"',])/i;
+const VIDEO_TRAP_HINT_RE = /(?:^|[^a-z0-9])(2160p|1080[pi]|720p|480p|4k|uhd|hd|h264|h265|x264|x265|hevc|avc|bluray|blu-ray|bdrip|brrip|web-dl|webrip|camrip|hdcam|hdts|telesync|ts|dvdrip|mkv|mp4|avi|remux|dublado|subbed|dubbed|s\d{1,2}e\d{1,2})(?:$|[^a-z0-9])/i;
+const SOFTWARE_QUERY_HINT_RE = /\b(exe|msi|setup|installer|portable|crack|keygen|patch|repack|windows|win64|win32|software|driver|adobe|office|photoshop|game|fitgirl|dodi|codex|skidrow|apk|mac|dmg)\b/i;
+const SMALL_LEGIT_MEDIA_RE = /\b(sample|trailer|clip|teaser|srt|sub|subs|subtitle|subtitles|nfo|ost|soundtrack|theme|mp3|flac|short|ep|episode)\b/i;
+const STRONG_CAM_RE = /(?:^|[^a-z0-9])(cam|camrip|hdcam|hqcam|hdts|telesync|tsrip|telecine|workprint|1xbet|predvd)(?:$|[^a-z0-9])/i;
+const SHORT_CAM_RE = /(?:^|[^a-z0-9])(ts|tc|scr|wp)(?:$|[^a-z0-9])/i;
+const CLEAN_DIGITAL_SOURCE_RE = /(?:^|[^a-z0-9])(blu[\s._-]*ray|remux|bdremux|web[\s._-]*dl|webrip|bdrip|brrip)(?:$|[^a-z0-9])/i;
+const SPECIALTY_TRACKER_PROVIDERS = new Set(['RuTracker', 'TokyoTosho', 'Sukebei', 'Nyaa']);
+
+export function isCamOrTelesync(title) {
+  if (!title || typeof title !== 'string') return false;
+  if (STRONG_CAM_RE.test(title)) return true;
+  if (SHORT_CAM_RE.test(title) && !CLEAN_DIGITAL_SOURCE_RE.test(title)) return true;
+  return false;
+}
+
+export function isSuspectedFakeOrMalware(title, { size = '', query = '', aliasTitles = [] } = {}) {
+  const titles = [title, ...(Array.isArray(aliasTitles) ? aliasTitles : [])].filter(
+    (t) => typeof t === 'string' && t.trim().length > 0
+  );
+  if (titles.length === 0) return { flagged: false, reason: '' };
+
+  const queryWantsSoftware = SOFTWARE_QUERY_HINT_RE.test(String(query || ''));
+
+  for (const t of titles) {
+    if (DOUBLE_EXT_MALWARE_RE.test(t)) {
+      return { flagged: true, reason: 'Executable disguised as media file' };
+    }
+    if (EXECUTABLE_EXT_RE.test(t)) {
+      const looksLikeVideo = VIDEO_TRAP_HINT_RE.test(t);
+      const hasYear = RELEASE_YEAR_RE.test(t);
+      if (looksLikeVideo) {
+        return { flagged: true, reason: 'Executable file (.exe) disguised as video release' };
+      }
+      if (!queryWantsSoftware && hasYear && !GAME_OR_SOFTWARE_RE.test(t)) {
+        return { flagged: true, reason: 'Suspicious executable file for media search' };
+      }
+    }
+  }
+
+  const primary = titles[0];
+  const sizeBytes = parseSizeToBytes(size);
+  if (
+    sizeBytes > 0 &&
+    sizeBytes < 25 * 1024 * 1024 &&
+    /(?:^|[^a-z0-9])(2160p|1080[pi]|4k|uhd|bluray|blu-ray|remux|web-dl|webrip|camrip|hdcam|hdts)(?:$|[^a-z0-9])/i.test(primary) &&
+    !SMALL_LEGIT_MEDIA_RE.test(primary)
+  ) {
+    return { flagged: true, reason: 'Suspiciously small file for HD video release' };
+  }
+
+  return { flagged: false, reason: '' };
+}
+
+export function classifySearchResultHealth(item, liveStats = null, { query = '' } = {}) {
+  if (!item || typeof item !== 'object') return item;
+  const claimedSeeds = sanitizeSwarmCount(item.claimedSeeds ?? item.seeds);
+  const claimedPeers = sanitizeSwarmCount(item.claimedPeers ?? item.peers);
+  const providers = Array.isArray(item.providers) && item.providers.length > 0
+    ? item.providers
+    : item.provider
+      ? [item.provider]
+      : [];
+  const sourceCount = providers.length || 1;
+  const safety = item.risk === 'malware'
+    ? { flagged: true, reason: item.healthReason || 'Suspicious executable file disguised as media release' }
+    : isSuspectedFakeOrMalware(item.title, {
+        size: item.size,
+        query,
+        aliasTitles: item._aliasTitles,
+      });
+  const isCam = isCamOrTelesync(item.title);
+
+  const hasLiveResponse = Boolean(liveStats && Number(liveStats.trackersResponded) > 0);
+  const rawLiveSeeds = hasLiveResponse ? sanitizeSwarmCount(liveStats.liveSeeds) : null;
+  const rawLivePeers = hasLiveResponse ? sanitizeSwarmCount(liveStats.livePeers) : null;
+  const trackersResponded = hasLiveResponse ? Number(liveStats.trackersResponded) : 0;
+
+  // Specialty trackers (Nyaa, TokyoTosho, RuTracker) can be active on niche/DHT swarms
+  // without appearing on generic public UDP trackers; do not falsely mark well-seeded hits dead.
+  const isSpecialtyFallback =
+    hasLiveResponse &&
+    rawLiveSeeds === 0 &&
+    rawLivePeers === 0 &&
+    claimedSeeds >= 25 &&
+    providers.some((p) => SPECIALTY_TRACKER_PROVIDERS.has(p));
+
+  const liveVerified = hasLiveResponse && !isSpecialtyFallback;
+  const effectiveSeeds = liveVerified ? rawLiveSeeds : claimedSeeds;
+  const effectivePeers = liveVerified ? rawLivePeers : claimedPeers;
+
+  let health = 'unverified';
+  let risk = null;
+  let healthReason = '';
+
+  if (safety.flagged) {
+    health = 'malware';
+    risk = 'malware';
+    healthReason = safety.reason;
+  } else if (liveVerified) {
+    if (rawLiveSeeds === 0) {
+      health = 'dead';
+      healthReason = rawLivePeers > 0
+        ? `0 live seeders across ${trackersResponded} trackers (${rawLivePeers} leechers only)`
+        : `Confirmed 0 live seeders across ${trackersResponded} tracker${trackersResponded === 1 ? '' : 's'}`;
+    } else if (rawLiveSeeds < 15 && claimedSeeds >= 50 && claimedSeeds >= rawLiveSeeds * 8) {
+      health = 'inflated';
+      healthReason = `Live trackers report ${rawLiveSeeds} seed${rawLiveSeeds === 1 ? '' : 's'} (indexer claimed ${claimedSeeds.toLocaleString()})`;
+    } else if (rawLiveSeeds < 5) {
+      health = 'low';
+      healthReason = `Low live swarm (${rawLiveSeeds} seed${rawLiveSeeds === 1 ? '' : 's'} across ${trackersResponded} tracker${trackersResponded === 1 ? '' : 's'})`;
+    } else {
+      health = 'verified';
+      healthReason = `Verified live across ${trackersResponded} tracker${trackersResponded === 1 ? '' : 's'}`;
+    }
+  } else if (isSpecialtyFallback) {
+    health = 'unverified';
+    healthReason = `Not listed on public UDP trackers (indexer reports ${claimedSeeds.toLocaleString()} seeds)`;
+  } else if (claimedSeeds === 0) {
+    health = 'dead';
+    healthReason = 'Indexer reports 0 seeders';
+  } else if (claimedSeeds < 5) {
+    health = 'low';
+    healthReason = `Indexer reports ${claimedSeeds} seed${claimedSeeds === 1 ? '' : 's'} (unverified)`;
+  } else {
+    health = 'unverified';
+    healthReason = 'Indexer reported (live tracker check pending or unavailable)';
+  }
+
+  const out = {
+    ...item,
+    providers,
+    sourceCount,
+    seeds: effectiveSeeds,
+    peers: effectivePeers,
+    claimedSeeds,
+    claimedPeers,
+    liveVerified,
+    liveSeeds: liveVerified ? rawLiveSeeds : null,
+    livePeers: liveVerified ? rawLivePeers : null,
+    trackersResponded: liveVerified ? trackersResponded : 0,
+    health,
+    healthReason,
+    risk,
+    isCam,
+  };
+  delete out._aliasTitles;
+  return out;
+}
+
+export function rerankSearchResults(items, query = '') {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items : [];
+  const lowerQuery = String(query || '').trim().toLowerCase();
+  const tokens = extractQueryTokens(lowerQuery);
+  return items
+    .map((item) => ({
+      item,
+      score: scoreSearchResultWithTokens(item, lowerQuery, tokens),
+    }))
+    .sort((a, b) => {
+      const diff = b.score - a.score;
+      if (diff !== 0) return diff;
+      const sDiff = (b.item.seeds || 0) - (a.item.seeds || 0);
+      if (sDiff !== 0) return sDiff;
+      return (b.item.peers || 0) - (a.item.peers || 0);
+    })
+    .map((entry) => entry.item);
+}
 
 const FEDERATED_CACHE_TTL_MS = 90_000;
 const FEDERATED_CACHE_MAX_SIZE = 40;
@@ -235,13 +450,29 @@ function scoreSearchResultWithTokens(item, lowerQuery, queryTokens) {
     score -= 8000;
   }
 
-  // 6. Seed health & capped swarm bonus so dead 0-seeder noise ranks below healthy swarms
+  // 6. Seed health, safety, quality trust & multi-source consensus
   const seeds = Math.max(0, item.seeds || 0);
   const peers = Math.max(0, item.peers || 0);
-  if (seeds === 0) {
+  if (item.risk === 'malware' || item.health === 'malware') {
+    score -= 35000;
+  } else if (item.health === 'dead' || seeds === 0) {
     score -= peers > 0 ? 11500 : 13000;
   } else {
     score += Math.min(seeds, 2500) + Math.round(Math.log10(seeds + 1) * 900);
+    if (item.liveVerified && seeds >= 5) {
+      score += 1200;
+    } else if (item.health === 'inflated') {
+      score -= 1200;
+    }
+  }
+
+  if (item.isCam || isCamOrTelesync(title)) {
+    score -= 2200;
+  }
+
+  const sourceCount = Number(item.sourceCount) || (Array.isArray(item.providers) ? item.providers.length : 1);
+  if (sourceCount >= 2) {
+    score += Math.min((sourceCount - 1) * 700, 2100);
   }
 
   return score;
@@ -308,6 +539,66 @@ export async function searchThePirateBay(query, { category = '', limit, signal }
 // ---------------------------------------------------------------------------
 // 2. BitSearch (HTML Multi-page Scraper)
 // ---------------------------------------------------------------------------
+export function parseBitSearchHtml(html, nowMs = Date.now()) {
+  if (!html || typeof html !== 'string') return [];
+  const chunks = html.split(/torrent-result-card/i);
+  if (chunks.length <= 1) return [];
+  const results = [];
+
+  for (let i = 1; i < chunks.length; i++) {
+    const card = chunks[i].slice(0, 12288);
+
+    // Title
+    const titleMatch = card.match(/<h3[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i);
+    const rawTitle = titleMatch ? stripHtmlTags(titleMatch[1]) : '';
+    const title = decodeHtmlEntities(rawTitle);
+    if (!title) continue;
+
+    // Magnet URI (strip bogus tr=DHT and duplicate xt params BitSearch emits)
+    const magnetMatch = card.match(/href="(magnet:\?[^"]+)"/i);
+    const rawMagnet = magnetMatch ? magnetMatch[1].replace(/&#x3D;/gi, '=').replace(/&amp;/g, '&') : '';
+    const infoHash = extractInfoHash(rawMagnet);
+    const magnet = sanitizeMagnetUri(rawMagnet, infoHash, title);
+
+    // Swarm stats: BitSearch wraps counts in <span data-swarm-field="seeders">N</span>
+    // inside text-green-600 / text-red-600, followed by a blue downloads counter.
+    // Match the explicit data-swarm-field attributes first so downloads can never bleed in.
+    const seedFieldMatch = card.match(/data-swarm-field="seeders"[^>]*>\s*([\d,]+)\s*</i);
+    const seedFallbackMatch = !seedFieldMatch
+      ? card.match(/text-green-600(?:(?!text-red-600|text-blue-600)[\s\S]){0,240}?<span class="font-medium">\s*(?:<span[^>]*>)?([\d,]+)\s*</i)
+      : null;
+    const seeds = sanitizeSwarmCount((seedFieldMatch?.[1] || seedFallbackMatch?.[1] || '0').replace(/,/g, ''));
+
+    const leechFieldMatch = card.match(/data-swarm-field="leechers"[^>]*>\s*([\d,]+)\s*</i);
+    const leechFallbackMatch = !leechFieldMatch
+      ? card.match(/text-red-600(?:(?!text-blue-600)[\s\S]){0,240}?<span class="font-medium">\s*(?:<span[^>]*>)?([\d,]+)\s*</i)
+      : null;
+    const peers = sanitizeSwarmCount((leechFieldMatch?.[1] || leechFallbackMatch?.[1] || '0').replace(/,/g, ''));
+
+    // Size
+    const sizeMatch = card.match(/fa-download[^>]*><\/i>[\s\S]{0,120}?<span>([\d.]+\s*[KMGT]?i?B)<\/span>/i);
+    const size = sizeMatch ? sizeMatch[1].trim() : '';
+
+    // Upload date -> relative age
+    const dateMatch = card.match(/fa-calendar[^>]*><\/i>[\s\S]{0,120}?<span>\s*([^<]+?)\s*<\/span>/i);
+    const parsedDate = dateMatch ? Date.parse(dateMatch[1].trim()) : NaN;
+    const age = Number.isFinite(parsedDate) ? formatRelativeAgeFromMs(parsedDate, nowMs) : '';
+
+    results.push({
+      provider: 'BitSearch',
+      title,
+      size,
+      ...(age ? { age } : {}),
+      seeds,
+      peers,
+      infoHash,
+      magnet,
+    });
+  }
+
+  return results;
+}
+
 export async function scrapeBitSearchPage(query, page = 1, { signal } = {}) {
   const url = `https://bitsearch.eu/search?q=${encodeURIComponent(query.trim())}&page=${page}`;
   const res = await fetch(url, {
@@ -322,52 +613,7 @@ export async function scrapeBitSearchPage(query, page = 1, { signal } = {}) {
     throw new Error(`BitSearch page ${page} responded with HTTP ${res.status}`);
   }
 
-  const html = await res.text();
-  const chunks = html.split(/torrent-result-card/i);
-  if (chunks.length <= 1) return [];
-  const results = [];
-
-  for (let i = 1; i < chunks.length; i++) {
-    const card = chunks[i].slice(0, 12288);
-
-    // Title
-    const titleMatch = card.match(/<h3[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i);
-    const rawTitle = titleMatch ? stripHtmlTags(titleMatch[1]) : '';
-    const title = decodeHtmlEntities(rawTitle);
-    if (!title) continue;
-
-    // Magnet URI
-    const magnetMatch = card.match(/href="(magnet:\?[^"]+)"/i);
-    let magnet = magnetMatch ? magnetMatch[1].replace(/&#x3D;/gi, '=').replace(/&amp;/g, '&') : '';
-
-    const infoHash = extractInfoHash(magnet);
-    if (!magnet && infoHash) {
-      magnet = formatMagnetUri(infoHash, title);
-    }
-
-    // Swarm stats with overflow and underflow sanitization
-    const seedMatch = card.match(/text-green-600[\s\S]*?<span class="font-medium">(\d+)<\/span>/i);
-    const seeds = sanitizeSwarmCount(seedMatch ? seedMatch[1] : 0);
-
-    const leechMatch = card.match(/text-red-600[\s\S]*?<span class="font-medium">(\d+)<\/span>/i);
-    const peers = sanitizeSwarmCount(leechMatch ? leechMatch[1] : 0);
-
-    // Size
-    const sizeMatch = card.match(/fa-download[^>]*><\/i>[\s\S]*?<span>([\d.]+\s*[KMGT]?i?B)<\/span>/i);
-    const size = sizeMatch ? sizeMatch[1].trim() : '';
-
-    results.push({
-      provider: 'BitSearch',
-      title,
-      size,
-      seeds,
-      peers,
-      infoHash,
-      magnet,
-    });
-  }
-
-  return results;
+  return parseBitSearchHtml(await res.text());
 }
 
 export async function scrapeBitSearch(query, { maxPages = 3, signal } = {}) {
@@ -417,12 +663,17 @@ export async function searchTorrentsCsv(query, { signal } = {}) {
     const seeds = sanitizeSwarmCount(item.seeders);
     const peers = sanitizeSwarmCount(item.leechers);
     const title = decodeHtmlEntities(stripHtmlTags(String(item.name || '')));
+    const createdUnix = Number(item.created_unix);
+    const age = Number.isFinite(createdUnix) && createdUnix > 1_000_000_000
+      ? formatRelativeAgeFromMs(createdUnix * 1000)
+      : '';
 
     results.push({
       provider: 'Torrents.csv',
       id: String(item.id || ''),
       title,
       size: sizeStr,
+      ...(age ? { age } : {}),
       seeds,
       peers,
       infoHash,
@@ -882,24 +1133,31 @@ export async function searchFederated(
   const resultsNested = await Promise.all(tasks);
   const rawResults = resultsNested.flat();
 
-  // Deduplicate across indexers using both infoHash and normalized title + size
+  // Deduplicate across indexers into a single canonical object per infoHash/titleKey
+  // so multi-source consensus (providers[]) and cross-provider safety aliases stay intact.
   const seenByHash = new Map();
   const seenByTitle = new Map();
+  const canonicalItems = [];
   const tokens = extractQueryTokens(lowerQuery);
 
-  for (const item of rawResults) {
-    if (!item || typeof item.title !== 'string') continue;
-    const title = item.title.trim();
+  for (const rawItem of rawResults) {
+    if (!rawItem || typeof rawItem.title !== 'string') continue;
+    const title = rawItem.title.trim();
     const lowerTitle = title.toLowerCase();
 
     // Skip empty placeholder rows or broken scrapes
     if (!title || lowerTitle === 'no results returned' || lowerTitle === 'no results found') continue;
     if (title.length < 3 || (title.startsWith('(') && title.endsWith(')'))) continue;
     if (tokens.length > 0 && !tokens.some((tok) => lowerTitle.includes(tok))) continue;
-    if (item.id === '0' && (item.size === '0 B' || !item.size)) continue;
+    if (rawItem.id === '0' && (rawItem.size === '0 B' || !rawItem.size)) continue;
 
-    const infoHash = (item.infoHash || extractInfoHash(item.magnet) || '').toLowerCase();
-    item.infoHash = infoHash;
+    const infoHash = (rawItem.infoHash || extractInfoHash(rawItem.magnet) || '').toLowerCase();
+    const item = {
+      ...rawItem,
+      title,
+      infoHash,
+      magnet: rawItem.magnet ? sanitizeMagnetUri(rawItem.magnet, infoHash, title) : (infoHash ? formatMagnetUri(infoHash, title) : ''),
+    };
     const normTitle = normalizeTitleForDedup(title);
     const sizeBytes = parseSizeToBytes(item.size);
     const sizeMb = Math.round(sizeBytes / (1024 * 1024));
@@ -913,23 +1171,41 @@ export async function searchFederated(
     }
 
     if (existing) {
-      if ((item.seeds || 0) > (existing.seeds || 0)) {
-        if (!item.magnet && existing.magnet) item.magnet = existing.magnet;
-        if (!item.infoHash && existing.infoHash) item.infoHash = existing.infoHash;
-        if (infoHash) seenByHash.set(infoHash, item);
-        if (titleKey) seenByTitle.set(titleKey, item);
-      } else {
-        if (!existing.magnet && item.magnet) existing.magnet = item.magnet;
-        if (!existing.infoHash && item.infoHash) existing.infoHash = item.infoHash;
+      if (item.provider && !existing.providers.includes(item.provider)) {
+        existing.providers.push(item.provider);
+        existing.sourceCount = existing.providers.length;
       }
+      if (!existing._aliasTitles.includes(title)) {
+        existing._aliasTitles.push(title);
+      }
+      if ((item.seeds || 0) > (existing.seeds || 0)) {
+        existing.seeds = item.seeds;
+        existing.peers = item.peers;
+        existing.provider = item.provider || existing.provider;
+        if (item.title) existing.title = item.title;
+        if (item.size) existing.size = item.size;
+      }
+      if (!existing.magnet && item.magnet) existing.magnet = item.magnet;
+      if (!existing.infoHash && infoHash) existing.infoHash = infoHash;
+      if (!existing.age && item.age) existing.age = item.age;
+      if (!existing.desc && item.desc) existing.desc = item.desc;
+      if (infoHash) seenByHash.set(infoHash, existing);
+      if (titleKey) seenByTitle.set(titleKey, existing);
       continue;
     }
 
-    if (infoHash) seenByHash.set(infoHash, item);
-    if (titleKey) seenByTitle.set(titleKey, item);
+    const canonical = {
+      ...item,
+      providers: item.provider ? [item.provider] : [],
+      sourceCount: item.provider ? 1 : 0,
+      _aliasTitles: [title],
+    };
+    canonicalItems.push(canonical);
+    if (infoHash) seenByHash.set(infoHash, canonical);
+    if (titleKey) seenByTitle.set(titleKey, canonical);
   }
 
-  const deduped = Array.from(new Set([...seenByHash.values(), ...seenByTitle.values()]));
+  const deduped = canonicalItems.map((entry) => classifySearchResultHealth(entry, null, { query: cleanQuery }));
 
   // Drop loose single-token OR matches from broad indexers when multi-token hits exist
   let candidates = deduped;
@@ -1553,6 +1829,132 @@ async function lookupImdbSpotlightCard(candidate, catKey, signal) {
   }
   imdbCardCache.set(cacheKey, { timestampMs: now, card });
   return card ? { ...card } : null;
+}
+
+const DIRECT_TORRENT_QUERY_RE = /(?:^|[^a-z0-9])(2160p|1080[pi]|720p|480p|4k|uhd|hdr\d*|bluray|blu-ray|bdrip|brrip|web-dl|webrip|remux|x264|x265|hevc|h264|h265|av1|atmos|dts|aac|camrip|hdcam|hdts|telesync|repack|proper|s\d{1,2}e\d{1,2}|ubuntu|debian|fedora|kali|linux|windows|macos|fitgirl|dodi|codex|skidrow|keygen|crack|magnet)(?:$|[^a-z0-9])|\.(?:mkv|mp4|avi|iso|zip|rar|dmg|exe|apk|flac|mp3)\b/i;
+
+const TITLE_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const TITLE_SEARCH_CACHE_MAX = 100;
+const titleSearchCache = new Map();
+
+export function isDirectTorrentQuery(query) {
+  if (!query || typeof query !== 'string') return false;
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+  if (/^(?:magnet:\?|[a-f0-9]{40})$/i.test(trimmed)) return true;
+  return DIRECT_TORRENT_QUERY_RE.test(trimmed);
+}
+
+/**
+ * Parses IMDb suggestion API results into clean movie/series poster cards for a search query.
+ * @param {object} data
+ * @param {string} query
+ * @param {{ limit?: number, currentYear?: number }} [opts]
+ * @returns {Array<object>}
+ */
+export function parseImdbTitleSearch(data, query = '', { limit = 12, currentYear = new Date().getFullYear() } = {}) {
+  const hits = Array.isArray(data?.d) ? data.d : [];
+  if (hits.length === 0) return [];
+
+  const lowerQuery = String(query || '').trim().toLowerCase();
+  const queryTokens = extractQueryTokens(lowerQuery).filter((t) => !/^(19\d\d|20\d\d)$/.test(t));
+  const blockedTypes = /videoGame|musicVideo|podcast|short|tvEpisode|^video$/i;
+  const seen = new Set();
+  const rawCards = [];
+
+  for (const h of hits) {
+    if (!h || typeof h.id !== 'string' || !h.id.startsWith('tt')) continue;
+    if (!h.l || typeof h.l !== 'string' || !h.i?.imageUrl) continue;
+    const rawType = String(h.qid || h.q || '').trim();
+    if (blockedTypes.test(rawType)) continue;
+    if (NSFW_SPOTLIGHT_RE.test(h.l)) continue;
+
+    const yearNum = Number(h.y);
+    const hasYear = Number.isFinite(yearNum) && yearNum > 1900;
+    if (hasYear && yearNum > currentYear + 1) continue;
+
+    const title = h.l.replace(/\s+/g, ' ').trim();
+    const key = `${title.toLowerCase()}|${hasYear ? yearNum : ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const isSeries = /tv|mini/i.test(rawType);
+    const cleanSearchBase = title.replace(/[:]/g, '').replace(/\s+/g, ' ').trim();
+    const rawPoster = String(h.i.imageUrl);
+    const poster = rawPoster.replace(/\._V1_.*\.(jpg|jpeg|png|webp)$/i, '._V1_UX320_.jpg');
+    const year = hasYear ? String(yearNum) : '';
+
+    rawCards.push({
+      id: h.id,
+      title,
+      year,
+      kind: isSeries ? 'Series' : 'Movie',
+      cast: typeof h.s === 'string' ? h.s.trim() : '',
+      poster,
+      searchQuery: !isSeries && year ? `${cleanSearchBase} ${year}` : cleanSearchBase,
+      _isFuture: hasYear && yearNum > currentYear,
+    });
+  }
+
+  // Drop unrelated noise suggestions (e.g. "The Suitor" for "frieren") when matching hits exist.
+  let filtered = rawCards;
+  if (queryTokens.length > 0) {
+    const matched = rawCards.filter((card) => {
+      const hay = card.title.toLowerCase();
+      return queryTokens.some((tok) => hay.includes(tok));
+    });
+    if (matched.length > 0) {
+      filtered = matched;
+    }
+  }
+
+  // Keep IMDb's popularity ordering, placing already-released titles ahead of future releases.
+  const released = filtered.filter((c) => !c._isFuture);
+  const upcoming = filtered.filter((c) => c._isFuture);
+  return [...released, ...upcoming]
+    .slice(0, limit)
+    .map(({ _isFuture, ...card }) => card);
+}
+
+export async function searchTitleCatalog(query, { limit = 12, signal } = {}) {
+  if (!query || typeof query !== 'string') return [];
+  const trimmed = query.trim();
+  if (trimmed.length < 2 || isDirectTorrentQuery(trimmed)) return [];
+
+  const slug = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 48);
+  if (!slug) return [];
+
+  const now = Date.now();
+  const cached = titleSearchCache.get(slug);
+  if (cached && now - cached.timestampMs < TITLE_SEARCH_CACHE_TTL_MS) {
+    return cached.cards.slice(0, limit).map((c) => ({ ...c }));
+  }
+
+  const bucket = /^[a-z0-9]/.test(slug) ? slug[0] : 'x';
+  const fetchSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(3000)])
+    : AbortSignal.timeout(3000);
+
+  const res = await fetch(`https://v3.sg.media-imdb.com/suggestion/${bucket}/${encodeURIComponent(slug)}.json`, {
+    signal: fetchSignal,
+    headers: { ...THERARBG_HEADERS, Accept: 'application/json' },
+  });
+  if (!res.ok) return [];
+
+  const cards = parseImdbTitleSearch(await res.json(), trimmed, { limit });
+  if (titleSearchCache.size >= TITLE_SEARCH_CACHE_MAX) {
+    const oldest = titleSearchCache.keys().next().value;
+    if (oldest) titleSearchCache.delete(oldest);
+  }
+  titleSearchCache.set(slug, { timestampMs: now, cards });
+  if (cards.length > 0) {
+    void warmPosterUrls(cards);
+  }
+  return cards.map((c) => ({ ...c }));
 }
 
 async function fetchAniListSpotlight(winKey, signal) {

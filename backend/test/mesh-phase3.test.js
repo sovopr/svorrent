@@ -240,3 +240,72 @@ test('Phase 3: Real hardware/software HLS VOD transcode + VLC proxy playlist/seg
     fs.rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('Remote download endpoint queues valid magnets from paired peers and rejects invalid input', async () => {
+  const dirA = makeTempDir('svorrent-remdl-a-');
+  const dirB = makeTempDir('svorrent-remdl-b-');
+  const dlA = path.join(dirA, 'dl');
+  const dlB = path.join(dirB, 'dl');
+  fs.mkdirSync(dlA, { recursive: true });
+  fs.mkdirSync(dlB, { recursive: true });
+
+  const queued = [];
+  const managerA = new MeshManager({
+    dataDir: dirA,
+    downloadDir: dlA,
+    getFolderScanner: () => new FolderScanner(dlA, () => ({ torrents: [] }), () => ({})),
+    getActiveTorrents: () => [],
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+    onRemoteDownload: async ({ callerDeviceId, magnet, title }) => {
+      queued.push({ callerDeviceId, magnet, title });
+      return { queued: true, infoHash: '0123456789abcdef0123456789abcdef01234567', name: title || 'Queued' };
+    },
+  });
+  const managerB = new MeshManager({
+    dataDir: dirB,
+    downloadDir: dlB,
+    getFolderScanner: () => new FolderScanner(dlB, () => ({ torrents: [] }), () => ({})),
+    getActiveTorrents: () => [],
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+  });
+
+  try {
+    const portA = await managerA.start();
+    await managerB.start();
+    const pairSession = managerA.identityStore.createPairingSession(portA, { extraAddresses: [`127.0.0.1:${portA}`] });
+    await managerB.pairWithCode(pairSession.code);
+
+    const sampleMagnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample+Movie';
+    const okRes = await managerB.meshClient.requestPeer(managerA.identityStore.state.deviceId, {
+      method: 'POST',
+      path: '/mesh/remote/download',
+      body: { magnet: sampleMagnet, title: 'Sample Movie' },
+      timeoutMs: 8000,
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = JSON.parse(okRes.body.toString('utf8'));
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.queued, true);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].magnet, sampleMagnet);
+    assert.equal(queued[0].callerDeviceId, managerB.identityStore.state.deviceId);
+
+    const badRes = await managerB.meshClient.requestPeer(managerA.identityStore.state.deviceId, {
+      method: 'POST',
+      path: '/mesh/remote/download',
+      body: { magnet: 'https://example.com/not-a-magnet' },
+      timeoutMs: 8000,
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(queued.length, 1);
+  } finally {
+    await managerA.stop();
+    await managerB.stop();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});

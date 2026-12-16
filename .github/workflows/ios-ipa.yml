@@ -1,0 +1,56 @@
+name: Continuous iOS main IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - 'scripts/build-ipa.sh'
+      - '.github/workflows/ios-ipa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-ipa:
+    name: Build & Publish Rolling iOS IPA
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Run iOS XCTest Unit Suite
+        run: |
+          DEST=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([A-F0-9-]+)\).*/id=\1/')
+          xcodebuild test \
+            -project ios/Svorrent.xcodeproj \
+            -scheme Svorrent \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,$DEST" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Unsigned Sideloadable IPA
+        run: bash scripts/build-ipa.sh
+
+      - name: Publish Rolling iOS IPA Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA_SHORT="${GITHUB_SHA::7}"
+          NOTES="Unsigned iOS IPA built from main (${SHA_SHORT}). Ready for SideStore, AltStore, Sideloadly, or TrollStore."
+          if gh release view ios-main >/dev/null 2>&1; then
+            gh release upload ios-main dist-ios/Svorrent.ipa --clobber
+            gh release edit ios-main --notes "$NOTES"
+          else
+            gh release create ios-main dist-ios/Svorrent.ipa \
+              --title "Svorrent iOS (Rolling main)" \
+              --notes "$NOTES" \
+              --prerelease
+          fi

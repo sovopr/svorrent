@@ -975,6 +975,20 @@ object MeshManager {
             return json(200, JSONObject().put("ok", true).put("launched", true))
         }
 
+        if (method == "POST" && pathname == "/mesh/remote/download") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val magnet = req.optString("magnet", "").trim()
+            if (!magnet.startsWith("magnet:?", ignoreCase = true) || magnet.length > 8192) {
+                return json(400, JSONObject().put("error", "Valid magnet URI is required"))
+            }
+            val added = SvorrentEngine.addMagnet(magnet)
+            return if (added.isSuccess) {
+                json(200, JSONObject().put("ok", true).put("queued", true))
+            } else {
+                json(500, JSONObject().put("error", added.exceptionOrNull()?.message ?: "Failed to queue magnet"))
+            }
+        }
+
         // Virtual range read (used when serving over E2EE Relay!)
         val mediaMatch = Regex("^/mesh/media/([a-zA-Z0-9_-]{8,64})$").matchEntire(pathname)
         if ((method == "GET" || method == "HEAD") && mediaMatch != null) {

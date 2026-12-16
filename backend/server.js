@@ -249,6 +249,10 @@ const meshManager = new MeshManager({
   onTransferCompleted: () => {
     try { folderScanner.invalidateCache(); } catch {}
   },
+  onRemoteDownload: async ({ magnet }) => {
+    const torrent = await getOrAddTorrent(magnet, { path: DOWNLOAD_DIR });
+    return { queued: true, infoHash: torrent.infoHash, name: torrent.name || 'Starting download...' };
+  },
 });
 
 // ---------------------------------------------------------------------------

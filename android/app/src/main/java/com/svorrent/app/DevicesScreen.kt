@@ -1,9 +1,14 @@
 package com.svorrent.app
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +27,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Refresh
@@ -42,11 +48,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val MeshBgDark = Color(0xFF121314)
@@ -63,6 +71,7 @@ private fun formatMeshPlatform(platform: String): String = when (platform.lowerc
     "macos" -> "macOS"
     "windows" -> "Windows"
     "android" -> "Android"
+    "ios" -> "iOS"
     "linux" -> "Linux"
     else -> "Device"
 }
@@ -70,9 +79,12 @@ private fun formatMeshPlatform(platform: String): String = when (platform.lowerc
 private fun formatMeshTransport(transport: String, online: Boolean): String {
     if (!online || transport == "offline") return "Offline"
     return when (transport) {
+        "awdl" -> "Nearby · AirDrop P2P"
         "lan" -> "Nearby · Wi-Fi"
         "hotspot" -> "Nearby · Hotspot"
         "usb" -> "Nearby · USB"
+        "p2p" -> "Online · Direct P2P"
+        "cloud" -> "Online · Cloud E2EE"
         "wan" -> "Online · Direct"
         "relay" -> "Online · Relay"
         else -> "Online"
@@ -97,13 +109,49 @@ fun DevicesScreen(
 
     var selectedDeviceId by remember { mutableStateOf("all") }
     var selectedQuality by remember { mutableStateOf("auto") }
+    var forceLocalServer by remember { mutableStateOf(false) }
     var busyKey by remember { mutableStateOf<String?>(null) }
 
     var showLinkDialog by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
     var linkTab by remember { mutableStateOf("show") }
     var pairSession by remember { mutableStateOf<PairingSessionUi?>(null) }
     var pairCodeInput by remember { mutableStateOf("") }
     var pairingBusy by remember { mutableStateOf(false) }
+    var scannerError by remember { mutableStateOf<String?>(null) }
+    var scannerLinkedName by remember { mutableStateOf<String?>(null) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            scannerError = null
+            scannerLinkedName = null
+            showLinkDialog = false
+            showQrScanner = true
+        } else {
+            Toast.makeText(
+                context,
+                "Camera permission denied — you can still paste the pairing code manually",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun openCameraQrScanner() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            scannerError = null
+            scannerLinkedName = null
+            showLinkDialog = false
+            showQrScanner = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     var showSettingsDialog by remember { mutableStateOf(false) }
     var castTargetItem by remember { mutableStateOf<Pair<String, MeshMediaItem>?>(null) }
@@ -119,13 +167,18 @@ fun DevicesScreen(
         targets.flatMap { peer -> peer.items.map { item -> peer to item } }
     }
 
-    LazyColumn(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MeshBgDark),
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .background(MeshBgDark)
     ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MeshBgDark),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
         // Header & Actions
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -141,13 +194,20 @@ fun DevicesScreen(
                     fontSize = 12.sp
                 )
                 Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     MeshActionButton(
-                        label = "Link device",
+                        label = "Scan QR",
                         primary = true,
-                        icon = { Icon(Icons.Outlined.QrCode2, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
+                        icon = { Icon(Icons.Outlined.PhotoCamera, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
+                        onClick = { openCameraQrScanner() }
+                    )
+                    MeshActionButton(
+                        label = "My QR / Code",
+                        primary = false,
+                        icon = { Icon(Icons.Outlined.QrCode2, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
                         onClick = {
                             pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
                             linkTab = "show"
@@ -156,13 +216,13 @@ fun DevicesScreen(
                         }
                     )
                     MeshActionButton(
-                        label = "Remote & key",
+                        label = "Remote",
                         primary = false,
                         icon = { Icon(Icons.Outlined.Settings, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
                         onClick = { showSettingsDialog = true }
                     )
                     MeshActionButton(
-                        label = if (state.isSyncing) "Scanning…" else "Scan",
+                        label = if (state.isSyncing) "Syncing…" else "Sync",
                         primary = false,
                         icon = { Icon(Icons.Outlined.Refresh, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
                         onClick = {
@@ -188,6 +248,7 @@ fun DevicesScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -195,23 +256,32 @@ fun DevicesScreen(
                     Text(
                         text = state.local.deviceName,
                         color = MeshTextPrimary,
-                        fontSize = 13.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     MeshChip("${state.local.localItems.size} local")
-                    if (state.local.meshPort > 0) {
-                        MeshChip("Port ${state.local.meshPort}")
-                    }
                 }
-                if (state.local.lanAddresses.isNotEmpty()) {
-                    Text(
-                        text = state.local.lanAddresses.first(),
-                        color = MeshTextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (state.local.lanAddresses.isNotEmpty()) {
+                        MeshChip(state.local.lanAddresses.first())
+                    } else {
+                        MeshChip("Mobile data")
+                    }
+                    if (state.local.cloudRelayConnected) {
+                        MeshChip("Cloud E2EE ready")
+                    } else if (state.local.publicUdpAddress.isNotBlank()) {
+                        MeshChip("P2P ready")
+                    }
+                    if (state.local.relayUrl.isNotBlank()) {
+                        MeshChip(if (state.local.relayConnected) "Relay connected" else "Relay configured")
+                    }
                 }
             }
         }
@@ -238,13 +308,34 @@ fun DevicesScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Outlined.QrCode2, null, tint = MeshTextMuted, modifier = Modifier.size(26.dp))
+                    Icon(Icons.Outlined.PhotoCamera, null, tint = MeshTextMuted, modifier = Modifier.size(26.dp))
                     Text("No paired devices yet", color = MeshTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        text = "Scan the QR code from Svorrent on your Mac or Windows PC (using your camera or by pasting the SV1- code) to link your devices.",
+                        text = "Tap Scan QR to point your camera at Svorrent on your Mac or Windows PC, or enter a pairing code manually.",
                         color = MeshTextSecondary,
-                        fontSize = 12.sp
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center
                     )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MeshActionButton(
+                            label = "Scan QR code",
+                            primary = true,
+                            icon = { Icon(Icons.Outlined.PhotoCamera, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
+                            onClick = { openCameraQrScanner() }
+                        )
+                        MeshActionButton(
+                            label = "Enter code",
+                            primary = false,
+                            icon = { Icon(Icons.Outlined.QrCode2, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
+                            onClick = {
+                                pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
+                                linkTab = "enter"
+                                pairCodeInput = ""
+                                showLinkDialog = true
+                            }
+                        )
+                    }
                 }
             }
         } else {
@@ -351,8 +442,13 @@ fun DevicesScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(s.title, color = MeshTextPrimary, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val streamMetric = if (s.mode == "direct-lan" && s.bufferAheadBytes == 0L) {
+                            "Direct zero-copy"
+                        } else {
+                            "${Formatters.formatBytes(s.bufferAheadBytes)} buffered"
+                        }
                         Text(
-                            text = "${s.deviceName} · ${s.transport.uppercase()} · ${s.preset} · ${Formatters.formatBytes(s.bufferAheadBytes)} buffered",
+                            text = "${s.deviceName} · ${s.transport.uppercase()} · ${s.preset} · $streamMetric",
                             color = MeshTextMuted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
@@ -437,17 +533,44 @@ fun DevicesScreen(
         if (peers.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Available media (${mediaRows.size})",
-                        color = MeshTextPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Available media (${mediaRows.size})",
+                            color = MeshTextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(if (forceLocalServer) MeshSurface2 else MeshSurface)
+                                .border(1.dp, if (forceLocalServer) MeshBorderStrong else MeshBorder, RoundedCornerShape(4.dp))
+                                .clickable {
+                                    forceLocalServer = !forceLocalServer
+                                    Toast.makeText(
+                                        context,
+                                        if (forceLocalServer) "Force local ON · Local Wi-Fi / Hotspot only" else "Force local OFF · Automatic nearby or remote",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                if (forceLocalServer) "Force local: On" else "Force local",
+                                color = if (forceLocalServer) MeshTextPrimary else MeshTextSecondary,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        for ((id, label) in listOf("auto" to "Auto", "original" to "Original", "1080p" to "1080p", "720p" to "720p", "480p" to "480p")) {
+                        for ((id, label) in listOf("auto" to "Auto (Native nearby)", "original" to "Original (Native)", "1080p" to "1080p", "720p" to "720p", "480p" to "480p")) {
                             val active = selectedQuality == id
                             Box(
                                 modifier = Modifier
@@ -527,9 +650,9 @@ fun DevicesScreen(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             MeshActionButton(
-                                label = if (isBuffering) "Buffering…" else "Stream",
+                                label = if (isBuffering) (if (forceLocalServer) "Connecting…" else "Buffering…") else (if (forceLocalServer) "Stream local" else "Stream"),
                                 primary = true,
-                                enabled = peer.online && !isBuffering,
+                                enabled = (peer.online || forceLocalServer) && !isBuffering,
                                 icon = { Icon(Icons.Outlined.PlayArrow, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
                                 onClick = {
                                     busyKey = streamKey
@@ -539,8 +662,12 @@ fun DevicesScreen(
                                                 targetDeviceId = peer.deviceId,
                                                 itemId = item.itemId,
                                                 quality = selectedQuality,
-                                                startTimeSec = item.resumePositionSec
+                                                startTimeSec = item.resumePositionSec,
+                                                forceLocal = forceLocalServer
                                             )
+                                            val trLabel = formatMeshTransport(stream.transport, online = true)
+                                            val qLabel = if (stream.preset == "original") "Original (Native)" else stream.preset
+                                            Toast.makeText(context, "$trLabel · $qLabel", Toast.LENGTH_SHORT).show()
                                             onOpenStreamUrl(stream.localUrl, stream.title, stream.subtitlePath, item.resumePositionSec)
                                         } catch (t: Throwable) {
                                             Toast.makeText(context, t.message ?: "Stream failed", Toast.LENGTH_LONG).show()
@@ -577,6 +704,52 @@ fun DevicesScreen(
         }
     }
 
+        if (showQrScanner) {
+            QrScannerDialog(
+                isLinking = pairingBusy,
+                linkedDeviceName = scannerLinkedName,
+                errorMessage = scannerError,
+                onClearError = { scannerError = null },
+                onQrScanned = { rawQr ->
+                    if (!pairingBusy) {
+                        scannerError = null
+                        scannerLinkedName = null
+                        pairingBusy = true
+                        scope.launch {
+                            try {
+                                val paired = MeshManager.pairWithCode(rawQr)
+                                scannerLinkedName = paired.deviceName
+                                Toast.makeText(context, "Linked ${paired.deviceName}", Toast.LENGTH_SHORT).show()
+                                delay(650L)
+                                showQrScanner = false
+                                scannerLinkedName = null
+                            } catch (t: Throwable) {
+                                scannerLinkedName = null
+                                scannerError = t.message ?: "Pairing failed"
+                            } finally {
+                                pairingBusy = false
+                            }
+                        }
+                    }
+                },
+                onSwitchToManual = {
+                    scannerError = null
+                    scannerLinkedName = null
+                    showQrScanner = false
+                    pairSession = runCatching { MeshManager.createPairingSession() }.getOrNull()
+                    linkTab = "enter"
+                    pairCodeInput = ""
+                    showLinkDialog = true
+                },
+                onDismiss = {
+                    scannerError = null
+                    scannerLinkedName = null
+                    showQrScanner = false
+                }
+            )
+        }
+    }
+
     if (showLinkDialog) {
         LinkDeviceDialog(
             linkTab = linkTab,
@@ -585,6 +758,7 @@ fun DevicesScreen(
             pairCodeInput = pairCodeInput,
             onCodeChange = { pairCodeInput = it },
             pairingBusy = pairingBusy,
+            onOpenCamera = { openCameraQrScanner() },
             onCopyCode = { code ->
                 copyToClipboard(context, "Pairing code", code)
             },
@@ -712,7 +886,9 @@ private fun MeshActionButton(
             text = label,
             color = if (!enabled) MeshTextMuted else if (primary) Color.White else MeshTextPrimary,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -725,6 +901,7 @@ private fun LinkDeviceDialog(
     pairCodeInput: String,
     onCodeChange: (String) -> Unit,
     pairingBusy: Boolean,
+    onOpenCamera: () -> Unit,
     onCopyCode: (String) -> Unit,
     onConnect: () -> Unit,
     onDismiss: () -> Unit
@@ -754,7 +931,16 @@ private fun LinkDeviceDialog(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                MeshActionButton(
+                    label = "Scan QR",
+                    primary = false,
+                    icon = { Icon(Icons.Outlined.PhotoCamera, null, tint = MeshTextPrimary, modifier = Modifier.size(14.dp)) },
+                    onClick = onOpenCamera
+                )
                 MeshActionButton("Show QR & code", primary = linkTab == "show", onClick = { onTabChange("show") })
                 MeshActionButton("Enter code", primary = linkTab == "enter", onClick = { onTabChange("enter") })
             }

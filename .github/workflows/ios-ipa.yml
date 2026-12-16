@@ -1,0 +1,192 @@
+name: Continuous iOS main IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - 'scripts/build-ipa.sh'
+      - '.github/workflows/ios-ipa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-main-ipa
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build & Publish Rolling iOS IPA
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Run iOS XCTest Unit Suite
+        run: |
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([A-F0-9-]+)\).*/\1/')
+          if [ -n "$SIM_ID" ]; then
+            xcodebuild test \
+              -project ios/Svorrent.xcodeproj \
+              -scheme Svorrent \
+              -sdk iphonesimulator \
+              -destination "platform=iOS Simulator,id=$SIM_ID" \
+              -derivedDataPath dist-ios/TestDerivedData \
+              CODE_SIGNING_ALLOWED=NO
+          else
+            xcodebuild build-for-testing \
+              -project ios/Svorrent.xcodeproj \
+              -scheme Svorrent \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath dist-ios/TestDerivedData \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" AD_HOC_CODE_SIGNING_ALLOWED=NO
+          fi
+
+      - name: Build Unsigned Sideloadable IPA
+        env:
+          SVORRENT_GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          APP_VER="$(node -p "require('./backend/package.json').version")"
+          COMMIT_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SVORRENT_VERSION="$APP_VER"
+          export SVORRENT_GIT_SHA="${GITHUB_SHA:0:7}"
+          export SVORRENT_VERSION_CODE="$(( COMMIT_EPOCH - 1700000000 ))"
+          bash scripts/build-ipa.sh
+
+      - name: Publish Rolling iOS IPA Release & AltSource Manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          APP_VER="$(node -p "require('./backend/package.json').version")"
+          COMMIT_EPOCH="$(git show -s --format=%ct HEAD)"
+          BUILD_NUM="$(( COMMIT_EPOCH - 1700000000 ))"
+          COMMIT_MSG="$(git log -1 --pretty=%s HEAD)"
+          UPDATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          DATE_DAY="$(date -u +%Y-%m-%d)"
+          IPA_SIZE="$(stat -f%z dist-ios/Svorrent.ipa)"
+          IPA_SHA256="$(shasum -a 256 dist-ios/Svorrent.ipa | awk '{print $1}')"
+
+          COMMIT_SHA="$COMMIT_SHA" \
+          SHORT_SHA="$SHORT_SHA" \
+          APP_VER="$APP_VER" \
+          BUILD_NUM="$BUILD_NUM" \
+          COMMIT_MSG="$COMMIT_MSG" \
+          UPDATED_AT="$UPDATED_AT" \
+          DATE_DAY="$DATE_DAY" \
+          IPA_SIZE="$IPA_SIZE" \
+          IPA_SHA256="$IPA_SHA256" \
+          node -e '
+            const fs = require("node:fs");
+            const ipaUrl = "https://github.com/sovopr/svorrent/releases/download/ios-main/Svorrent.ipa";
+            const sourceUrl = "https://github.com/sovopr/svorrent/releases/download/ios-main/altstore-source.json";
+            const iconUrl = "https://raw.githubusercontent.com/sovopr/svorrent/main/ios/Svorrent/Assets.xcassets/AppIcon.appiconset/AppIcon.png";
+            const buildNum = Number(process.env.BUILD_NUM);
+            const ipaSize = Number(process.env.IPA_SIZE);
+            const ver = process.env.APP_VER;
+            const shortSha = process.env.SHORT_SHA;
+            const msg = process.env.COMMIT_MSG;
+
+            const manifest = {
+              version: ver,
+              sha: process.env.COMMIT_SHA,
+              shortSha,
+              buildNumber: buildNum,
+              versionCode: buildNum,
+              message: msg,
+              ipaUrl,
+              sourceUrl,
+              size: ipaSize,
+              sha256: process.env.IPA_SHA256,
+              updatedAt: process.env.UPDATED_AT
+            };
+            fs.writeFileSync("dist-ios/ios-main-build.json", JSON.stringify(manifest, null, 2) + "\n");
+
+            const altSource = {
+              name: "Svorrent",
+              identifier: "com.svorrent.source",
+              subtitle: "Cross-platform BitTorrent engine & Watch Anywhere personal media mesh.",
+              description: "Official rolling main builds for Svorrent iOS/iPadOS.",
+              iconURL: iconUrl,
+              website: "https://github.com/sovopr/svorrent",
+              tintColor: "#5B8DEE",
+              featuredApps: ["com.svorrent.ios"],
+              apps: [
+                {
+                  name: "Svorrent",
+                  bundleIdentifier: "com.svorrent.ios",
+                  developerName: "sovopr",
+                  subtitle: "Torrent search, downloads & cross-device Watch Anywhere mesh.",
+                  localizedDescription: "Stream native original/Remux movies from your paired Mac, Windows, Linux, or Android devices into VLC/Infuse over Wi-Fi, Hotspot, P2P UDP, or E2EE Cloud Relay, plus trending Homepage, poster-first Search, and on-device BitTorrent downloads.",
+                  iconURL: iconUrl,
+                  tintColor: "#5B8DEE",
+                  category: "utilities",
+                  version: ver,
+                  versionDate: process.env.DATE_DAY,
+                  versionDescription: `${shortSha}: ${msg}`,
+                  downloadURL: ipaUrl,
+                  size: ipaSize,
+                  versions: [
+                    {
+                      version: ver,
+                      buildVersion: String(buildNum),
+                      date: process.env.UPDATED_AT,
+                      localizedDescription: `${shortSha}: ${msg}`,
+                      downloadURL: ipaUrl,
+                      size: ipaSize,
+                      sha256: process.env.IPA_SHA256,
+                      minOSVersion: "16.0"
+                    }
+                  ],
+                  appPermissions: {
+                    entitlements: [],
+                    privacy: {
+                      NSCameraUsageDescription: "Scan pairing QR codes on your paired devices.",
+                      NSLocalNetworkUsageDescription: "Discover and stream media directly across your local Wi-Fi or Hotspot."
+                    }
+                  }
+                }
+              ],
+              news: []
+            };
+            fs.writeFileSync("dist-ios/altstore-source.json", JSON.stringify(altSource, null, 2) + "\n");
+          '
+
+          NOTES="Automatic unsigned iOS IPA built from main commit ${SHORT_SHA}: ${COMMIT_MSG}. Ready for SideStore, AltStore, Sideloadly, or TrollStore."
+          git tag -f ios-main "$COMMIT_SHA"
+          git push -f origin refs/tags/ios-main
+          if gh release view ios-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload ios-main \
+              dist-ios/Svorrent.ipa \
+              dist-ios/ios-main-build.json \
+              dist-ios/altstore-source.json \
+              --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit ios-main \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --title "iOS Rolling Main Build (${SHORT_SHA})" \
+              --notes "$NOTES"
+          else
+            gh release create ios-main \
+              dist-ios/Svorrent.ipa \
+              dist-ios/ios-main-build.json \
+              dist-ios/altstore-source.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --verify-tag \
+              --title "iOS Rolling Main Build (${SHORT_SHA})" \
+              --notes "$NOTES"
+          fi

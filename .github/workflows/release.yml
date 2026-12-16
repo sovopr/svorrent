@@ -175,10 +175,26 @@ jobs:
           path: android/Svorrent.apk
           if-no-files-found: error
 
+  ios:
+    name: Build unsigned iOS IPA
+    runs-on: macos-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Build Unsigned Sideloadable IPA
+        run: bash scripts/build-ipa.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-ipa
+          path: dist-ios/Svorrent.ipa
+          if-no-files-found: error
+
   publish:
     name: Publish verified unsigned packages
     runs-on: ubuntu-latest
-    needs: [verify, macos, windows, android]
+    needs: [verify, macos, windows, android, ios]
     permissions:
       contents: write
     steps:
@@ -194,14 +210,18 @@ jobs:
         with:
           name: android-apk
           path: release
+      - uses: actions/download-artifact@v8
+        with:
+          name: ios-ipa
+          path: release
       - name: Check package set and create checksums
         working-directory: release
         run: |
           set -euo pipefail
-          for asset in Svorrent.dmg Svorrent-Setup.exe Svorrent-Windows-x64-Portable.zip Svorrent.apk; do
+          for asset in Svorrent.dmg Svorrent-Setup.exe Svorrent-Windows-x64-Portable.zip Svorrent.apk Svorrent.ipa; do
             test -s "$asset"
           done
-          sha256sum Svorrent.dmg Svorrent-Setup.exe Svorrent-Windows-x64-Portable.zip Svorrent.apk > SHA256SUMS.txt
+          sha256sum Svorrent.dmg Svorrent-Setup.exe Svorrent-Windows-x64-Portable.zip Svorrent.apk Svorrent.ipa > SHA256SUMS.txt
       - name: Publish a new release only
         env:
           GH_TOKEN: ${{ github.token }}
@@ -211,4 +231,4 @@ jobs:
             echo "::error::Release $GITHUB_REF_NAME already exists; refusing to replace published assets"
             exit 1
           fi
-          gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" release/* --verify-tag --title "$GITHUB_REF_NAME" --notes "Verified macOS, Windows, and Android packages for $GITHUB_REF_NAME with SHA-256 checksums."
+          gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" release/* --verify-tag --title "$GITHUB_REF_NAME" --notes "Verified macOS, Windows, Android, and iOS packages for $GITHUB_REF_NAME with SHA-256 checksums."

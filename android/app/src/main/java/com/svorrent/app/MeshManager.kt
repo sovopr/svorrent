@@ -1,6 +1,9 @@
 package com.svorrent.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import kotlinx.coroutines.CoroutineScope
@@ -43,8 +46,11 @@ import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.max
@@ -86,9 +92,12 @@ object MeshManager {
     private var peerServerSocket: ServerSocket? = null
     private var localProxySocket: ServerSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var p2pUdp: MeshP2pUdp? = null
+    private var cloudRelay: MeshCloudRelay? = null
 
     private val peers = ConcurrentHashMap<String, PairedDeviceInfo>()
     private val pairingTokens = ConcurrentHashMap<String, Long>()
+    private val directTokens = ConcurrentHashMap<String, DirectTokenEntry>()
     private val nearbyPeers = ConcurrentHashMap<String, NearbyPeerBeacon>()
     private val activeRoutes = ConcurrentHashMap<String, PeerRoute>()
     private val resumeEntries = ConcurrentHashMap<String, MeshResumeEntry>()
@@ -106,6 +115,11 @@ object MeshManager {
 
     private val VIDEO_EXTENSIONS = setOf(".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts", ".flv", ".wmv", ".m2ts")
     private val SUB_EXTENSIONS = setOf(".srt", ".vtt", ".ass", ".ssa")
+
+    private data class DirectTokenEntry(
+        val itemId: String,
+        val expiresAt: Long
+    )
 
     private data class NearbyPeerBeacon(
         val deviceId: String,
@@ -157,13 +171,17 @@ object MeshManager {
         val plan: MeshStreamPlan,
         val cacheFile: File,
         val subtitlePath: String?,
-        val startTimeSec: Int
+        val startTimeSec: Int,
+        val directExternalUrl: String? = null
     ) {
-        val raf = RandomAccessFile(cacheFile, "rw")
-        val totalChunks: Int = max(1, ceil(item.size.toDouble() / plan.chunkSize.toDouble()).toInt())
+        val raf: RandomAccessFile? = if (directExternalUrl == null) RandomAccessFile(cacheFile, "rw") else null
+        val totalChunks: Int = if (directExternalUrl != null) 1 else max(1, ceil(item.size.toDouble() / plan.chunkSize.toDouble()).toInt())
         val chunkState = IntArray(totalChunks) // 0=missing, 1=fetching, 2=ready
         val chunkLocks = ConcurrentHashMap<Int, Any>()
         val hlsCache = ConcurrentHashMap<Int, ByteArray>()
+        val hlsInFlight = ConcurrentHashMap.newKeySet<Int>()
+        @Volatile var lastHlsSegIdx: Int = 0
+        val activeReadAheadWorkers = AtomicInteger(0)
         @Volatile var hlsPlaylistRaw: String? = null
         @Volatile var activeTransport: String = plan.transport
         @Volatile var status: String = "buffering"
@@ -179,6 +197,16 @@ object MeshManager {
         }
 
         fun bufferAheadBytes(): Long {
+            if (plan.mode == "hls-transcode") {
+                var ahead = 0L
+                var i = lastHlsSegIdx
+                while (true) {
+                    val seg = hlsCache[i] ?: break
+                    ahead += seg.size.toLong()
+                    i += 1
+                }
+                return ahead
+            }
             var ahead = 0L
             for (i in readCursorChunk until totalChunks) {
                 if (chunkState[i] == 2) {
@@ -194,8 +222,10 @@ object MeshManager {
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             status = "closed"
-            runCatching { raf.close() }
-            runCatching { if (cacheFile.exists()) cacheFile.delete() }
+            runCatching { raf?.close() }
+            if (directExternalUrl == null) {
+                runCatching { if (cacheFile.exists()) cacheFile.delete() }
+            }
             subtitlePath?.let { p -> runCatching { File(p).delete() } }
             hlsCache.clear()
         }
@@ -219,7 +249,29 @@ object MeshManager {
 
         loadIdentityAndPeers()
         loadResumeEntries()
+        p2pUdp = MeshP2pUdp(
+            getLocalDeviceId = { deviceId },
+            getLocalMeshSecret = { meshSecret },
+            getPeerSecrets = { peers.values.map { it.meshSecret } },
+            onVirtualRequest = { m, p, h, b, ip ->
+                val resp = handleVirtualMeshRequest(m, p, h, b, ip)
+                RudpVirtualResponse(resp.status, resp.headers, resp.body)
+            },
+            preferredPort = PREFERRED_MESH_PORT + 4
+        )
+        cloudRelay = MeshCloudRelay(
+            getLocalDeviceId = { deviceId },
+            getLocalMeshSecret = { meshSecret },
+            getPeerSecrets = { peers.values.map { it.meshSecret } },
+            resolvePeerSecret = ::resolvePeerSecret,
+            onVirtualRequest = { m, p, h, b, ip ->
+                val resp = handleVirtualMeshRequest(m, p, h, b, ip)
+                RudpVirtualResponse(resp.status, resp.headers, resp.body)
+            }
+        )
         startPeerHttpServer()
+        scope.launch { runCatching { p2pUdp?.start() } }
+        scope.launch { runCatching { cloudRelay?.start() } }
         startLocalProxyServer()
         startDiscoveryLoop()
         startRelayLoop()
@@ -275,6 +327,7 @@ object MeshManager {
                             meshId = p.optString("meshId", meshId),
                             meshSecret = p.optString("meshSecret", meshSecret).ifEmpty { meshSecret },
                             lanAddresses = lanList,
+                            publicUdpAddress = p.optString("publicUdpAddress", ""),
                             remoteEndpoint = p.optString("remoteEndpoint", ""),
                             relayUrl = p.optString("relayUrl", ""),
                             addedAt = p.optLong("addedAt", 0L),
@@ -316,6 +369,7 @@ object MeshManager {
                         put("meshId", p.meshId)
                         put("meshSecret", p.meshSecret)
                         put("lanAddresses", JSONArray(p.lanAddresses))
+                        put("publicUdpAddress", p.publicUdpAddress)
                         put("remoteEndpoint", p.remoteEndpoint)
                         put("relayUrl", p.relayUrl)
                         put("addedAt", p.addedAt)
@@ -381,23 +435,52 @@ object MeshManager {
 
     fun collectLocalLanAddresses(port: Int = meshPort): List<String> {
         if (port <= 0) return emptyList()
-        val out = LinkedHashSet<String>()
+        val preferred = LinkedHashSet<String>()
+        val secondary = LinkedHashSet<String>()
         runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             while (ifaces.hasMoreElements()) {
                 val nif = ifaces.nextElement()
                 if (!nif.isUp || nif.isLoopback) continue
+                val ifaceName = (nif.name ?: "").lowercase(Locale.US)
+                // Skip cellular carrier CGNAT interfaces (not reachable as LAN peers)
+                if (ifaceName.startsWith("rmnet") || ifaceName.startsWith("ccmni") ||
+                    ifaceName.startsWith("pdp") || ifaceName.startsWith("v4-rmnet")
+                ) {
+                    continue
+                }
+                val isPrimaryLan = ifaceName.startsWith("wlan") || ifaceName.startsWith("ap") ||
+                    ifaceName.startsWith("swlan") || ifaceName.startsWith("rndis") ||
+                    ifaceName.startsWith("usb") || ifaceName.startsWith("eth")
                 val addrs = nif.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress ?: continue
-                        if (!ip.startsWith("169.254.")) out.add("$ip:$port")
+                        if (ip.startsWith("169.254.")) continue
+                        if (isPrimaryLan) preferred.add("$ip:$port") else secondary.add("$ip:$port")
                     }
                 }
             }
         }
-        return out.toList()
+        return (preferred + secondary).toList()
+    }
+
+    private fun findLocalLanNetwork(): Network? {
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return null
+            val all = cm.allNetworks
+            var fallback: Network? = null
+            for (net in all) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return net
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) && fallback == null) fallback = net
+            }
+            return fallback
+        } catch (_: Throwable) {
+            return null
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -615,6 +698,24 @@ object MeshManager {
             // Streaming file range directly from disk avoids allocating full file in RAM
             val qIdx = rawPath.indexOf('?')
             val pathname = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
+            val directMatch = Regex("^/mesh/direct/([a-f0-9]{64})(?:/.*)?$").matchEntire(pathname)
+            if ((method == "GET" || method == "HEAD") && directMatch != null) {
+                val cleanRemote = remoteIp.removePrefix("::ffff:")
+                val isLocalPeer = cleanRemote == "127.0.0.1" || cleanRemote == "::1" ||
+                    cleanRemote.startsWith("fe80:", ignoreCase = true) || MeshProtocol.isPrivateIpv4(cleanRemote)
+                if (!isLocalPeer) {
+                    writeHttpResponse(output, 403, mapOf("Content-Type" to "application/json"), """{"error":"Direct stream restricted to local LAN"}""".toByteArray())
+                    return
+                }
+                val entry = directTokens[directMatch.groupValues[1]]
+                if (entry == null || entry.expiresAt < System.currentTimeMillis()) {
+                    directTokens.remove(directMatch.groupValues[1])
+                    writeHttpResponse(output, 403, mapOf("Content-Type" to "application/json"), """{"error":"Direct stream token expired or invalid"}""".toByteArray())
+                    return
+                }
+                serveDirectMediaFile(output, method, entry.itemId, headers["range"])
+                return
+            }
             val mediaMatch = Regex("^/mesh/media/([a-zA-Z0-9_-]{8,64})$").matchEntire(pathname)
             if ((method == "GET" || method == "HEAD") && mediaMatch != null) {
                 val (authOk, authMsg) = MeshProtocol.verifyAuthHeaders(headers, method, rawPath, ::resolvePeerSecret)
@@ -723,10 +824,13 @@ object MeshManager {
             if (!MeshProtocol.isSafeMeshId(callerId)) {
                 return json(400, JSONObject().put("error", "Invalid caller deviceId"))
             }
+            val isP2pRemote = remoteIp.startsWith("p2p:")
+            val p2pUdpAddr = if (isP2pRemote) remoteIp.substring(4) else ""
+            val cleanRemoteIp = if (isP2pRemote) "" else remoteIp
             val lanList = ArrayList<String>()
             val callerPort = req.optInt("meshPort", 0)
-            if (remoteIp.isNotBlank() && remoteIp != "relay" && callerPort in 1..65535) {
-                lanList.add("$remoteIp:$callerPort")
+            if (cleanRemoteIp.isNotBlank() && cleanRemoteIp != "relay" && cleanRemoteIp != "cloud" && callerPort in 1..65535) {
+                lanList.add("$cleanRemoteIp:$callerPort")
             }
             val reqLans = req.optJSONArray("lanAddresses") ?: JSONArray()
             for (i in 0 until reqLans.length()) {
@@ -741,12 +845,18 @@ object MeshManager {
                 meshId = meshId,
                 meshSecret = meshSecret,
                 lanAddresses = lanList.take(8),
+                publicUdpAddress = p2pUdpAddr.ifBlank { req.optString("publicUdpAddress", "") },
                 remoteEndpoint = req.optString("remoteEndpoint", ""),
                 relayUrl = req.optString("relayUrl", relayUrl),
                 addedAt = System.currentTimeMillis(),
                 lastSeenAt = System.currentTimeMillis(),
                 online = true,
-                transport = if (remoteIp == "relay") "relay" else "lan"
+                transport = when {
+                    remoteIp == "relay" -> "relay"
+                    remoteIp == "cloud" -> "cloud"
+                    isP2pRemote -> "p2p"
+                    else -> "lan"
+                }
             )
             persistIdentityAndPeers()
             publishState()
@@ -758,6 +868,7 @@ object MeshManager {
                 put("meshId", meshId)
                 put("meshPort", meshPort)
                 put("lanAddresses", JSONArray(collectLocalLanAddresses()))
+                put("publicUdpAddress", p2pUdp?.getPublicAddressString() ?: "")
                 put("remoteEndpoint", remoteEndpoint)
                 put("relayUrl", relayUrl)
             }
@@ -769,6 +880,7 @@ object MeshManager {
                     put("deviceName", p.deviceName)
                     put("platform", p.platform)
                     put("lanAddresses", JSONArray(p.lanAddresses))
+                    put("publicUdpAddress", p.publicUdpAddress)
                     put("remoteEndpoint", p.remoteEndpoint)
                     put("relayUrl", p.relayUrl)
                 })
@@ -797,8 +909,62 @@ object MeshManager {
                     put("resumeSync", true)
                     put("hlsTranscode", false)
                     put("remotePlay", true)
+                    put("directToken", true)
                 })
             })
+        }
+
+        if (method == "POST" && pathname == "/mesh/direct/token") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val reqItemId = req.optString("itemId", "").trim()
+            val resolved = resolvedLocalItems[reqItemId] ?: run {
+                buildLocalCatalog()
+                resolvedLocalItems[reqItemId]
+            }
+            if (resolved == null || !resolved.file.exists()) {
+                return json(404, JSONObject().put("error", "Media item not found"))
+            }
+            val now = System.currentTimeMillis()
+            directTokens.entries.removeIf { it.value.expiresAt <= now }
+            if (directTokens.size >= 64) {
+                directTokens.keys.firstOrNull()?.let { directTokens.remove(it) }
+            }
+            val token = MeshProtocol.randomHex(32)
+            val expiresAt = now + 6L * 60L * 60L * 1000L
+            directTokens[token] = DirectTokenEntry(reqItemId, expiresAt)
+            val safeName = resolved.file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "video.mkv" }
+            return json(200, JSONObject().apply {
+                put("ok", true)
+                put("token", token)
+                put("path", "/mesh/direct/$token/$safeName")
+                put("expiresAt", expiresAt)
+            })
+        }
+
+        if (method == "POST" && pathname == "/mesh/p2p/signal") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val callerUdp = MeshProtocol.parseSafeEndpoint(req.optString("publicUdpAddress", ""))?.address ?: ""
+            val udp = p2pUdp
+            if (udp != null) {
+                if (udp.getPublicAddressString().isBlank()) runCatching { udp.refreshStun() }
+                val peerSec = resolvePeerSecret(authResult)
+                if (callerUdp.isNotBlank() && peerSec != null) {
+                    peers[authResult]?.let { existing ->
+                        peers[authResult] = existing.copy(publicUdpAddress = callerUdp)
+                    }
+                    scope.launch {
+                        runCatching {
+                            udp.punchToPeerBlocking(
+                                targetDeviceId = authResult,
+                                secret = peerSec,
+                                directEndpoints = listOf(callerUdp),
+                                timeoutMs = 4500L
+                            )
+                        }
+                    }
+                }
+            }
+            return json(200, JSONObject().put("ok", true).put("publicUdpAddress", udp?.getPublicAddressString() ?: ""))
         }
 
         if (method == "GET" && pathname == "/mesh/catalog") {
@@ -878,6 +1044,20 @@ object MeshManager {
                 }
             }
             return json(200, JSONObject().put("ok", true).put("launched", true))
+        }
+
+        if (method == "POST" && pathname == "/mesh/remote/download") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val magnet = req.optString("magnet", "").trim()
+            if (!magnet.startsWith("magnet:?", ignoreCase = true) || magnet.length > 8192) {
+                return json(400, JSONObject().put("error", "Valid magnet URI is required"))
+            }
+            val added = SvorrentEngine.addMagnet(magnet)
+            return if (added.isSuccess) {
+                json(200, JSONObject().put("ok", true).put("queued", true))
+            } else {
+                json(500, JSONObject().put("error", added.exceptionOrNull()?.message ?: "Failed to queue magnet"))
+            }
         }
 
         // Virtual range read (used when serving over E2EE Relay!)
@@ -974,8 +1154,8 @@ object MeshManager {
                 if (colon > 0) headers[line.substring(0, colon).trim().lowercase(Locale.US)] = line.substring(colon + 1).trim()
             }
 
-            // HLS playlist: /proxy/<sessionId>/hls/index.m3u8
-            val hlsPlMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/hls/index\\.m3u8$").matchEntire(rawPath)
+            // HLS playlist: /proxy/<sessionId>/hls/<name>.m3u8 (including index.m3u8)
+            val hlsPlMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/hls/[^/]+\\.m3u8$").matchEntire(rawPath)
             if (hlsPlMatch != null) {
                 val sess = proxySessions[hlsPlMatch.groupValues[1]]
                 if (sess == null || sess.closed.get()) {
@@ -1004,10 +1184,18 @@ object MeshManager {
                     return
                 }
                 val qs = buildHlsQuery(sess.plan)
+                sess.lastHlsSegIdx = segIdx
+                sess.status = "streaming"
                 val bytes = sess.hlsCache[segIdx] ?: run {
-                    val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/seg/$segIdx.ts$qs", timeoutMs = 30_000)
-                    r.body.also { sess.hlsCache[segIdx] = it }
+                    val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/seg/$segIdx.ts$qs", timeoutMs = 35_000)
+                    r.body.also {
+                        sess.hlsCache[segIdx] = it
+                        if (sess.hlsCache.size > 24) {
+                            sess.hlsCache.keys.filter { k -> k < segIdx - 2 || k > segIdx + 16 }.forEach { k -> sess.hlsCache.remove(k) }
+                        }
+                    }
                 }
+                prefetchHlsSegments(sess, segIdx + 1, 8)
                 recordLocalResume(sess.item.itemId, sess.item.title, segIdx * 4, sess.item.duration, sess.deviceId)
                 writeHttpResponse(output, 200, mapOf("Content-Type" to "video/mp2t", "Content-Length" to bytes.size.toString()), bytes)
                 return
@@ -1100,9 +1288,10 @@ object MeshManager {
                         timeoutMs = 20_000
                     )
                     if (r.status != 206 && r.status != 200) throw IllegalStateException("Range HTTP ${r.status}")
-                    synchronized(sess.raf) {
-                        sess.raf.seek(start)
-                        sess.raf.write(r.body)
+                    val raf = sess.raf ?: throw IllegalStateException("Direct session has no disk cache")
+                    synchronized(raf) {
+                        raf.seek(start)
+                        raf.write(r.body)
                     }
                     val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
                     sess.speedBytesPerSec = (r.body.size.toLong() * 1000L) / elapsedMs
@@ -1129,27 +1318,51 @@ object MeshManager {
         }
         val len = (end - start + 1L).toInt()
         val buf = ByteArray(len)
-        synchronized(sess.raf) {
-            sess.raf.seek(start)
-            sess.raf.readFully(buf)
+        val raf = sess.raf ?: throw IllegalStateException("Direct session has no disk cache")
+        synchronized(raf) {
+            raf.seek(start)
+            raf.readFully(buf)
         }
 
-        // Schedule background read-ahead ahead of playhead
-        scope.launch {
-            val aheadTarget = min(sess.totalChunks - 1, firstChunk + 8)
-            for (c in (firstChunk + 1)..aheadTarget) {
-                if (sess.closed.get()) break
-                if (sess.chunkState[c] == 0) {
-                    runCatching { ensureChunkCached(sess, c) }
-                }
-            }
-        }
+        // Bounded parallel background read-ahead ahead of VLC's playhead (keeps up to 64 MB cached ahead)
+        scheduleParallelReadAhead(sess)
 
         val ratio = end.toDouble() / max(1L, sess.item.size).toDouble()
         if (ratio in 0.02..0.96 && sess.item.duration > 30) {
             recordLocalResume(sess.item.itemId, sess.item.title, (ratio * sess.item.duration).roundToInt(), sess.item.duration, sess.deviceId)
         }
         return buf
+    }
+
+    private fun scheduleParallelReadAhead(sess: LocalProxySession) {
+        val maxWorkers = sess.plan.concurrency.coerceIn(1, 6)
+        val windowChunks = ((128 * 1024 * 1024) / max(1, sess.plan.chunkSize)).coerceIn(24, 256)
+        while (!sess.closed.get()) {
+            val cur = sess.activeReadAheadWorkers.get()
+            if (cur >= maxWorkers) break
+            if (!sess.activeReadAheadWorkers.compareAndSet(cur, cur + 1)) continue
+            scope.launch(Dispatchers.IO) {
+                try {
+                    while (!sess.closed.get()) {
+                        val startIdx = max(0, sess.readCursorChunk + 1)
+                        val endIdx = min(sess.totalChunks - 1, startIdx + windowChunks)
+                        var nextIdx = -1
+                        if (startIdx <= endIdx) {
+                            for (c in startIdx..endIdx) {
+                                if (sess.chunkState[c] == 0) {
+                                    nextIdx = c
+                                    break
+                                }
+                            }
+                        }
+                        if (nextIdx < 0) break
+                        if (runCatching { ensureChunkCached(sess, nextIdx) }.isFailure) break
+                    }
+                } finally {
+                    sess.activeReadAheadWorkers.decrementAndGet()
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1451,6 +1664,19 @@ object MeshManager {
     // -----------------------------------------------------------------------
     // Peer HTTP Client + LAN-first Path Racing & Failover
     // -----------------------------------------------------------------------
+    private fun openBoundConnection(url: URL, preferWifi: Boolean): HttpURLConnection {
+        if (preferWifi) {
+            val wifiNet = findLocalLanNetwork()
+            if (wifiNet != null) {
+                try {
+                    return wifiNet.openConnection(url) as HttpURLConnection
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return url.openConnection() as HttpURLConnection
+    }
+
     private fun directHttpCall(
         address: String,
         method: String,
@@ -1460,38 +1686,52 @@ object MeshManager {
         timeoutMs: Int = 8000
     ): HttpResp {
         val ep = MeshProtocol.parseSafeEndpoint(address) ?: throw IllegalArgumentException("Invalid peer endpoint")
-        val conn = (URL("${ep.origin}$path").openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = min(timeoutMs, 3500)
-            readTimeout = timeoutMs
-            for ((k, v) in headers) setRequestProperty(k, v)
-            if (body != null && body.isNotEmpty()) {
-                doOutput = true
-                if (!headers.keys.any { it.equals("content-type", ignoreCase = true) }) {
-                    setRequestProperty("Content-Type", "application/json")
+        val targetUrl = URL("${ep.origin}$path")
+
+        fun runOnce(preferWifi: Boolean): HttpResp {
+            val conn = openBoundConnection(targetUrl, preferWifi).apply {
+                requestMethod = method
+                connectTimeout = min(timeoutMs, 3500)
+                readTimeout = timeoutMs
+                for ((k, v) in headers) setRequestProperty(k, v)
+                if (body != null && body.isNotEmpty()) {
+                    doOutput = true
+                    if (!headers.keys.any { it.equals("content-type", ignoreCase = true) }) {
+                        setRequestProperty("Content-Type", "application/json")
+                    }
                 }
             }
+            if (body != null && body.isNotEmpty()) {
+                conn.outputStream.use { it.write(body) }
+            }
+            val status = conn.responseCode
+            val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+            val respBody = stream?.use { it.readBytes() } ?: ByteArray(0)
+            val respHeaders = HashMap<String, String>()
+            for ((k, v) in conn.headerFields) {
+                if (k != null && !v.isNullOrEmpty()) respHeaders[k.lowercase(Locale.US)] = v.first()
+            }
+            conn.disconnect()
+            return HttpResp(status, respHeaders, respBody)
         }
-        if (body != null && body.isNotEmpty()) {
-            conn.outputStream.use { it.write(body) }
+
+        if (ep.isPrivateLan && findLocalLanNetwork() != null) {
+            return try {
+                runOnce(preferWifi = true)
+            } catch (_: Throwable) {
+                // Fallback to default routing (handles local Hotspot / USB tether bridge where Wi-Fi client transport is inactive)
+                runOnce(preferWifi = false)
+            }
         }
-        val status = conn.responseCode
-        val stream = if (status in 200..399) conn.inputStream else conn.errorStream
-        val respBody = stream?.use { it.readBytes() } ?: ByteArray(0)
-        val respHeaders = HashMap<String, String>()
-        for ((k, v) in conn.headerFields) {
-            if (k != null && !v.isNullOrEmpty()) respHeaders[k.lowercase(Locale.US)] = v.first()
-        }
-        conn.disconnect()
-        return HttpResp(status, respHeaders, respBody)
+        return runOnce(preferWifi = false)
     }
 
-    private fun resolveBestRouteBlocking(targetDeviceId: String, forceRefresh: Boolean = false): PeerRoute {
+    private fun resolveBestRouteBlocking(targetDeviceId: String, forceRefresh: Boolean = false, forceLocalOnly: Boolean = false): PeerRoute {
         val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device is not paired")
         val now = System.currentTimeMillis()
         val cached = if (!forceRefresh) activeRoutes[targetDeviceId]?.takeIf { now - it.verifiedAt < 45_000L } else null
         val nearby = nearbyPeers[targetDeviceId]?.takeIf { now - it.lastSeenAt < 15_000L }
-        if (cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null)) {
+        if (!forceLocalOnly && cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null)) {
             return cached
         }
 
@@ -1520,15 +1760,78 @@ object MeshManager {
         val lanCandidates = LinkedHashMap<String, String>()
         if (nearby != null) lanCandidates[nearby.address] = nearby.transport
         for (a in peer.lanAddresses) lanCandidates.putIfAbsent(a, "lan")
+        val lanTimeout = if (forceLocalOnly) 1500 else 1000
         for ((addr, tr) in lanCandidates) {
-            val r = tryPing(addr, tr, 1000)
+            val r = tryPing(addr, tr, lanTimeout)
             if (r != null) {
                 activeRoutes[targetDeviceId] = r
                 return r
             }
         }
 
-        // Tier 2: Direct WAN endpoint
+        if (forceLocalOnly) {
+            throw IllegalStateException("Force local failed: \"${peer.deviceName}\" is not reachable over local Wi-Fi or Hotspot.")
+        }
+
+        // Tier 2: Direct P2P UDP Hole-Punching (prefer if already punched; avoid 3.5s stall when Cloud E2EE is online!)
+        val udp = p2pUdp
+        val cloud = cloudRelay
+        val cloudReady = cloud?.isConnected() == true
+        if (udp != null) {
+            try {
+                var punched = udp.getPunchedPeer(targetDeviceId)
+                if (punched == null && !cloudReady) {
+                    punched = udp.punchToPeerBlocking(
+                        targetDeviceId = targetDeviceId,
+                        secret = secret,
+                        directEndpoints = if (peer.publicUdpAddress.isNotBlank()) listOf(peer.publicUdpAddress) else emptyList(),
+                        rendezvousHash = MeshP2pUdp.deriveRendezvousHash("mesh-p2p", secret),
+                        timeoutMs = 3500L
+                    )
+                } else if (punched == null && cloudReady) {
+                    scope.launch {
+                        runCatching {
+                            udp.punchToPeerBlocking(
+                                targetDeviceId = targetDeviceId,
+                                secret = secret,
+                                directEndpoints = if (peer.publicUdpAddress.isNotBlank()) listOf(peer.publicUdpAddress) else emptyList(),
+                                rendezvousHash = MeshP2pUdp.deriveRendezvousHash("mesh-p2p", secret),
+                                timeoutMs = 4000L
+                            )
+                        }
+                    }
+                }
+                if (punched != null) {
+                    val t0 = System.currentTimeMillis()
+                    val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+                    val r = udp.requestPeerBlocking(
+                        targetDeviceId = targetDeviceId,
+                        secret = secret,
+                        endpoint = punched,
+                        method = "GET",
+                        path = "/mesh/ping",
+                        headers = auth,
+                        timeoutMs = 3500L
+                    )
+                    if (r.status == 200) {
+                        val json = JSONObject(String(r.body, Charsets.UTF_8))
+                        val caps = json.optJSONObject("capabilities")
+                        val p2pRoute = PeerRoute(
+                            transport = "p2p",
+                            address = punched.address,
+                            rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                            hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                            verifiedAt = System.currentTimeMillis()
+                        )
+                        activeRoutes[targetDeviceId] = p2pRoute
+                        return p2pRoute
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // Tier 3: Direct WAN endpoint
         if (peer.remoteEndpoint.isNotBlank()) {
             val r = tryPing(peer.remoteEndpoint, "wan", 2500)
             if (r != null) {
@@ -1537,29 +1840,106 @@ object MeshManager {
             }
         }
 
-        // Tier 3: E2EE Relay
+        // Tier 4: Self-Hosted E2EE Relay
         val rUrl = peer.relayUrl.ifBlank { relayUrl }
         if (rUrl.isNotBlank()) {
-            val t0 = System.currentTimeMillis()
-            val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
-            val r = requestViaRelay(targetDeviceId, secret, "GET", "/mesh/ping", auth, ByteArray(0), rUrl, 5000)
-            if (r.status == 200) {
-                val json = JSONObject(String(r.body, Charsets.UTF_8))
-                val caps = json.optJSONObject("capabilities")
-                val route = PeerRoute(
-                    transport = "relay",
-                    address = rUrl,
-                    rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
-                    hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
-                    verifiedAt = System.currentTimeMillis()
+            try {
+                val t0 = System.currentTimeMillis()
+                val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+                val r = requestViaRelay(targetDeviceId, secret, "GET", "/mesh/ping", auth, ByteArray(0), rUrl, 5000)
+                if (r.status == 200) {
+                    val json = JSONObject(String(r.body, Charsets.UTF_8))
+                    val caps = json.optJSONObject("capabilities")
+                    val route = PeerRoute(
+                        transport = "relay",
+                        address = rUrl,
+                        rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                        hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                        verifiedAt = System.currentTimeMillis()
+                    )
+                    activeRoutes[targetDeviceId] = route
+                    return route
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // Tier 5: Built-In Zero-Config E2EE Cloud TLS Relay (works on 5G CGNAT, Campus Wi-Fi, Firewalls!)
+        if (cloud != null) {
+            try {
+                val t0 = System.currentTimeMillis()
+                val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+                val r = cloud.requestPeerBlocking(
+                    targetDeviceId = targetDeviceId,
+                    secret = secret,
+                    method = "GET",
+                    path = "/mesh/ping",
+                    headers = auth,
+                    timeoutMs = 5500L
                 )
-                activeRoutes[targetDeviceId] = route
-                return route
+                if (r.status == 200) {
+                    val json = JSONObject(String(r.body, Charsets.UTF_8))
+                    val caps = json.optJSONObject("capabilities")
+                    val cloudRoute = PeerRoute(
+                        transport = "cloud",
+                        address = "cloud",
+                        rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                        hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                        verifiedAt = System.currentTimeMillis()
+                    )
+                    activeRoutes[targetDeviceId] = cloudRoute
+                    scope.launch { runCatching { attemptIceP2pUpgrade(targetDeviceId, secret) } }
+                    return cloudRoute
+                }
+            } catch (_: Throwable) {
             }
         }
 
         activeRoutes.remove(targetDeviceId)
         throw IllegalStateException("Device \"${peer.deviceName}\" is currently unreachable")
+    }
+
+    private fun attemptIceP2pUpgrade(targetDeviceId: String, secret: String) {
+        val udp = p2pUdp ?: return
+        val cloud = cloudRelay ?: return
+        if (!cloud.isConnected() || udp.getPunchedPeer(targetDeviceId) != null) return
+        if (udp.getPublicAddressString().isBlank()) runCatching { udp.refreshStun() }
+        val myUdp = udp.getPublicAddressString()
+        if (myUdp.isBlank()) return
+
+        val auth = MeshProtocol.createAuthHeaders(secret, "POST", "/mesh/p2p/signal", deviceId)
+        val headers = LinkedHashMap<String, String>(auth).apply { put("content-type", "application/json") }
+        val body = JSONObject().put("publicUdpAddress", myUdp).toString().toByteArray(Charsets.UTF_8)
+        val res = cloud.requestPeerBlocking(
+            targetDeviceId = targetDeviceId,
+            secret = secret,
+            method = "POST",
+            path = "/mesh/p2p/signal",
+            headers = headers,
+            body = body,
+            timeoutMs = 4000L
+        )
+        if (res.status != 200) return
+        val json = runCatching { JSONObject(String(res.body, Charsets.UTF_8)) }.getOrNull() ?: return
+        val remoteUdp = MeshProtocol.parseSafeEndpoint(json.optString("publicUdpAddress", ""))?.address ?: return
+        peers[targetDeviceId]?.let { existing ->
+            peers[targetDeviceId] = existing.copy(publicUdpAddress = remoteUdp)
+        }
+        val punched = udp.punchToPeerBlocking(
+            targetDeviceId = targetDeviceId,
+            secret = secret,
+            directEndpoints = listOf(remoteUdp),
+            timeoutMs = 4500L
+        )
+        val prevCaps = activeRoutes[targetDeviceId]?.hostSupportsTranscode == true
+        activeRoutes[targetDeviceId] = PeerRoute(
+            transport = "p2p",
+            address = punched.address,
+            rttMs = punched.rttMs,
+            hostSupportsTranscode = prevCaps,
+            verifiedAt = System.currentTimeMillis()
+        )
+        publishState()
     }
 
     private fun requestPeerBlocking(
@@ -1579,10 +1959,39 @@ object MeshManager {
                 putAll(extraHeaders)
                 putAll(auth)
             }
-            return if (route.transport == "relay") {
-                requestViaRelay(targetDeviceId, secret, method, path, merged, body ?: ByteArray(0), route.address, timeoutMs)
-            } else {
-                directHttpCall(route.address, method, path, merged, body, timeoutMs)
+            return when (route.transport) {
+                "cloud" -> {
+                    val cloud = cloudRelay ?: throw IllegalStateException("Cloud E2EE relay unavailable")
+                    val r = cloud.requestPeerBlocking(
+                        targetDeviceId = targetDeviceId,
+                        secret = secret,
+                        method = method,
+                        path = path,
+                        headers = merged,
+                        body = body,
+                        timeoutMs = timeoutMs.toLong()
+                    )
+                    HttpResp(r.status, r.headers, r.body)
+                }
+                "p2p" -> {
+                    val udp = p2pUdp ?: throw IllegalStateException("P2P UDP transport unavailable")
+                    val ep = MeshProtocol.parseSafeEndpoint(route.address)?.let {
+                        UdpPeerEndpoint(targetDeviceId, it.hostname, it.port, route.rttMs, System.currentTimeMillis())
+                    }
+                    val r = udp.requestPeerBlocking(
+                        targetDeviceId = targetDeviceId,
+                        secret = secret,
+                        endpoint = ep,
+                        method = method,
+                        path = path,
+                        headers = merged,
+                        body = body,
+                        timeoutMs = timeoutMs.toLong()
+                    )
+                    HttpResp(r.status, r.headers, r.body)
+                }
+                "relay" -> requestViaRelay(targetDeviceId, secret, method, path, merged, body ?: ByteArray(0), route.address, timeoutMs)
+                else -> directHttpCall(route.address, method, path, merged, body, timeoutMs)
             }
         }
 
@@ -1607,6 +2016,7 @@ object MeshManager {
         pairingTokens[token] = expiresAt
 
         val lans = collectLocalLanAddresses().take(4)
+        val pubUdp = p2pUdp?.getPublicAddressString() ?: ""
         val sb = StringBuilder("svorrent://pair?v=1")
         sb.append("&d=").append(URLEncoder.encode(deviceId, "UTF-8"))
         sb.append("&n=").append(URLEncoder.encode(deviceName, "UTF-8"))
@@ -1615,8 +2025,12 @@ object MeshManager {
         sb.append("&k=").append(URLEncoder.encode(meshSecret, "UTF-8"))
         sb.append("&t=").append(URLEncoder.encode(token, "UTF-8"))
         if (lans.isNotEmpty()) sb.append("&a=").append(URLEncoder.encode(lans.joinToString(","), "UTF-8"))
+        if (pubUdp.isNotBlank()) sb.append("&u=").append(URLEncoder.encode(pubUdp, "UTF-8"))
         if (remoteEndpoint.isNotBlank()) sb.append("&e=").append(URLEncoder.encode(remoteEndpoint, "UTF-8"))
         if (relayUrl.isNotBlank()) sb.append("&r=").append(URLEncoder.encode(relayUrl, "UTF-8"))
+
+        p2pUdp?.startPairingRendezvous(token, meshSecret, PAIRING_TTL_MS)
+        cloudRelay?.startPairingListener(token, meshSecret, PAIRING_TTL_MS)
 
         val uri = sb.toString()
         val code = "SV1-" + Base64.getUrlEncoder().withoutPadding().encodeToString(uri.toByteArray(Charsets.UTF_8))
@@ -1626,13 +2040,15 @@ object MeshManager {
 
     suspend fun pairWithCode(rawCode: String): PairedDeviceInfo = withContext(Dispatchers.IO) {
         val parsed = MeshProtocol.parsePairingInput(rawCode)
+        val localLans = collectLocalLanAddresses()
         val bodyObj = JSONObject().apply {
             put("pairToken", parsed.pairToken)
             put("deviceId", deviceId)
             put("deviceName", deviceName)
             put("platform", "android")
             put("meshPort", meshPort)
-            put("lanAddresses", JSONArray(collectLocalLanAddresses()))
+            put("lanAddresses", JSONArray(localLans))
+            put("publicUdpAddress", p2pUdp?.getPublicAddressString() ?: "")
             put("remoteEndpoint", remoteEndpoint)
             put("relayUrl", relayUrl.ifBlank { parsed.relayUrl })
         }
@@ -1645,11 +2061,14 @@ object MeshManager {
 
         var responseJson: JSONObject? = null
         var usedAddr = ""
+        var punchedUdpAddr = ""
         var lastErr: Throwable? = null
 
+        // Tier 1: Direct LAN / Hotspot HTTP (short timeout on mobile-only so P2P UDP kicks in fast)
+        val lanTimeoutMs = if (localLans.isEmpty() && findLocalLanNetwork() == null) 900 else 2200
         for (addr in candidates) {
             try {
-                val r = directHttpCall(addr, "POST", "/mesh/pair/accept", body = bodyBytes, timeoutMs = 4500)
+                val r = directHttpCall(addr, "POST", "/mesh/pair/accept", body = bodyBytes, timeoutMs = lanTimeoutMs)
                 val j = runCatching { JSONObject(String(r.body, Charsets.UTF_8)) }.getOrElse { JSONObject() }
                 if (r.status in 200..299 && j.optBoolean("ok", false)) {
                     responseJson = j
@@ -1659,6 +2078,68 @@ object MeshManager {
                 val err = IllegalStateException(j.optString("error", "Pairing rejected (${r.status})"))
                 if (r.status in listOf(400, 401, 403)) throw err
                 lastErr = err
+            } catch (t: Throwable) {
+                if (t is IllegalStateException && t.message?.contains("expired", ignoreCase = true) == true) throw t
+                lastErr = t
+            }
+        }
+
+        // Tier 2: Built-In Zero-Config E2EE Cloud TLS Relay (instant across 5G / Campus Wi-Fi / Firewalls!)
+        val cloud = cloudRelay
+        if (responseJson == null && cloud != null) {
+            try {
+                val r = cloud.pairOverCloudBlocking(
+                    pairToken = parsed.pairToken,
+                    secret = parsed.meshSecret,
+                    bodyBytes = bodyBytes,
+                    timeoutMs = 8500L
+                )
+                val j = runCatching { JSONObject(String(r.body, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+                if (r.status in 200..299 && j.optBoolean("ok", false)) {
+                    responseJson = j
+                    usedAddr = "cloud"
+                } else {
+                    val err = IllegalStateException(j.optString("error", "Cloud pairing rejected (${r.status})"))
+                    if (r.status in listOf(400, 401, 403)) throw err
+                    lastErr = err
+                }
+            } catch (t: Throwable) {
+                if (t is IllegalStateException && t.message?.contains("expired", ignoreCase = true) == true) throw t
+                lastErr = t
+            }
+        }
+
+        // Tier 3: Direct P2P UDP Hole-Punching (fallback if cloud relay unreachable)
+        val udp = p2pUdp
+        if (responseJson == null && udp != null) {
+            try {
+                val punched = udp.punchToPeerBlocking(
+                    targetDeviceId = parsed.deviceId,
+                    secret = parsed.meshSecret,
+                    directEndpoints = if (parsed.publicUdpAddress.isNotBlank()) listOf(parsed.publicUdpAddress) else emptyList(),
+                    rendezvousHash = MeshP2pUdp.deriveRendezvousHash("pair", parsed.pairToken),
+                    timeoutMs = 8000L
+                )
+                val r = udp.requestPeerBlocking(
+                    targetDeviceId = parsed.deviceId,
+                    secret = parsed.meshSecret,
+                    endpoint = punched,
+                    method = "POST",
+                    path = "/mesh/pair/accept",
+                    headers = mapOf("content-type" to "application/json"),
+                    body = bodyBytes,
+                    timeoutMs = 8000L
+                )
+                val j = runCatching { JSONObject(String(r.body, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+                if (r.status in 200..299 && j.optBoolean("ok", false)) {
+                    responseJson = j
+                    usedAddr = "p2p"
+                    punchedUdpAddr = punched.address
+                } else {
+                    val err = IllegalStateException(j.optString("error", "P2P pairing rejected (${r.status})"))
+                    if (r.status in listOf(400, 401, 403)) throw err
+                    lastErr = err
+                }
             } catch (t: Throwable) {
                 if (t is IllegalStateException && t.message?.contains("expired", ignoreCase = true) == true) throw t
                 lastErr = t
@@ -1685,7 +2166,16 @@ object MeshManager {
             }
         }
 
-        val accepted = responseJson ?: throw (lastErr ?: IllegalStateException("Could not reach host device"))
+        val accepted = responseJson ?: run {
+            val friendly = MeshProtocol.formatPairingUnreachableError(
+                targetDeviceName = parsed.deviceName,
+                targetLanAddresses = parsed.lanAddresses,
+                localLanAddresses = collectLocalLanAddresses(),
+                hasRelayConfigured = parsed.relayUrl.isNotBlank() || relayUrl.isNotBlank(),
+                rawCause = lastErr?.message
+            )
+            throw IllegalStateException(friendly)
+        }
 
         meshId = parsed.meshId
         meshSecret = parsed.meshSecret
@@ -1693,13 +2183,14 @@ object MeshManager {
 
         val host = accepted.optJSONObject("host") ?: JSONObject()
         val lanList = LinkedHashSet<String>()
-        if (usedAddr.isNotBlank() && usedAddr != "relay") lanList.add(usedAddr)
+        if (usedAddr.isNotBlank() && usedAddr != "relay" && usedAddr != "p2p" && usedAddr != "cloud") lanList.add(usedAddr)
         host.optJSONArray("lanAddresses")?.let { arr ->
             for (i in 0 until arr.length()) arr.optString(i, "").takeIf { it.isNotBlank() }?.let { lanList.add(it) }
         }
         lanList.addAll(parsed.lanAddresses)
 
         val peerId = host.optString("deviceId", parsed.deviceId)
+        val savedUdpAddr = punchedUdpAddr.ifBlank { host.optString("publicUdpAddress", parsed.publicUdpAddress) }
         val saved = PairedDeviceInfo(
             deviceId = peerId,
             deviceName = host.optString("deviceName", parsed.deviceName).take(48),
@@ -1707,15 +2198,28 @@ object MeshManager {
             meshId = parsed.meshId,
             meshSecret = parsed.meshSecret,
             lanAddresses = lanList.toList().take(8),
+            publicUdpAddress = savedUdpAddr,
             remoteEndpoint = host.optString("remoteEndpoint", parsed.remoteEndpoint),
             relayUrl = host.optString("relayUrl", parsed.relayUrl),
             addedAt = System.currentTimeMillis(),
             lastSeenAt = System.currentTimeMillis(),
             online = true,
-            transport = if (usedAddr == "relay") "relay" else "lan"
+            transport = when (usedAddr) {
+                "relay" -> "relay"
+                "cloud" -> "cloud"
+                "p2p" -> "p2p"
+                else -> "lan"
+            }
         )
         peers[peerId] = saved
+        if (usedAddr == "cloud") {
+            activeRoutes[peerId] = PeerRoute("cloud", "cloud", 160, false, System.currentTimeMillis())
+        } else if (usedAddr == "p2p" && savedUdpAddr.isNotBlank()) {
+            activeRoutes[peerId] = PeerRoute("p2p", savedUdpAddr, 35, false, System.currentTimeMillis())
+        }
         persistIdentityAndPeers()
+        cloudRelay?.refreshSubscriptions()
+        scope.launch { runCatching { p2pUdp?.announceMeshRendezvous() } }
         runCatching { syncPeer(peerId) }
         publishState()
         saved
@@ -1762,6 +2266,7 @@ object MeshManager {
             MeshProtocol.parseSafeEndpoint(r)?.origin?.let { relayUrl = it }
         }
         persistIdentityAndPeers()
+        cloudRelay?.refreshSubscriptions()
         publishState()
     }
 
@@ -1784,10 +2289,11 @@ object MeshManager {
             persistIdentityAndPeers()
         } catch (_: Throwable) {
             val nearby = nearbyPeers[targetDeviceId]?.takeIf { System.currentTimeMillis() - it.lastSeenAt < 15_000L }
+            val punched = p2pUdp?.getPunchedPeer(targetDeviceId)
             peers[targetDeviceId] = existing.copy(
-                online = nearby != null,
-                transport = nearby?.transport ?: "offline",
-                rttMs = if (nearby != null) 2 else null
+                online = nearby != null || punched != null,
+                transport = nearby?.transport ?: (if (punched != null) "p2p" else "offline"),
+                rttMs = if (nearby != null) 2 else punched?.rttMs
             )
         }
         publishState()
@@ -1796,6 +2302,9 @@ object MeshManager {
     suspend fun syncAllPeers(silent: Boolean = false) = withContext(Dispatchers.IO) {
         if (!silent) _uiState.value = _uiState.value.copy(isSyncing = true)
         runCatching { broadcastBeacon() }
+        if (peers.isNotEmpty()) {
+            scope.launch { runCatching { p2pUdp?.announceMeshRendezvous() } }
+        }
         coroutineScope {
             peers.keys.map { id -> async { runCatching { syncPeer(id) } } }.awaitAll()
         }
@@ -1806,12 +2315,86 @@ object MeshManager {
         targetDeviceId: String,
         itemId: String,
         quality: String = "auto",
-        startTimeSec: Int = 0
+        startTimeSec: Int = 0,
+        forceLocal: Boolean = false
     ): MeshActiveStreamState = withContext(Dispatchers.IO) {
         val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device not paired")
         val item = peer.items.find { it.itemId == itemId } ?: throw IllegalStateException("Media item not found")
 
-        val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true)
+        val effectiveQuality = if (forceLocal) "original" else quality
+        val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true, forceLocalOnly = forceLocal)
+        peers[targetDeviceId] = peer.copy(
+            online = true,
+            transport = route.transport,
+            rttMs = route.rttMs,
+            lastSeenAt = System.currentTimeMillis()
+        )
+        val sessionId = MeshProtocol.randomHex(12)
+
+        fun fetchFirstSubtitle(): String? {
+            if (item.subtitles.isEmpty()) return null
+            return runCatching {
+                val sub = item.subtitles.first()
+                val sr = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/subtitle/${sub.index}", timeoutMs = 6000)
+                if (sr.status == 200 && sr.body.isNotEmpty()) {
+                    val safeExt = if (sub.ext in SUB_EXTENSIONS) sub.ext else ".srt"
+                    val f = File(streamCacheDir, "$sessionId$safeExt")
+                    f.writeBytes(sr.body)
+                    f.absolutePath
+                } else null
+            }.getOrNull()
+        }
+
+        // Zero-Copy Direct LAN fast-path: mints a 256-bit local stream token so VLC plays
+        // directly from the host over LAN/Hotspot at full native bitrate with zero proxy overhead
+        if (route.transport in setOf("lan", "hotspot", "usb") && (forceLocal || effectiveQuality == "original" || effectiveQuality == "auto")) {
+            val tokenRes = runCatching {
+                val body = JSONObject().put("itemId", itemId).toString().toByteArray(Charsets.UTF_8)
+                requestPeerBlocking(
+                    targetDeviceId,
+                    "POST",
+                    "/mesh/direct/token",
+                    extraHeaders = mapOf("content-type" to "application/json"),
+                    body = body,
+                    timeoutMs = 5000
+                )
+            }.getOrNull()
+            if (tokenRes != null && tokenRes.status == 200) {
+                val tj = runCatching { JSONObject(String(tokenRes.body, Charsets.UTF_8)) }.getOrNull()
+                val directPath = tj?.optString("path", "") ?: ""
+                val ep = MeshProtocol.parseSafeEndpoint(route.address)
+                if (directPath.startsWith("/mesh/direct/") && ep != null) {
+                    val directPlan = MeshStreamPlan(
+                        mode = "direct-lan",
+                        preset = "original",
+                        targetBitrateKbps = 0,
+                        isLocal = true,
+                        transport = route.transport,
+                        concurrency = 1,
+                        chunkSize = 256 * 1024,
+                        prebufferBytes = 0L,
+                        prebufferSeconds = 0,
+                        recommendation = "Direct local ${route.transport.uppercase(Locale.US)} zero-copy stream"
+                    )
+                    val sess = LocalProxySession(
+                        sessionId = sessionId,
+                        deviceId = targetDeviceId,
+                        deviceName = peer.deviceName,
+                        item = item,
+                        plan = directPlan,
+                        cacheFile = File(streamCacheDir, "$sessionId.cache"),
+                        subtitlePath = fetchFirstSubtitle(),
+                        startTimeSec = startTimeSec,
+                        directExternalUrl = "${ep.origin}$directPath"
+                    )
+                    sess.status = "ready"
+                    proxySessions[sessionId] = sess
+                    publishState()
+                    return@withContext sessionToUiState(sess)
+                }
+            }
+        }
+
         // Quick bandwidth & jitter probe
         val probe = probeBandwidthBlocking(targetDeviceId, route)
         val plan = MeshProtocol.computeStreamPlan(
@@ -1819,25 +2402,10 @@ object MeshManager {
             mediaBitrateBps = item.bitrateBps,
             durationSec = item.duration,
             probe = probe,
-            requestedQuality = quality
+            requestedQuality = effectiveQuality
         )
 
-        val sessionId = MeshProtocol.randomHex(12)
-        // Download first sidecar subtitle if present
-        var subPath: String? = null
-        if (item.subtitles.isNotEmpty()) {
-            runCatching {
-                val sub = item.subtitles.first()
-                val sr = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/subtitle/${sub.index}", timeoutMs = 6000)
-                if (sr.status == 200 && sr.body.isNotEmpty()) {
-                    val safeExt = if (sub.ext in SUB_EXTENSIONS) sub.ext else ".srt"
-                    val f = File(streamCacheDir, "$sessionId$safeExt")
-                    f.writeBytes(sr.body)
-                    subPath = f.absolutePath
-                }
-            }
-        }
-
+        val subPath = fetchFirstSubtitle()
         val cacheFile = File(streamCacheDir, "$sessionId.cache")
         val sess = LocalProxySession(
             sessionId = sessionId,
@@ -1857,17 +2425,45 @@ object MeshManager {
                 val plRes = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/index.m3u8$qs", timeoutMs = 15_000)
                 if (plRes.status != 200) throw IllegalStateException("Host HLS failed (${plRes.status})")
                 sess.hlsPlaylistRaw = String(plRes.body, Charsets.UTF_8)
-                val seg0 = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/seg/0.ts$qs", timeoutMs = 30_000)
-                if (seg0.status == 200) sess.hlsCache[0] = seg0.body
+                // Deterministic remote HLS launch cushion: pre-fetch 4 segments (16s) in parallel before opening VLC
+                coroutineScope {
+                    (0..3).map { segIdx ->
+                        async(Dispatchers.IO) {
+                            runCatching {
+                                val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/seg/$segIdx.ts$qs", timeoutMs = 35_000)
+                                if (r.status == 200 && r.body.isNotEmpty() && !sess.closed.get()) {
+                                    sess.hlsCache[segIdx] = r.body
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (!sess.hlsCache.containsKey(0)) {
+                    throw IllegalStateException("Host HLS initial segment timed out")
+                }
+                prefetchHlsSegments(sess, 4, 6)
             } else {
-                // Parallel pre-buffer of head cushion + tail Cues/moov seek index BEFORE opening VLC!
-                val headCount = max(1, min(sess.totalChunks, ceil(plan.prebufferBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
+                // Deep deterministic cushion for remote Original/Remux streaming; bounded parallel workers fill up to 128 MB ahead
+                val launchCap = if (plan.isLocal) 4L * 1024 * 1024 else if (plan.transport == "cloud") 20L * 1024 * 1024 else 32L * 1024 * 1024
+                val launchBytes = min(plan.prebufferBytes, launchCap)
+                val headCount = max(1, min(sess.totalChunks, ceil(launchBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
                 val targets = ArrayList<Int>()
                 for (i in 0 until headCount) targets.add(i)
                 if (sess.totalChunks > headCount) targets.add(sess.totalChunks - 1)
+                val nextPos = AtomicInteger(0)
+                val workerCount = min(max(1, plan.concurrency), targets.size)
                 coroutineScope {
-                    targets.map { idx -> async(Dispatchers.IO) { ensureChunkCached(sess, idx) } }.awaitAll()
+                    (0 until workerCount).map {
+                        async(Dispatchers.IO) {
+                            while (true) {
+                                val p = nextPos.getAndIncrement()
+                                if (p >= targets.size) break
+                                ensureChunkCached(sess, targets[p])
+                            }
+                        }
+                    }.awaitAll()
                 }
+                scheduleParallelReadAhead(sess)
             }
             sess.status = "ready"
         } catch (t: Throwable) {
@@ -1880,7 +2476,74 @@ object MeshManager {
         sessionToUiState(sess)
     }
 
+    private fun prefetchHlsSegments(sess: LocalProxySession, startIdx: Int, count: Int) {
+        val qs = buildHlsQuery(sess.plan)
+        val maxConcurrent = 3
+        for (idx in startIdx until (startIdx + count)) {
+            if (sess.closed.get() || sess.hlsCache.containsKey(idx)) continue
+            if (sess.hlsInFlight.size >= maxConcurrent) break
+            if (!sess.hlsInFlight.add(idx)) continue
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val r = requestPeerBlocking(
+                        sess.deviceId,
+                        "GET",
+                        "/mesh/media/${sess.item.itemId}/hls/seg/$idx.ts$qs",
+                        timeoutMs = 35_000
+                    )
+                    if (r.status == 200 && r.body.isNotEmpty() && !sess.closed.get()) {
+                        sess.hlsCache[idx] = r.body
+                        if (sess.hlsCache.size > 24) {
+                            val cur = sess.lastHlsSegIdx
+                            sess.hlsCache.keys.filter { k -> k < cur - 2 || k > cur + 16 }.forEach { k -> sess.hlsCache.remove(k) }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    sess.hlsInFlight.remove(idx)
+                    if (!sess.closed.get()) {
+                        prefetchHlsSegments(sess, sess.lastHlsSegIdx + 1, 8)
+                    }
+                }
+            }
+        }
+    }
+
     private fun probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute): MeshBandwidthProbe {
+        if (route.transport == "cloud" || route.transport == "p2p") {
+            val parallelCount = if (route.transport == "cloud") 3 else 2
+            val sliceSize = 256 * 1024
+            val warmupSize = if (route.transport == "cloud") 64 * 1024 else 128 * 1024
+            runCatching { requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$warmupSize", timeoutMs = 6000) }
+
+            val totalBytes = AtomicLong(0L)
+            val latch = CountDownLatch(parallelCount)
+            val t0 = System.nanoTime()
+            for (i in 0 until parallelCount) {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sliceSize", timeoutMs = 12_000)
+                        if (r.status == 200 && r.body.isNotEmpty()) {
+                            totalBytes.addAndGet(r.body.size.toLong())
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            latch.await(14, TimeUnit.SECONDS)
+            val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
+            val bytesPerSec = if (totalBytes.get() > 0L) (totalBytes.get().toDouble() / elapsedMs.toDouble()) * 1000.0 else 350_000.0
+            return MeshBandwidthProbe(
+                transport = route.transport,
+                rttMs = route.rttMs,
+                bitsPerSec = (bytesPerSec * 8.0).toLong(),
+                jitterRatio = 0.12,
+                hostSupportsTranscode = route.hostSupportsTranscode
+            )
+        }
+
         val speeds = ArrayList<Double>()
         for (sz in listOf(256 * 1024, 512 * 1024)) {
             val t0 = System.nanoTime()
@@ -1890,7 +2553,8 @@ object MeshManager {
                 speeds.add((r.body.size.toDouble() / elapsedMs.toDouble()) * 1000.0)
             }
         }
-        val avgBytesPerSec = if (speeds.isNotEmpty()) speeds.average() else 2_000_000.0
+        val bestBytesPerSec = speeds.maxOrNull() ?: 4_000_000.0
+        val avgBytesPerSec = if (speeds.isNotEmpty()) speeds.average() else bestBytesPerSec
         val maxSpeed = speeds.maxOrNull() ?: avgBytesPerSec
         val minSpeed = speeds.minOrNull() ?: avgBytesPerSec
         val jitter = if (speeds.size >= 2 && avgBytesPerSec > 0.0) {
@@ -1899,7 +2563,7 @@ object MeshManager {
         return MeshBandwidthProbe(
             transport = route.transport,
             rttMs = route.rttMs,
-            bitsPerSec = (avgBytesPerSec * 8.0).toLong(),
+            bitsPerSec = (bestBytesPerSec * 8.0).toLong(),
             jitterRatio = jitter,
             hostSupportsTranscode = route.hostSupportsTranscode
         )
@@ -1940,7 +2604,7 @@ object MeshManager {
 
         scope.launch {
             try {
-                val chunkBytes = 2L * 1024L * 1024L
+                runCatching { resolveBestRouteBlocking(targetDeviceId) }
                 var offset = existingBytes
                 val tStart = System.currentTimeMillis()
                 var bytesSinceStart = 0L
@@ -1951,6 +2615,12 @@ object MeshManager {
                             runtime.state = runtime.state.copy(status = "cancelled")
                             publishState()
                             return@launch
+                        }
+                        val activeTr = activeRoutes[targetDeviceId]?.transport ?: peer.transport
+                        val chunkBytes = when (activeTr) {
+                            "cloud" -> 192L * 1024L
+                            "p2p" -> 256L * 1024L
+                            else -> 2L * 1024L * 1024L
                         }
                         val end = min(item.size - 1L, offset + chunkBytes - 1L)
                         val r = requestPeerBlocking(
@@ -2061,8 +2731,10 @@ object MeshManager {
 
     private fun sessionToUiState(s: LocalProxySession): MeshActiveStreamState {
         val safeName = URLEncoder.encode(s.item.fileName, "UTF-8").replace("+", "%20")
-        val url = if (s.plan.mode == "hls-transcode") {
-            "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/hls/index.m3u8"
+        val stem = s.item.fileName.substringBeforeLast('.').replace('/', ' ').trim().ifEmpty { "stream" }
+        val hlsName = URLEncoder.encode(stem, "UTF-8").replace("+", "%20")
+        val url = s.directExternalUrl ?: if (s.plan.mode == "hls-transcode") {
+            "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/hls/$hlsName.m3u8"
         } else {
             "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/$safeName"
         }
@@ -2091,7 +2763,12 @@ object MeshManager {
                 val r = findResume(mediaItem.itemId, mediaItem.fileName)
                 if (r != null) mediaItem.copy(resumePositionSec = r.positionSec, resumeProgress = r.progressRatio) else mediaItem
             }
-            p.copy(items = items)
+            val punched = if (!p.online) p2pUdp?.getPunchedPeer(p.deviceId) else null
+            if (punched != null) {
+                p.copy(online = true, transport = "p2p", rttMs = punched.rttMs, items = items)
+            } else {
+                p.copy(items = items)
+            }
         }
         _uiState.value = MeshUiSnapshot(
             local = MeshLocalDeviceState(
@@ -2101,9 +2778,11 @@ object MeshManager {
                 meshId = meshId,
                 meshPort = meshPort,
                 lanAddresses = collectLocalLanAddresses(),
+                publicUdpAddress = p2pUdp?.getPublicAddressString() ?: "",
                 relayUrl = relayUrl,
                 remoteEndpoint = remoteEndpoint,
                 relayConnected = relayConnected,
+                cloudRelayConnected = cloudRelay?.isConnected() == true,
                 localItems = localItems
             ),
             peers = enrichedPeers,

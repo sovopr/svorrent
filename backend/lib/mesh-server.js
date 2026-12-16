@@ -4,8 +4,22 @@ import {
   NonceTracker,
   verifyAuthHeaders,
   isSafeMeshId,
+  isPrivateIpv4,
+  randomHex,
 } from './mesh-crypto.js';
 import { mimeForFile } from './mesh-catalog.js';
+
+const DIRECT_TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_DIRECT_TOKENS = 64;
+
+function isPrivateOrLoopbackPeer(rawAddr) {
+  const addr = String(rawAddr || '').trim().toLowerCase();
+  if (!addr) return false;
+  if (addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1') return true;
+  if (addr.startsWith('fe80:')) return true; // Apple AWDL / link-local IPv6
+  const v4 = addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+  return isPrivateIpv4(v4);
+}
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_PROBE_BYTES = 2 * 1024 * 1024;
@@ -70,7 +84,9 @@ export class MeshPeerServer {
     resumeStore = null,
     transcoder = null,
     onRemotePlay = null,
+    onRemoteDownload = null,
     onPeerPaired = null,
+    onP2pSignal = null,
     preferredPort = 51590,
     bindHost = '0.0.0.0',
   }) {
@@ -79,10 +95,13 @@ export class MeshPeerServer {
     this.resumeStore = resumeStore;
     this.transcoder = transcoder;
     this.onRemotePlay = onRemotePlay;
+    this.onRemoteDownload = onRemoteDownload;
     this.onPeerPaired = onPeerPaired;
+    this.onP2pSignal = onP2pSignal;
     this.preferredPort = preferredPort;
     this.bindHost = bindHost;
     this.nonceTracker = new NonceTracker();
+    this.directTokens = new Map(); // token -> { itemId, callerDeviceId, expiresAt }
     this.server = null;
     this.port = 0;
   }
@@ -152,6 +171,53 @@ export class MeshPeerServer {
       const out = await this.handlePairAccept(body, req.socket?.remoteAddress || '');
       res.writeHead(out.status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(out.body));
+      return;
+    }
+
+    // Zero-copy direct LAN/AWDL media stream for native players (VLC/Infuse):
+    // Authenticated by an unguessable 256-bit short-lived token minted via HMAC-protected POST /mesh/direct/token,
+    // and strictly restricted to local/LAN/AWDL peers.
+    const directMatch = pathname.match(/^\/mesh\/direct\/([a-f0-9]{64})(?:\/.*)?$/);
+    if ((method === 'GET' || method === 'HEAD') && directMatch) {
+      if (!isPrivateOrLoopbackPeer(req.socket?.remoteAddress)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Direct stream endpoint is restricted to local LAN/AWDL peers' }));
+        return;
+      }
+      const tokenEntry = this.directTokens.get(directMatch[1]);
+      if (!tokenEntry || tokenEntry.expiresAt < Date.now()) {
+        this.directTokens.delete(directMatch[1]);
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Direct stream token expired or invalid' }));
+        return;
+      }
+      const mediaResp = this._buildMediaStreamResponse(tokenEntry.itemId, req.headers);
+      if (mediaResp.streamFactory) {
+        if (method === 'GET') {
+          console.log(`[mesh:direct] streaming ${tokenEntry.itemId} (${req.headers.range || 'full'}) to ${req.socket?.remoteAddress || 'local'}`);
+        }
+        res.writeHead(mediaResp.status, mediaResp.headers);
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = mediaResp.streamFactory();
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.writeHead(500);
+            res.end();
+          } else {
+            res.destroy();
+          }
+        });
+        req.on('close', () => {
+          stream.destroy?.();
+        });
+        stream.pipe(res);
+        return;
+      }
+      res.writeHead(mediaResp.status, mediaResp.headers);
+      res.end(method === 'HEAD' ? undefined : mediaResp.body);
       return;
     }
 
@@ -297,10 +363,13 @@ export class MeshPeerServer {
       return { status: 400, body: { error: 'Invalid caller deviceId' } };
     }
 
-    const cleanRemoteIp = String(remoteAddress || '').replace(/^::ffff:/, '');
+    const rawRemote = String(remoteAddress || '').replace(/^::ffff:/, '');
+    const isP2pRemote = rawRemote.startsWith('p2p:');
+    const p2pUdpAddress = isP2pRemote ? rawRemote.slice(4) : '';
+    const cleanRemoteIp = isP2pRemote ? '' : rawRemote;
     const lanAddresses = Array.isArray(body?.lanAddresses) ? [...body.lanAddresses] : [];
     const callerPort = Number(body?.meshPort || 0);
-    if (cleanRemoteIp && cleanRemoteIp !== 'relay' && callerPort > 0 && callerPort <= 65535) {
+    if (cleanRemoteIp && cleanRemoteIp !== 'relay' && cleanRemoteIp !== 'cloud' && cleanRemoteIp !== '127.0.0.1' && cleanRemoteIp !== '::1' && callerPort > 0 && callerPort <= 65535) {
       lanAddresses.unshift(`${cleanRemoteIp}:${callerPort}`);
     }
 
@@ -311,6 +380,7 @@ export class MeshPeerServer {
       meshId: this.identityStore.state.meshId,
       meshSecret: this.identityStore.getMeshSecret(),
       lanAddresses,
+      publicUdpAddress: p2pUdpAddress || body?.publicUdpAddress || '',
       remoteEndpoint: body?.remoteEndpoint || '',
       relayUrl: body?.relayUrl || this.identityStore.state.relayUrl || '',
       lastSeenAt: Date.now(),
@@ -327,6 +397,7 @@ export class MeshPeerServer {
         deviceName: p.deviceName,
         platform: p.platform,
         lanAddresses: p.lanAddresses,
+        publicUdpAddress: p.publicUdpAddress || '',
         remoteEndpoint: p.remoteEndpoint,
         relayUrl: p.relayUrl,
       }));
@@ -364,7 +435,21 @@ export class MeshPeerServer {
           hlsTranscode: Boolean(transcodeInfo.available),
           hwEncoder: transcodeInfo.encoder || null,
           remotePlay: Boolean(this.onRemotePlay),
+          remoteDownload: Boolean(this.onRemoteDownload),
+          directToken: true,
         },
+      });
+    }
+
+    // 1b. ICE-style simultaneous UDP hole-punch signaling (exchanged over Cloud E2EE TLS)
+    if (method === 'POST' && pathname === '/mesh/p2p/signal') {
+      const reply = await this.onP2pSignal?.({
+        callerDeviceId,
+        publicUdpAddress: String(body?.publicUdpAddress || ''),
+      });
+      return jsonRes(200, {
+        ok: true,
+        publicUdpAddress: reply?.publicUdpAddress || '',
       });
     }
 
@@ -440,57 +525,56 @@ export class MeshPeerServer {
       return jsonRes(200, { ok: true, ...result });
     }
 
+    // 5b. Remote download queue (Send magnet from iPhone/Android to Mac/PC)
+    if (method === 'POST' && pathname === '/mesh/remote/download') {
+      if (!this.onRemoteDownload) {
+        return jsonRes(501, { error: 'Remote download not enabled on this device' });
+      }
+      const magnet = String(body?.magnet || '').trim();
+      if (!magnet.toLowerCase().startsWith('magnet:?') || magnet.length > 8192) {
+        return jsonRes(400, { error: 'Valid magnet URI is required' });
+      }
+      const result = await this.onRemoteDownload({
+        callerDeviceId,
+        magnet,
+        title: String(body?.title || '').slice(0, 200),
+      });
+      return jsonRes(200, { ok: true, ...result });
+    }
+
+    // 5c. Mint a short-lived 256-bit direct LAN/AWDL stream token so VLC/Infuse can stream natively with zero proxy buffering
+    if (method === 'POST' && pathname === '/mesh/direct/token') {
+      const itemId = String(body?.itemId || '').trim();
+      const item = this.catalog.resolveItem(itemId);
+      if (!item) return jsonRes(404, { error: 'Media item not found' });
+
+      const now = Date.now();
+      for (const [k, v] of this.directTokens) {
+        if (v.expiresAt <= now) this.directTokens.delete(k);
+      }
+      if (this.directTokens.size >= MAX_DIRECT_TOKENS) {
+        const oldestKey = this.directTokens.keys().next().value;
+        if (oldestKey) this.directTokens.delete(oldestKey);
+      }
+
+      const token = randomHex(32);
+      const expiresAt = now + DIRECT_TOKEN_TTL_MS;
+      this.directTokens.set(token, { itemId, callerDeviceId, expiresAt });
+      const rawName = String(item.fileName || 'video.mkv');
+      const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'video.mkv';
+      console.log(`[mesh:direct] minted token for ${safeName} (caller=${callerDeviceId})`);
+      return jsonRes(200, {
+        ok: true,
+        token,
+        path: `/mesh/direct/${token}/${safeName}`,
+        expiresAt,
+      });
+    }
+
     // 6. Media raw Byte-Range stream: GET/HEAD /mesh/media/:itemId
     const mediaMatch = pathname.match(/^\/mesh\/media\/([a-zA-Z0-9_-]{8,64})$/);
     if ((method === 'GET' || method === 'HEAD') && mediaMatch) {
-      const item = this.catalog.resolveItem(mediaMatch[1]);
-      if (!item) return jsonRes(404, { error: 'Media item not found' });
-
-      let stat;
-      try {
-        stat = fs.statSync(item.filePath);
-      } catch {
-        return jsonRes(404, { error: 'Media file unavailable on disk' });
-      }
-
-      const fileSize = stat.size;
-      const rangeHeader = headers['range'];
-      const commonHeaders = {
-        'content-type': item.mimeType || mimeForFile(item.fileName),
-        'accept-ranges': 'bytes',
-        'x-svorrent-filename': encodeURIComponent(item.fileName),
-        'x-svorrent-filesize': String(fileSize),
-        'cache-control': 'no-store',
-      };
-
-      if (rangeHeader) {
-        const parsed = parseHttpRange(rangeHeader, fileSize);
-        if (!parsed || parsed.invalid) {
-          return {
-            status: 416,
-            headers: { 'content-range': `bytes */${fileSize}` },
-            body: Buffer.alloc(0),
-          };
-        }
-        return {
-          status: 206,
-          headers: {
-            ...commonHeaders,
-            'content-range': `bytes ${parsed.start}-${parsed.end}/${fileSize}`,
-            'content-length': String(parsed.chunkSize),
-          },
-          streamFactory: () => fs.createReadStream(item.filePath, { start: parsed.start, end: parsed.end }),
-        };
-      }
-
-      return {
-        status: 200,
-        headers: {
-          ...commonHeaders,
-          'content-length': String(fileSize),
-        },
-        streamFactory: () => fs.createReadStream(item.filePath),
-      };
+      return this._buildMediaStreamResponse(mediaMatch[1], headers);
     }
 
     // 7. Sidecar subtitle: GET /mesh/media/:itemId/subtitle/:idx
@@ -559,5 +643,60 @@ export class MeshPeerServer {
     }
 
     return jsonRes(404, { error: 'Unknown mesh endpoint' });
+  }
+
+  _buildMediaStreamResponse(itemId, headers) {
+    const item = this.catalog.resolveItem(itemId);
+    if (!item) return jsonRes(404, { error: 'Media item not found' });
+
+    let stat;
+    try {
+      stat = fs.statSync(item.filePath);
+    } catch {
+      return jsonRes(404, { error: 'Media file unavailable on disk' });
+    }
+
+    const fileSize = stat.size;
+    const rangeHeader = headers['range'];
+    const commonHeaders = {
+      'content-type': item.mimeType || mimeForFile(item.fileName),
+      'accept-ranges': 'bytes',
+      'x-svorrent-filename': encodeURIComponent(item.fileName),
+      'x-svorrent-filesize': String(fileSize),
+      'cache-control': 'no-store',
+    };
+
+    if (rangeHeader) {
+      const parsed = parseHttpRange(rangeHeader, fileSize);
+      if (!parsed || parsed.invalid) {
+        return {
+          status: 416,
+          headers: { 'content-range': `bytes */${fileSize}` },
+          body: Buffer.alloc(0),
+        };
+      }
+      return {
+        status: 206,
+        headers: {
+          ...commonHeaders,
+          'content-range': `bytes ${parsed.start}-${parsed.end}/${fileSize}`,
+          'content-length': String(parsed.chunkSize),
+        },
+        streamFactory: () => fs.createReadStream(item.filePath, {
+          start: parsed.start,
+          end: parsed.end,
+          highWaterMark: 256 * 1024,
+        }),
+      };
+    }
+
+    return {
+      status: 200,
+      headers: {
+        ...commonHeaders,
+        'content-length': String(fileSize),
+      },
+      streamFactory: () => fs.createReadStream(item.filePath, { highWaterMark: 256 * 1024 }),
+    };
   }
 }

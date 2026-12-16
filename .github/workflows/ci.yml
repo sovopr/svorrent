@@ -34,6 +34,7 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
       android: ${{ steps.filter.outputs.android }}
+      ios: ${{ steps.filter.outputs.ios }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -52,8 +53,9 @@ jobs:
           if [ -z "$CHANGED" ]; then
             echo "code=false" >> "$GITHUB_OUTPUT"
             echo "android=false" >> "$GITHUB_OUTPUT"
+            echo "ios=false" >> "$GITHUB_OUTPUT"
           else
-            if echo "$CHANGED" | grep -qvE '^(README(\.md)?|LICENSE(\.md|\.txt)?|\.gitignore|docs/|\.github/workflows/|android/)'; then
+            if echo "$CHANGED" | grep -qvE '^(README(\.md)?|LICENSE(\.md|\.txt)?|\.gitignore|docs/|\.github/workflows/|android/|ios/)'; then
               echo "code=true" >> "$GITHUB_OUTPUT"
             else
               echo "code=false" >> "$GITHUB_OUTPUT"
@@ -62,6 +64,11 @@ jobs:
               echo "android=true" >> "$GITHUB_OUTPUT"
             else
               echo "android=false" >> "$GITHUB_OUTPUT"
+            fi
+            if echo "$CHANGED" | grep -qE '(^ios/|scripts/build-ipa\.sh|\.github/workflows/ci\.yml)'; then
+              echo "ios=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "ios=false" >> "$GITHUB_OUTPUT"
             fi
           fi
 
@@ -112,6 +119,50 @@ jobs:
       - name: Run Kotlin Unit Tests
         working-directory: android
         run: gradle testReleaseUnitTest --no-daemon
+
+  ios-suite:
+    name: iOS Swift Suite & Unsigned IPA (macos-latest)
+    runs-on: macos-latest
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Run iOS XCTest Unit Suite
+        run: |
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([A-F0-9-]+)\).*/\1/')
+          if [ -n "$SIM_ID" ]; then
+            xcodebuild test \
+              -project ios/Svorrent.xcodeproj \
+              -scheme Svorrent \
+              -sdk iphonesimulator \
+              -destination "platform=iOS Simulator,id=$SIM_ID" \
+              -derivedDataPath dist-ios/TestDerivedData \
+              CODE_SIGNING_ALLOWED=NO
+          else
+            xcodebuild build-for-testing \
+              -project ios/Svorrent.xcodeproj \
+              -scheme Svorrent \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath dist-ios/TestDerivedData \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" AD_HOC_CODE_SIGNING_ALLOWED=NO
+          fi
+
+      - name: Build & Verify Unsigned IPA
+        run: |
+          set -euo pipefail
+          bash scripts/build-ipa.sh
+          test -s dist-ios/Svorrent.ipa
+          unzip -l dist-ios/Svorrent.ipa | grep -q "Payload/Svorrent.app/Svorrent"
 
   dependency-audit:
     name: Dependency vulnerability inventory (non-gating)

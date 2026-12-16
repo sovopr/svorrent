@@ -249,6 +249,10 @@ const meshManager = new MeshManager({
   onTransferCompleted: () => {
     try { folderScanner.invalidateCache(); } catch {}
   },
+  onRemoteDownload: async ({ magnet }) => {
+    const torrent = await getOrAddTorrent(magnet, { path: DOWNLOAD_DIR });
+    return { queued: true, infoHash: torrent.infoHash, name: torrent.name || 'Starting download...' };
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -2061,6 +2065,7 @@ app.post('/api/mesh/stream/start', async (req, res) => {
       quality: req.body?.quality || 'auto',
       launchPlayer: req.body?.launchPlayer !== false,
       startTimeSec: Number(req.body?.startTimeSec) || 0,
+      forceLocal: Boolean(req.body?.forceLocal),
     });
     res.json({ success: true, stream });
   } catch (err) {

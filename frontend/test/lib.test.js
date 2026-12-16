@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applyLiveVerificationMap,
   cleanReleaseSearchQuery,
+  extractReleaseSpecs,
   filterSearchResults,
   getPageNumbers,
   getSearchFilterCounts,
+  isDeadOrFakeResult,
+  isDirectTorrentQuery,
   nextSortState,
   progressPercent,
   sortTorrentRows,
@@ -107,4 +111,49 @@ test('cleanReleaseSearchQuery and sortTorrentRows support Discover lookups and s
     { key: 'size', dir: 'desc' },
   );
   assert.deepEqual(sorted.map((x) => x.title), ['B', 'A']);
+});
+
+test('extractReleaseSpecs, hideDead/hideCam filters, multi-source matching, and live verify patching work cleanly', () => {
+  assert.deepEqual(
+    extractReleaseSpecs('Godzilla.Minus.Zero.2026.TS.1080p.HEVC.mkv').map((s) => s.label),
+    ['CAM / TS', '1080p', 'HEVC'],
+  );
+  assert.deepEqual(
+    extractReleaseSpecs('Oppenheimer.2023.2160p.UHD.BluRay.REMUX.HDR10.Atmos.mkv').map((s) => s.label),
+    ['4K', 'Remux', 'HDR', 'Atmos'],
+  );
+
+  const sample = [
+    { infoHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', title: 'Movie 2026 1080p WEB-DL x265', provider: '1337x', providers: ['1337x', 'ThePirateBay'], seeds: 120, peers: 15, health: 'verified', liveVerified: true },
+    { infoHash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', title: 'Movie 2026 TS 1080p CAMRip', provider: 'BitSearch', providers: ['BitSearch'], seeds: 12, peers: 8, health: 'verified', liveVerified: true, isCam: true },
+    { infoHash: 'cccccccccccccccccccccccccccccccccccccccc', title: 'Movie 2026 1080p BluRay', provider: 'BitSearch', providers: ['BitSearch'], seeds: 0, peers: 0, health: 'dead', liveVerified: true },
+    { infoHash: 'dddddddddddddddddddddddddddddddddddddddd', title: 'Movie 2026 1080p HD h264.exe', provider: 'BitSearch', providers: ['BitSearch'], seeds: 20, peers: 5, health: 'malware', risk: 'malware', liveVerified: true },
+  ];
+
+  assert.equal(isDeadOrFakeResult(sample[0]), false);
+  assert.equal(isDeadOrFakeResult(sample[2]), true);
+  assert.equal(isDeadOrFakeResult(sample[3]), true);
+
+  assert.equal(filterSearchResults(sample, { hideDead: true }).length, 2);
+  assert.equal(filterSearchResults(sample, { hideDead: true, hideCam: true }).length, 1);
+  // Multi-source provider filter matches merged secondary provider
+  assert.equal(filterSearchResults(sample, { source: 'ThePirateBay', hideDead: true }).length, 1);
+
+  const counts = getSearchFilterCounts(sample, { hideDead: true });
+  assert.equal(counts.hiddenDeadCount, 2);
+  assert.equal(counts.deadCount, 1);
+  assert.equal(counts.malwareCount, 1);
+  assert.equal(counts.camCount, 1);
+  assert.equal(counts.verifiedCount, 4);
+
+  const unverified = [{ infoHash: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', title: 'Film 2026 1080p', provider: 'BitSearch', seeds: 1200, peers: 1200, claimedSeeds: 1200, claimedPeers: 1200, liveVerified: false, health: 'unverified' }];
+  const patched = applyLiveVerificationMap(unverified, {
+    eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee: { liveSeeds: 0, livePeers: 0, trackersResponded: 3 },
+  });
+  assert.equal(patched[0].liveVerified, true);
+  assert.equal(patched[0].seeds, 0);
+  assert.equal(patched[0].health, 'dead');
+  assert.equal(isDirectTorrentQuery('godzilla'), false);
+  assert.equal(isDirectTorrentQuery('godzilla 2160p remux'), true);
+  assert.equal(isDirectTorrentQuery('ubuntu'), true);
 });

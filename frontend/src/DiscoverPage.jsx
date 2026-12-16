@@ -40,7 +40,7 @@ function SpotlightCard({ card, onSelect }) {
     <button
       type="button"
       className="discover-card"
-      onClick={() => onSelect(card.searchQuery || card.title)}
+      onClick={() => onSelect(card.searchQuery || card.title, card)}
       title={`Search torrents for ${card.title}`}
     >
       <div className="discover-poster-wrap">
@@ -167,7 +167,7 @@ export function DiscoverPage({ notify, onDownloadAdded, onGoSearch, isActive = f
   );
 
   const filterCounts = useMemo(
-    () => getSearchFilterCounts(torrents, { source, quality: qualityFilter }),
+    () => getSearchFilterCounts(torrents, { source, quality: qualityFilter, hideDead: true }),
     [torrents, source, qualityFilter],
   );
 
@@ -179,7 +179,7 @@ export function DiscoverPage({ notify, onDownloadAdded, onGoSearch, isActive = f
   }, [filterCounts, qualityFilter]);
 
   const rows = useMemo(() => {
-    const filtered = filterSearchResults(torrents, { source, quality: qualityFilter });
+    const filtered = filterSearchResults(torrents, { source, quality: qualityFilter, hideDead: true });
     return sortTorrentRows(filtered, sort, 'relevance');
   }, [torrents, source, qualityFilter, sort]);
 
@@ -259,7 +259,7 @@ export function DiscoverPage({ notify, onDownloadAdded, onGoSearch, isActive = f
               <SpotlightCard
                 key={`${category}-${win}-${card.id}`}
                 card={card}
-                onSelect={(term) => onGoSearch?.(term)}
+                onSelect={(term, selectedCard) => onGoSearch?.(term, selectedCard)}
               />
             ))}
           </div>

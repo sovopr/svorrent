@@ -26,6 +26,7 @@ import {
   setTorrentPaused,
   installSwarmPipelineAccelerator,
   updateCriticalFrontier,
+  updateStreamingWindow,
 } from './lib/torrents.js';
 import {
   findBestCandidateForTorrent,
@@ -56,12 +57,17 @@ import {
 import { AutoUpdater } from './lib/updater.js';
 import {
   searchFederated,
+  searchTitleCatalog,
+  isDirectTorrentQuery,
   resolveMagnet,
   discoverTorrents,
   registerDiscoverPoster,
   fetchRegisteredPoster,
   warmDiscoverCache,
+  classifySearchResultHealth,
+  rerankSearchResults,
 } from './lib/indexer.js';
+import { scrapeInfoHashesBatch, normalizeHexHashes } from './lib/tracker-scrape.js';
 
 function parseClientString(v) {
   if (!v) return 'Unknown';
@@ -206,15 +212,17 @@ const client = new WebTorrent({
   torrentPort: TORRENT_PORT,
   dhtPort: TORRENT_PORT ? TORRENT_PORT + 1 : 0,
   dht: !disablePublicDiscovery,
-  // Plexo architecture patterns for multi-interface bonding:
-  utp: false, // Must be false: uTP UDP sockets bypass TCP localAddress binding; TCP guarantees per-interface routing
-  webSeeds: false, // Disable web seeds so HTTP doesn't bypass multi-interface socket striping
-  lsd: false, // Disable local peer discovery to avoid unrouted broadcast swarms
-  natUpnp: false, // Disable UPnP port mapping
-  natPmp: false, // Disable NAT-PMP port mapping
+  // Enable uTP, NAT traversal (UPnP/NAT-PMP), LSD, and WebSeeds for full swarm reachability
+  // on single-adapter setups; NetworkManager automatically switches outgoing peers to TCP
+  // when 2+ adapters are actively bonded so per-interface socket striping stays exact.
+  utp: !disablePublicDiscovery,
+  webSeeds: !disablePublicDiscovery,
+  lsd: !disablePublicDiscovery,
+  natUpnp: !disablePublicDiscovery,
+  natPmp: !disablePublicDiscovery,
   downloadLimit: limit(process.env.DOWNLOAD_LIMIT_KB),
   uploadLimit: limit(process.env.UPLOAD_LIMIT_KB),
-  tracker: { announce: TRACKERS, wrtc: false }, // Disable WebRTC so all peers go through TCP connect hook
+  tracker: { announce: TRACKERS, wrtc: false }, // Disable WebRTC so all peers go through TCP/uTP sockets
 });
 
 client.on('error', (err) => console.error('[engine] client error:', err.message));
@@ -239,13 +247,18 @@ const folderScanner = new FolderScanner(DOWNLOAD_DIR, () => client, () => archiv
 const session = createSession(DATA_DIR);
 let shuttingDown = false;
 let restoringSession = true;
-const saveSession = () => {
+const saveSession = ({ sync = false } = {}) => {
   if (shuttingDown || restoringSession) return;
-  session.save(client.torrents);
+  if (sync) {
+    session.save(client.torrents);
+  } else {
+    session.saveAsync(client.torrents).catch(() => {});
+  }
   if (client.torrents) {
     for (const t of client.torrents) {
-      if (t.ready && t._isPermanentDownload && !t.destroyed && !t._deletedManually) {
+      if (t.ready && t._isPermanentDownload && !t.destroyed && !t._deletedManually && !t._archivedSaved) {
         archive.save(t);
+        t._archivedSaved = true;
       }
     }
   }
@@ -253,6 +266,7 @@ const saveSession = () => {
 
 function pauseTorrentAndReleaseHandles(torrent) {
   if (!torrent || torrent.destroyed) return Promise.resolve(false);
+  torrent._activeSince = null;
   setTorrentPaused(torrent, true);
   return releaseStoreFileHandlesAsync(torrent);
 }
@@ -276,7 +290,7 @@ function removeDeletedTorrent(torrent) {
   try {
     folderScanner?.invalidateCache();
   } catch {}
-  saveSession();
+  saveSession({ sync: true });
 
   return new Promise((resolve) => {
     try {
@@ -284,7 +298,7 @@ function removeDeletedTorrent(torrent) {
         try {
           folderScanner?.invalidateCache();
         } catch {}
-        saveSession();
+        saveSession({ sync: true });
         resolve();
       });
     } catch {
@@ -338,8 +352,11 @@ function startDownloadDirWatcher() {
   stopDownloadDirWatcher();
   if (shuttingDown || !DOWNLOAD_DIR || !fs.existsSync(DOWNLOAD_DIR)) return;
 
-  const onFsEvent = () => {
+  const onFsEvent = (eventType) => {
     if (shuttingDown) return;
+    // Active piece writes emit continuous 'change' events; only invalidate/reconcile on
+    // 'rename' (file create, move, or delete). The 3s interval still acts as a safety net.
+    if (eventType === 'change') return;
     if (downloadDirWatchTimer) clearTimeout(downloadDirWatchTimer);
     downloadDirWatchTimer = setTimeout(() => {
       downloadDirWatchTimer = null;
@@ -347,7 +364,7 @@ function startDownloadDirWatcher() {
         folderScanner?.invalidateCache();
       } catch {}
       reconcileDeletedDownloads();
-    }, 60).unref();
+    }, 200).unref();
   };
 
   try {
@@ -367,18 +384,23 @@ function startDownloadDirWatcher() {
 }
 
 let saveSessionTimer = null;
-const scheduleSaveSession = (delay = 2000) => {
+const scheduleSaveSession = (delay = 5000) => {
   if (shuttingDown || saveSessionTimer) return;
   saveSessionTimer = setTimeout(() => {
     saveSessionTimer = null;
     saveSession();
   }, delay);
+  saveSessionTimer.unref?.();
 };
 
+let sessionTickCount = 0;
 const sessionInterval = setInterval(() => {
+  sessionTickCount++;
   reconcileDeletedDownloads();
   releaseIdleStoreHandles();
-  saveSession();
+  if (sessionTickCount % 5 === 0) {
+    saveSession();
+  }
 }, 3 * 1000).unref();
 
 setTimeout(() => {
@@ -449,6 +471,7 @@ async function restoreSession() {
       const addOpts = {
         path: entry.path || DOWNLOAD_DIR,
         paused: !!entry.paused,
+        storeCacheSlots: 64,
       };
       if (entry.bitfield) {
         try {
@@ -501,7 +524,7 @@ process.on('unhandledRejection', (reason) => console.error('Unhandled Rejection:
 async function shutdownCleanup() {
   if (shuttingDown) return;
   console.log('\nSvorrent shutting down — saving session state...');
-  saveSession();
+  saveSession({ sync: true });
   shuttingDown = true;
   clearInterval(sessionInterval);
   clearTimeout(saveSessionTimer);
@@ -645,9 +668,144 @@ function enrichMagnetWithTrackers(magnetURI) {
   return additions.length > 0 ? `${magnetURI}&${additions.join('&')}` : magnetURI;
 }
 
+function normalizeTrackerKey(url) {
+  return String(url || '').trim().replace(/\/+$/, '');
+}
+
+function attachDiscoveryTelemetry(torrent) {
+  if (!torrent || torrent.destroyed || !torrent.discovery) return;
+  if (!torrent._trackerStats) torrent._trackerStats = new Map();
+
+  if (torrent._discoveryHookedFor !== torrent.discovery) {
+    torrent._discoveryHookedFor = torrent.discovery;
+    torrent.discovery.on('peer', (peer) => {
+      if (typeof peer === 'string' && peer.includes(':')) {
+        if (!torrent._knownPeers) torrent._knownPeers = new Set();
+        const before = torrent._knownPeers.size;
+        if (before < 250) {
+          torrent._knownPeers.add(peer);
+        }
+        if (torrent._knownPeers.size > before || before >= 250) {
+          torrent._discoveredTotal = Math.max(torrent._knownPeers.size, (torrent._discoveredTotal || 0) + 1);
+        }
+      }
+    });
+  }
+
+  const trackerClient = torrent.discovery.tracker;
+  if (trackerClient && torrent._trackerHookedFor !== trackerClient) {
+    torrent._trackerHookedFor = trackerClient;
+    trackerClient.on('update', (data) => {
+      if (!data || !data.announce) return;
+      const key = normalizeTrackerKey(data.announce);
+      if (!key) return;
+      torrent._trackerStats.set(key, {
+        url: data.announce,
+        status: 'Working',
+        seeds: Number.isFinite(Number(data.complete)) ? Math.max(0, Number(data.complete)) : 0,
+        peers: Number.isFinite(Number(data.incomplete)) ? Math.max(0, Number(data.incomplete)) : 0,
+        lastUpdate: Date.now(),
+        error: null,
+      });
+    });
+    trackerClient.on('warning', (err) => {
+      const msg = err?.message ? String(err.message) : '';
+      if (!msg) return;
+      // Match tracker URL embedded in warning message when present (e.g. "tracker.opentrackr.org")
+      const announces = Array.isArray(torrent.announce) ? torrent.announce : [];
+      for (const announceUrl of announces) {
+        try {
+          const parsed = new URL(announceUrl);
+          if (msg.includes(announceUrl) || (parsed.hostname && msg.includes(parsed.hostname))) {
+            const key = normalizeTrackerKey(announceUrl);
+            const prev = torrent._trackerStats.get(key);
+            if (!prev || prev.status !== 'Working') {
+              torrent._trackerStats.set(key, {
+                url: announceUrl,
+                status: 'Unreachable',
+                seeds: prev?.seeds ?? null,
+                peers: prev?.peers ?? null,
+                lastUpdate: Date.now(),
+                error: msg.slice(0, 120),
+              });
+            }
+          }
+        } catch {}
+      }
+    });
+  }
+}
+
+function getTorrentSwarmDiagnostics(torrent) {
+  if (!torrent || torrent.destroyed) return null;
+  attachDiscoveryTelemetry(torrent);
+
+  const isPaused = !!(torrent.paused || torrent._pausedManually);
+  const connectedPeers = torrent.wires ? torrent.wires.length : 0;
+  let connectingPeers = 0;
+  if (torrent._peers && typeof torrent._peers.values === 'function') {
+    for (const peer of torrent._peers.values()) {
+      if (peer && !peer.connected && !peer.destroyed) connectingPeers++;
+    }
+  }
+  const discoveredPeers = Math.max(
+    torrent._discoveredTotal || 0,
+    torrent._knownPeers?.size || 0,
+    torrent._peers?.size || 0,
+    connectedPeers,
+  );
+
+  let trackersWorking = 0;
+  let trackerSeeds = null;
+  let trackerPeers = null;
+  if (torrent._trackerStats) {
+    for (const entry of torrent._trackerStats.values()) {
+      if (entry.status === 'Working') {
+        trackersWorking++;
+        if (entry.seeds !== null && (trackerSeeds === null || entry.seeds > trackerSeeds)) {
+          trackerSeeds = entry.seeds;
+        }
+        if (entry.peers !== null && (trackerPeers === null || entry.peers > trackerPeers)) {
+          trackerPeers = entry.peers;
+        }
+      }
+    }
+  }
+
+  const trackersTotal = Array.isArray(torrent.announce) ? torrent.announce.length : 0;
+  const dhtNodes = client.dht?._rpc?.nodes?.toArray?.()?.length ?? client.dht?._rpc?.nodes?.length ?? 0;
+
+  let waitingSeconds = 0;
+  if (!isPaused && !torrent.done && connectedPeers === 0) {
+    const refTs = torrent._lastWireAt || torrent._activeSince || torrent._addedAt || Date.now();
+    waitingSeconds = Math.max(0, Math.floor((Date.now() - refTs) / 1000));
+  }
+
+  const confirmedZeroSeeds = trackersWorking >= 2 && trackerSeeds === 0;
+  const likelyDead = !isPaused && !torrent.done && connectedPeers === 0 && (
+    waitingSeconds >= 25 || (confirmedZeroSeeds && waitingSeconds >= 12)
+  );
+
+  return {
+    discoveredPeers,
+    connectingPeers,
+    trackerSeeds,
+    trackerPeers,
+    trackersWorking,
+    trackersTotal,
+    dhtNodes,
+    waitingSeconds,
+    confirmedZeroSeeds,
+    likelyDead,
+  };
+}
+
 function setupTorrentHooks(torrent) {
   if (!torrent || torrent._hooksConfigured) return;
   torrent._hooksConfigured = true;
+  if (!torrent._activeSince && !torrent._pausedManually && !torrent.paused) {
+    torrent._activeSince = Date.now();
+  }
 
   installSwarmPipelineAccelerator(torrent);
 
@@ -658,7 +816,11 @@ function setupTorrentHooks(torrent) {
   torrent.on('download', () => {
     if (!torrent._storeMayHaveOpenHandles) torrent._storeMayHaveOpenHandles = true;
     if (!torrent._hadFilesOnDisk) {
-      markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
+      const now = Date.now();
+      if (!torrent._lastDiskCheckAt || (now - torrent._lastDiskCheckAt) >= 2000) {
+        torrent._lastDiskCheckAt = now;
+        markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
+      }
     }
   });
 
@@ -666,47 +828,38 @@ function setupTorrentHooks(torrent) {
     if (!torrent._storeMayHaveOpenHandles) torrent._storeMayHaveOpenHandles = true;
   });
 
-  // Fast Ramp-Up: immediately unchoke and signal interest on connection
+  // Track active wires for interface attribution and fast peer redial on resume.
+  // Let WebTorrent's BEP 3 rechoker and _updateWireInterest handle choking/interest
+  // instead of blindly unchoking all wires and flooding asymmetric uplinks.
   torrent.on('wire', (wire) => {
     networkManager.trackWire(torrent, wire);
     if (torrent._pausedManually || torrent.paused) {
       wire.destroy();
       return;
     }
+    torrent._lastWireAt = Date.now();
     if (!torrent._storeMayHaveOpenHandles) torrent._storeMayHaveOpenHandles = true;
     if (wire.remoteAddress && wire.remotePort) {
       if (!torrent._knownPeers) torrent._knownPeers = new Set();
-      if (torrent._knownPeers.size < 150) {
+      if (torrent._knownPeers.size < 250) {
         torrent._knownPeers.add(`${wire.remoteAddress}:${wire.remotePort}`);
       }
     }
-    try {
-      if (typeof wire.unchoke === 'function') wire.unchoke();
-      if (typeof wire.interested === 'function') wire.interested();
-    } catch {}
   });
 
-  const recordDiscoveredPeers = () => {
-    if (torrent.discovery) {
-      torrent.discovery.on('peer', (peer) => {
-        if (typeof peer === 'string' && peer.includes(':')) {
-          if (!torrent._knownPeers) torrent._knownPeers = new Set();
-          if (torrent._knownPeers.size < 150) {
-            torrent._knownPeers.add(peer);
-          }
-        }
-      });
-    }
-  };
-  if (torrent.discovery) recordDiscoveredPeers();
-  else torrent.once('infoHash', recordDiscoveredPeers);
+  attachDiscoveryTelemetry(torrent);
+  torrent.once('infoHash', () => {
+    attachDiscoveryTelemetry(torrent);
+    queueMicrotask(() => attachDiscoveryTelemetry(torrent));
+  });
+  torrent.once('trackerAnnounce', () => attachDiscoveryTelemetry(torrent));
 
   const applyPriorities = () => {
     if (!torrent.pieces || torrent.pieces.length === 0) return;
     const lastPiece = torrent.pieces.length - 1;
     const primary = findPrimaryVideoInTorrent(torrent, torrent.path || DOWNLOAD_DIR);
 
-    // 1. Full torrent sequential download baseline
+    // 1. Full torrent rarest-first baseline so idle/partial peers always contribute swarm throughput
     torrent.select(0, lastPiece, 0);
 
     let fileStart = 0;
@@ -719,44 +872,44 @@ function setupTorrentHooks(torrent) {
     torrent._primaryEndPiece = fileEnd;
 
     const headCount = Math.min(20, fileEnd - fileStart);
-    const tailCount = Math.min(15, fileEnd - fileStart);
+    const isMp4 = primary?.name
+      ? ['.mp4', '.m4v', '.mov'].includes(path.extname(primary.name).toLowerCase())
+      : false;
+    const tailCount = Math.min(isMp4 ? 15 : 5, fileEnd - fileStart);
     const tailStart = Math.max(fileStart, fileEnd - tailCount);
 
-    // 2. High-priority stream selections: bypass sequential order so MP4 moov atom downloads immediately
+    // 2. High-priority stream selections for instant VLC playability:
+    // MP4 moov tail (priority 6) + container header head (priority 5) + sliding lookahead (priority 3)
     if (typeof torrent._select === 'function') {
-      torrent._select(tailStart, fileEnd, 5, null, true);
-      torrent._select(fileStart, fileStart + headCount, 4, null, true);
+      torrent._select(tailStart, fileEnd, isMp4 ? 6 : 3, null, true);
+      torrent._select(fileStart, fileStart + headCount, 5, null, true);
     }
 
     if (typeof torrent.critical === 'function') {
-      torrent.critical(tailStart, fileEnd);
-      torrent.critical(fileStart, fileStart + headCount);
+      if (isMp4) {
+        torrent.critical(tailStart, fileEnd);
+      }
+      torrent.critical(fileStart, Math.min(fileEnd, fileStart + Math.min(4, headCount)));
     }
 
-    updateCriticalFrontier(torrent);
+    updateStreamingWindow(torrent);
+    updateCriticalFrontier(torrent, 4);
   };
   torrent._applyPriorities = applyPriorities;
 
   const onReady = () => {
-    // Sequential Strategy: commits pieces to disk and bitfield in order so restarts/failures resume seamlessly
-    torrent.strategy = 'sequential';
+    // Hybrid strategy: rarest-first base selection maximizes swarm throughput & tit-for-tat,
+    // while high-priority head/tail + sliding lookahead selections keep VLC playback smooth.
+    torrent.strategy = 'rarest';
     if (torrent.done) {
       torrent.maxConns = 15;
     }
     if (torrent._pausedManually || torrent.paused) {
       setTorrentPaused(torrent, true);
-      saveSession();
+      saveSession({ sync: true });
       return;
     }
     applyPriorities();
-    if (torrent.wires) {
-      torrent.wires.forEach((w) => {
-        try {
-          w.unchoke();
-          w.interested();
-        } catch {}
-      });
-    }
 
     // Automatic seamless adoption:
     // If torrent was just added and has not downloaded much (< 5%), check if user has an existing partial browser download
@@ -799,6 +952,7 @@ function setupTorrentHooks(torrent) {
     }
     if (!torrent.destroyed && !torrent._deletedManually) {
       archive.save(torrent);
+      torrent._archivedSaved = true;
     }
     saveSession();
     if (torrent.done || torrent._pausedManually || torrent.paused) {
@@ -814,9 +968,12 @@ function setupTorrentHooks(torrent) {
 
   torrent.on('verified', () => {
     torrent._storeMayHaveOpenHandles = true;
-    markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
-    updateCriticalFrontier(torrent);
-    scheduleSaveSession();
+    if (!torrent._hadFilesOnDisk) {
+      markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
+    }
+    updateCriticalFrontier(torrent, 4);
+    updateStreamingWindow(torrent);
+    scheduleSaveSession(5000);
   });
 
   torrent.on('done', () => {
@@ -825,6 +982,7 @@ function setupTorrentHooks(torrent) {
     markTorrentHadFilesIfPresent(torrent, DOWNLOAD_DIR);
     downloadHistory.record(torrent);
     archive.save(torrent);
+    torrent._archivedSaved = true;
     if (settingsManager.get().autoStopSeeding) {
       console.log(`[torrent done] autoStopSeeding enabled - stopping seeding for: ${torrent.name || torrent.infoHash}`);
       pauseTorrentAndReleaseHandles(torrent);
@@ -838,7 +996,7 @@ function setupTorrentHooks(torrent) {
         }
       }, 400).unref();
     }
-    saveSession();
+    saveSession({ sync: true });
   });
 }
 
@@ -860,7 +1018,7 @@ async function addTorrent(magnetURI, opts = {}) {
 
   if (!torrent) {
     ensureDownloadDir();
-    const addOpts = { path: opts.path || DOWNLOAD_DIR };
+    const addOpts = { path: opts.path || DOWNLOAD_DIR, storeCacheSlots: 64 };
 
     if (opts.bitfield) {
       addOpts.bitfield = opts.bitfield;
@@ -899,7 +1057,8 @@ async function addTorrent(magnetURI, opts = {}) {
     setupTorrentHooks(torrent);
   }
   if (!torrent) throw new Error('Failed to add torrent');
-  saveSession();
+  browserCandidateCache.delete(torrent.infoHash);
+  saveSession({ sync: true });
   folderScanner.invalidateCache();
   return torrent;
 }
@@ -909,7 +1068,7 @@ async function addTorrent(magnetURI, opts = {}) {
 // ---------------------------------------------------------------------------
 
 // 1. Search federated indexers with bounded provider timeouts and deduplication
-function enrichSearchResults(results) {
+function enrichSearchResults(results, { query = '' } = {}) {
   const completedHashes = new Set();
   if (client && client.torrents) {
     for (const t of client.torrents) {
@@ -919,7 +1078,8 @@ function enrichSearchResults(results) {
     }
   }
 
-  return results.map((item) => {
+  return results.map((rawItem) => {
+    const item = rawItem.health ? rawItem : classifySearchResultHealth(rawItem, null, { query });
     const hash = (item.infoHash || extractInfoHash(item.magnet) || '').toLowerCase();
     const isDownloaded = Boolean(
       (hash && completedHashes.has(hash)) ||
@@ -933,7 +1093,7 @@ function enrichSearchResults(results) {
   });
 }
 
-// 1. Search Torrents across multiple providers
+// 1. Search Torrents across multiple providers with live UDP tracker verification
 app.get('/api/search', async (req, res) => {
   const query = req.query.q;
   if (!query) {
@@ -943,21 +1103,102 @@ app.get('/api/search', async (req, res) => {
   try {
     const rawLimit = req.query.limit ? parseInt(req.query.limit, 10) : undefined;
     const searchLimit = Number.isInteger(rawLimit) && rawLimit > 0 ? rawLimit : undefined;
+    const shouldVerify = !disablePublicDiscovery && req.query.verify !== '0';
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 4200);
 
-    const results = await searchFederated(query, {
-      limit: searchLimit,
+    let results = await searchFederated(query, {
       bitSearchPages: 2,
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
 
-    res.json(enrichSearchResults(results));
+    if (shouldVerify && results.length > 0) {
+      try {
+        const candidateHashes = normalizeHexHashes(
+          results.map((r) => r.infoHash || extractInfoHash(r.magnet) || ''),
+          50,
+        );
+        if (candidateHashes.length > 0) {
+          const liveMap = await scrapeInfoHashesBatch(candidateHashes, {
+            timeoutMs: 1100,
+            quorumGraceMs: 220,
+          });
+          if (liveMap.size > 0) {
+            results = results.map((item) => {
+              const hash = (item.infoHash || extractInfoHash(item.magnet) || '').toLowerCase();
+              const liveStats = hash ? liveMap.get(hash) || null : null;
+              return classifySearchResultHealth(item, liveStats, { query });
+            });
+            results = rerankSearchResults(results, query);
+          }
+        }
+      } catch (verifyErr) {
+        console.warn('[search] live tracker verify skipped:', verifyErr.message);
+      }
+    }
+
+    // Strip dead (0 live seeders) and fake/malware torrents directly so users only see active releases.
+    results = results.filter((item) => item.risk !== 'malware' && item.health !== 'malware' && item.health !== 'dead');
+
+    if (searchLimit) {
+      results = results.slice(0, searchLimit);
+    }
+
+    res.json(enrichSearchResults(results, { query }));
   } catch (error) {
     console.error('Search error:', error);
     res.status(500).json({ error: 'Failed to search torrents' });
+  }
+});
+
+// 1a. On-demand batch live tracker verification for additional search pages / Discover items
+app.post('/api/search/verify', async (req, res) => {
+  const rawHashes = Array.isArray(req.body?.hashes) ? req.body.hashes : [];
+  const hashes = normalizeHexHashes(rawHashes, 50);
+  if (hashes.length === 0 || disablePublicDiscovery) {
+    return res.json({ verified: {} });
+  }
+  try {
+    const liveMap = await scrapeInfoHashesBatch(hashes, {
+      timeoutMs: 1400,
+      quorumGraceMs: 220,
+    });
+    res.json({ verified: Object.fromEntries(liveMap) });
+  } catch (err) {
+    console.warn('[search:verify] error:', err.message);
+    res.json({ verified: {} });
+  }
+});
+
+// 1aa. Movie / TV title poster lookup (step 1 before showing torrents for a specific title)
+app.get('/api/search/titles', async (req, res) => {
+  const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (!query) {
+    return res.status(400).json({ error: 'Search query is required' });
+  }
+  if (disablePublicDiscovery || isDirectTorrentQuery(query)) {
+    return res.json({ titles: [], direct: true });
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3500);
+  try {
+    const rawTitles = await searchTitleCatalog(query, { limit: 12, signal: controller.signal });
+    clearTimeout(timeoutId);
+    const titles = rawTitles.map((card) => {
+      const posterId = registerDiscoverPoster(card.poster);
+      return {
+        ...card,
+        poster: posterId ? `/api/discover/poster?id=${posterId}` : '',
+      };
+    });
+    res.json({ titles, direct: false });
+  } catch (err) {
+    clearTimeout(timeoutId);
+    console.warn('[search:titles] error:', err.message);
+    res.json({ titles: [], direct: false });
   }
 });
 
@@ -991,11 +1232,14 @@ app.get('/api/discover', async (req, res) => {
       };
     });
 
+    const enrichedTrending = enrichSearchResults(payload.torrents)
+      .filter((item) => item.risk !== 'malware' && item.health !== 'malware' && item.health !== 'dead');
+
     res.json({
       category: payload.category,
       window: payload.window,
       spotlight,
-      torrents: enrichSearchResults(payload.torrents),
+      torrents: enrichedTrending,
     });
   } catch (error) {
     console.error('Discover error:', error);
@@ -1105,6 +1349,24 @@ app.post('/api/torrent/download', async (req, res) => {
   }
 });
 
+const browserCandidateCache = new Map(); // infoHash -> { candidate, checkedAt }
+const BROWSER_CANDIDATE_CACHE_TTL_MS = 10000;
+
+function getCachedBrowserCandidate(torrent) {
+  if (!torrent || torrent._adoptedFromBrowser || torrent.done || !torrent.infoHash) return null;
+  const now = Date.now();
+  const cached = browserCandidateCache.get(torrent.infoHash);
+  if (cached && (now - cached.checkedAt) < BROWSER_CANDIDATE_CACHE_TTL_MS) {
+    return cached.candidate;
+  }
+  const candidate = findBestCandidateForTorrent(torrent, { downloadDir: torrent.path || DOWNLOAD_DIR });
+  browserCandidateCache.set(torrent.infoHash, { candidate, checkedAt: now });
+  if (browserCandidateCache.size > 200) {
+    browserCandidateCache.delete(browserCandidateCache.keys().next().value);
+  }
+  return candidate;
+}
+
 // 4. List all downloads (active torrents + files directly in the downloads folder)
 app.get('/api/torrents', (req, res) => {
   reconcileDeletedDownloads();
@@ -1119,9 +1381,7 @@ app.get('/api/torrents', (req, res) => {
 
     const isPaused = !!(t.paused || t._pausedManually);
     const playability = assessTorrentPlayability(t, DOWNLOAD_DIR);
-    const candidate = (!t._adoptedFromBrowser && !t.done)
-      ? findBestCandidateForTorrent(t, { downloadDir: t.path || DOWNLOAD_DIR })
-      : null;
+    const candidate = getCachedBrowserCandidate(t);
 
     return {
       infoHash: t.infoHash,
@@ -1152,6 +1412,7 @@ app.get('/api/torrents', (req, res) => {
       } : null,
       adoptingBrowser: !!t._adoptingBrowser,
       adoptedFromBrowser: t._adoptedFromBrowser || null,
+      swarm: getTorrentSwarmDiagnostics(t),
     };
   });
 
@@ -1282,15 +1543,28 @@ app.get('/api/torrent/:id/nerd-stats', async (req, res) => {
     };
   }
 
+  const swarm = getTorrentSwarmDiagnostics(torrent);
   const announceUrls = torrent.announce || [];
-  const trackerList = announceUrls.map((url) => ({
-    url,
-    status: 'Announced',
-    seeds: torrent.numPeers || 0,
-    peers: torrent.wires ? torrent.wires.length : 0,
-  }));
+  const trackerList = announceUrls.map((url) => {
+    const stats = torrent._trackerStats?.get(normalizeTrackerKey(url));
+    if (stats) {
+      return {
+        url,
+        status: stats.status,
+        seeds: stats.seeds,
+        peers: stats.peers,
+        ...(stats.error ? { error: stats.error } : {}),
+      };
+    }
+    return {
+      url,
+      status: torrent.paused || torrent._pausedManually ? 'Paused' : 'Announcing',
+      seeds: null,
+      peers: null,
+    };
+  });
 
-  const dhtNodes = client.dht?._rpc?.nodes?.toArray?.()?.length ?? client.dht?._rpc?.nodes?.length ?? 0;
+  const dhtNodes = swarm?.dhtNodes ?? 0;
 
   const files = (torrent.files || []).map((f) => ({
     name: f.name,
@@ -1321,6 +1595,7 @@ app.get('/api/torrent/:id/nerd-stats', async (req, res) => {
     pieces: pieceStats,
     trackers: trackerList,
     dhtNodes,
+    swarm,
     files,
   });
 });
@@ -1482,7 +1757,7 @@ app.post('/api/torrent/:id/pause', async (req, res) => {
 
   await pauseTorrentAndReleaseHandles(torrent);
 
-  saveSession();
+  saveSession({ sync: true });
   res.json({ success: true, paused: true });
 });
 
@@ -1491,9 +1766,11 @@ app.post('/api/torrent/:id/resume', async (req, res) => {
   const torrent = await client.get(req.params.id);
   if (!torrent) return res.status(404).json({ error: 'Torrent not found' });
 
+  torrent._activeSince = Date.now();
+  torrent._lastWireAt = null;
   setTorrentPaused(torrent, false);
 
-  saveSession();
+  saveSession({ sync: true });
   res.json({ success: true, paused: false });
 });
 
@@ -1543,7 +1820,8 @@ app.post('/api/torrent/:id/delete', async (req, res) => {
       }
       folderScanner.invalidateCache();
     }
-    saveSession();
+    browserCandidateCache.delete(req.params.id);
+    saveSession({ sync: true });
     res.json({ success: true, deleted: true, filesDeleted: !!deleteFiles });
   });
 });
@@ -1797,7 +2075,9 @@ app.post('/api/torrent/:id/adopt-download', async (req, res) => {
       torrent._applyPriorities();
     }
     archive.save(torrent);
-    saveSession();
+    torrent._archivedSaved = true;
+    browserCandidateCache.delete(torrent.infoHash);
+    saveSession({ sync: true });
     res.json({
       success: true,
       adopted: {

@@ -17,7 +17,15 @@ data class SearchResultItem(
     val category: String = "Video",
     val age: String = "",
     val imdbId: String = "",
-    val detailUrl: String = ""
+    val detailUrl: String = "",
+    val claimedSeeds: Int = seeds,
+    val claimedPeers: Int = leechers,
+    val liveVerified: Boolean = false,
+    val health: String = "",
+    val healthReason: String = "",
+    val risk: String? = null,
+    val isCam: Boolean = false,
+    val providers: List<String> = if (provider.isNotBlank()) listOf(provider) else emptyList()
 )
 
 data class SpotlightCardItem(
@@ -27,7 +35,9 @@ data class SpotlightCardItem(
     val genre: String = "",
     val summary: String = "",
     val poster: String = "",
-    val searchQuery: String = title
+    val searchQuery: String = title,
+    val kind: String = "",
+    val cast: String = ""
 )
 
 data class DiscoverFeedResult(
@@ -74,7 +84,9 @@ data class TorrentItem(
     val canPlay: Boolean = false,
     val playReason: String = "Fetching metadata",
     val files: List<TorrentFileItem> = emptyList(),
-    val trackers: List<String> = emptyList()
+    val trackers: List<String> = emptyList(),
+    val waitingSeconds: Int = 0,
+    val likelyDead: Boolean = false
 )
 
 data class PeerItem(
@@ -200,7 +212,8 @@ data class SearchFilterOption(
 data class SearchFilterCounts(
     val qualityCounts: Map<String, Int>,
     val availableQualities: Map<String, Boolean>,
-    val tagCounts: Map<String, Int>
+    val tagCounts: Map<String, Int>,
+    val camCount: Int = 0
 )
 
 object SearchFilterHelper {
@@ -246,15 +259,84 @@ object SearchFilterHelper {
         RegexOption.IGNORE_CASE
     )
     private val TRAILING_PUNCT_RE = Regex("""[-:.,\s]+$""")
+    private val STRONG_CAM_RE = Regex("""(?:^|[^a-z0-9])(cam|camrip|hdcam|hqcam|hdts|telesync|tsrip|telecine|workprint|1xbet|predvd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val SHORT_CAM_RE = Regex("""(?:^|[^a-z0-9])(ts|tc|scr|wp)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val DIGITAL_SOURCE_RE = Regex("""(?:^|[^a-z0-9])(blu[\s._-]*ray|remux|bdremux|web[\s._-]*dl|webrip|bdrip|brrip)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val DIRECT_TORRENT_QUERY_RE = Regex(
+        """(?:^|[^a-z0-9])(2160p|1080[pi]|720p|480p|4k|uhd|hdr\d*|bluray|blu-ray|bdrip|brrip|web-dl|webrip|remux|x264|x265|hevc|h264|h265|av1|atmos|dts|aac|camrip|hdcam|hdts|telesync|repack|proper|s\d{1,2}e\d{1,2}|ubuntu|debian|fedora|kali|linux|windows|macos|fitgirl|dodi|codex|skidrow|keygen|crack|magnet)(?:$|[^a-z0-9])|\.(?:mkv|mp4|avi|iso|zip|rar|dmg|exe|apk|flac|mp3)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val HEX_40_RE = Regex("^[a-f0-9]{40}$", RegexOption.IGNORE_CASE)
+
+    fun isDirectTorrentQuery(query: String): Boolean {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.startsWith("magnet:?", ignoreCase = true) || HEX_40_RE.matches(trimmed)) return true
+        return DIRECT_TORRENT_QUERY_RE.containsMatchIn(trimmed)
+    }
+
+    fun isCamRelease(title: String): Boolean {
+        if (title.isBlank()) return false
+        if (STRONG_CAM_RE.containsMatchIn(title)) return true
+        return SHORT_CAM_RE.containsMatchIn(title) && !DIGITAL_SOURCE_RE.containsMatchIn(title)
+    }
+
+    fun isDeadOrFake(item: SearchResultItem): Boolean {
+        if (item.risk == "malware" || item.health == "malware" || item.health == "dead") return true
+        if (item.health.isEmpty() && item.seeds <= 0) return true
+        return false
+    }
+
+    fun extractReleaseSpecs(title: String, isCam: Boolean = false): List<String> {
+        if (title.isBlank()) return emptyList()
+        val specs = ArrayList<String>(4)
+        if (isCam || isCamRelease(title)) {
+            specs.add("CAM / TS")
+        }
+        when {
+            QUALITY_REGEXES["4k"]!!.containsMatchIn(title) -> specs.add("4K")
+            QUALITY_REGEXES["1080p"]!!.containsMatchIn(title) -> specs.add("1080p")
+            QUALITY_REGEXES["720p"]!!.containsMatchIn(title) -> specs.add("720p")
+            Regex("""(?:^|[^a-z0-9])(480p|576p|dvdrip)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE).containsMatchIn(title) -> specs.add("SD")
+        }
+        when {
+            TAG_REGEXES["remux"]!!.containsMatchIn(title) -> specs.add("Remux")
+            TAG_REGEXES["bluray"]!!.containsMatchIn(title) -> specs.add("BluRay")
+            Regex("""(?:^|[^a-z0-9])web[\s._-]*dl(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE).containsMatchIn(title) -> specs.add("WEB-DL")
+            Regex("""(?:^|[^a-z0-9])webrip(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE).containsMatchIn(title) -> specs.add("WEBRip")
+            Regex("""(?:^|[^a-z0-9])hdtv(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE).containsMatchIn(title) -> specs.add("HDTV")
+        }
+        when {
+            TAG_REGEXES["dv"]!!.containsMatchIn(title) -> specs.add("DV")
+            TAG_REGEXES["hdr"]!!.containsMatchIn(title) -> specs.add("HDR")
+        }
+        if (specs.size < 4) {
+            when {
+                TAG_REGEXES["hevc"]!!.containsMatchIn(title) -> specs.add("HEVC")
+                Regex("""(?:^|[^a-z0-9])av1(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE).containsMatchIn(title) -> specs.add("AV1")
+            }
+        }
+        if (specs.size < 4) {
+            val audioMatch = Regex("""(?:^|[^a-z0-9])(atmos|truehd)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE).find(title)
+            if (audioMatch != null) {
+                specs.add(if (audioMatch.groupValues[1].equals("atmos", ignoreCase = true)) "Atmos" else "TrueHD")
+            }
+        }
+        return specs.take(4)
+    }
 
     fun matchesFilters(
         item: SearchResultItem,
         source: String = "all",
         quality: String = "all",
-        tags: Set<String> = emptySet()
+        tags: Set<String> = emptySet(),
+        hideCam: Boolean = false
     ): Boolean {
-        if (source != "all" && !item.provider.equals(source, ignoreCase = false)) {
-            return false
+        if (hideCam && (item.isCam || isCamRelease(item.title))) return false
+        if (source != "all") {
+            val matchPrimary = item.provider.equals(source, ignoreCase = false)
+            val matchMerged = item.providers.any { it.equals(source, ignoreCase = false) }
+            if (!matchPrimary && !matchMerged) return false
         }
         val title = item.title
         val qRe = QUALITY_REGEXES[quality]
@@ -274,36 +356,40 @@ object SearchFilterHelper {
         results: List<SearchResultItem>,
         source: String = "all",
         quality: String = "all",
-        tags: Set<String> = emptySet()
+        tags: Set<String> = emptySet(),
+        hideCam: Boolean = false
     ): List<SearchResultItem> {
         if (results.isEmpty()) return emptyList()
-        return results.filter { matchesFilters(it, source, quality, tags) }
+        return results.filter { matchesFilters(it, source, quality, tags, hideCam) }
     }
 
     fun getFilterCounts(
         results: List<SearchResultItem>,
         source: String = "all",
         quality: String = "all",
-        tags: Set<String> = emptySet()
+        tags: Set<String> = emptySet(),
+        hideCam: Boolean = false
     ): SearchFilterCounts {
         val qualityCounts = QUALITY_FILTERS.associate { it.id to 0 }.toMutableMap()
         val availableQualities = QUALITY_FILTERS.associate { it.id to false }.toMutableMap()
         val tagCounts = TAG_FILTERS.associate { it.id to 0 }.toMutableMap()
+        var camCount = 0
 
         if (results.isEmpty()) {
-            return SearchFilterCounts(qualityCounts, availableQualities, tagCounts)
+            return SearchFilterCounts(qualityCounts, availableQualities, tagCounts, camCount = 0)
         }
 
         availableQualities["all"] = true
         for (item in results) {
             val title = item.title
+            if (item.isCam || isCamRelease(title)) camCount++
             for ((qId, qRe) in QUALITY_REGEXES) {
                 if (qRe.containsMatchIn(title)) {
                     availableQualities[qId] = true
                 }
             }
 
-            if (matchesFilters(item, source = source, quality = "all", tags = tags)) {
+            if (matchesFilters(item, source = source, quality = "all", tags = tags, hideCam = hideCam)) {
                 qualityCounts["all"] = (qualityCounts["all"] ?: 0) + 1
                 for ((qId, qRe) in QUALITY_REGEXES) {
                     if (qRe.containsMatchIn(title)) {
@@ -312,7 +398,7 @@ object SearchFilterHelper {
                 }
             }
 
-            if (matchesFilters(item, source = source, quality = quality, tags = tags)) {
+            if (matchesFilters(item, source = source, quality = quality, tags = tags, hideCam = hideCam)) {
                 for ((tId, tRe) in TAG_REGEXES) {
                     if (tRe.containsMatchIn(title)) {
                         tagCounts[tId] = (tagCounts[tId] ?: 0) + 1
@@ -321,7 +407,7 @@ object SearchFilterHelper {
             }
         }
 
-        return SearchFilterCounts(qualityCounts, availableQualities, tagCounts)
+        return SearchFilterCounts(qualityCounts, availableQualities, tagCounts, camCount = camCount)
     }
 
     fun cleanReleaseSearchQuery(title: String): String {

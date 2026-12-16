@@ -29,6 +29,79 @@ const DNS_KEEPALIVE_QUERY = Buffer.from([
   0x00, 0x01, // QCLASS: IN (0x0001)
 ]);
 
+// Pre-allocated XML plist payload for zero-subprocess macOS usbmuxd ListDevices check
+const USBMUX_LIST_DEVICES_PACKET = (() => {
+  const plist = '<?xml version="1.0" encoding="UTF-8"?>\n'
+    + '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    + '<plist version="1.0"><dict>'
+    + '<key>ClientVersionString</key><string>svorrent</string>'
+    + '<key>MessageType</key><string>ListDevices</string>'
+    + '<key>ProgName</key><string>svorrent</string>'
+    + '</dict></plist>';
+  const body = Buffer.from(plist, 'utf8');
+  const header = Buffer.alloc(16);
+  header.writeUInt32LE(body.length + 16, 0);
+  header.writeUInt32LE(1, 4);
+  header.writeUInt32LE(8, 8);
+  header.writeUInt32LE(1, 12);
+  return Buffer.concat([header, body]);
+})();
+
+function probeUsbmuxHasUsbDevice(connectFn = net.createConnection) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolve(val);
+    };
+
+    const sock = connectFn({ path: '/var/run/usbmuxd' });
+    const timer = setTimeout(() => done(null), 1000);
+    timer.unref?.();
+
+    let buf = Buffer.alloc(0);
+    sock.once('connect', () => {
+      try {
+        sock.write(USBMUX_LIST_DEVICES_PACKET);
+      } catch {
+        done(null);
+      }
+    });
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length >= 16) {
+        const packetLen = buf.readUInt32LE(0);
+        if (packetLen < 16 || packetLen > 256 * 1024) {
+          done(null);
+          return;
+        }
+        if (buf.length >= packetLen) {
+          const xml = buf.subarray(16, packetLen).toString('utf8');
+          done(xml.includes('<string>USB</string>'));
+        }
+      }
+    });
+    sock.once('error', () => done(null));
+    sock.once('close', () => done(null));
+  });
+}
+
+function getInterfaceSignature() {
+  const ifaces = os.networkInterfaces() || {};
+  return Object.entries(ifaces)
+    .map(([dev, addrs]) => {
+      const v4 = Array.isArray(addrs)
+        ? addrs.filter((a) => (a.family === 'IPv4' || a.family === 4) && !a.internal).map((a) => a.address).sort().join(',')
+        : '';
+      return `${dev}:${v4}`;
+    })
+    .sort()
+    .join('|');
+}
+
 function getTetherDaemonBin() {
   const privilegedSub = '/Library/PrivilegedHelperTools/com.svorrent.tetherd/svorrent-tetherd';
   if (fs.existsSync(privilegedSub)) return privilegedSub;
@@ -56,6 +129,11 @@ export function classifyInterface(name = '', device = '') {
 export function isUsableIpv4(address) {
   return net.isIPv4(address) && !address.startsWith('169.254.') &&
     address !== '0.0.0.0' && !address.startsWith('127.');
+}
+
+function normalizeIpv4(address) {
+  if (typeof address !== 'string') return '';
+  return address.startsWith('::ffff:') ? address.slice(7) : address;
 }
 
 async function getMacHardwarePortNames() {
@@ -123,17 +201,36 @@ export class NetworkManager {
     this.isTetherDaemonRunning = false;
     this.fethLinkLocalTicks = new Map();
     this.isRecoveringTether = false;
+    this._lastIfaceSignature = getInterfaceSignature();
+    this._lastLaunchctlCheckAt = 0;
+    this._rebalanceTargetId = null;
+    this._lastStarvationRebalanceAt = new Map();
+
+    // Hook net.connect first and sync transport mode immediately so even startup dials bind accurately
+    this.hookNetConnect();
+    this.syncTransportMode();
 
     // Start background scanner
     this.refreshHardwarePorts();
-    this.checkUsbTether();
+    this.checkUsbTether({ forceLaunchctl: true });
     this.checkIosDevice();
     this.tickCount = 0;
     this.intervalId = setInterval(() => {
       this.tickCount++;
-      if (this.tickCount % 5 === 0) {
+      const currentSig = getInterfaceSignature();
+      const ifaceChanged = currentSig !== this._lastIfaceSignature;
+      if (ifaceChanged) {
+        this._lastIfaceSignature = currentSig;
+      }
+
+      if (ifaceChanged || this.tickCount % 60 === 0) {
         this.refreshHardwarePorts();
-        this.checkUsbTether();
+      }
+      const tetherInterval = this.fethLinkLocalTicks.size > 0 ? 5 : 15;
+      if (ifaceChanged || this.tickCount % tetherInterval === 0) {
+        this.checkUsbTether({ forceLaunchctl: ifaceChanged });
+      }
+      if (ifaceChanged || this.tickCount % 10 === 0) {
         this.checkIosDevice();
       }
       if (this.tickCount % 3 === 0) {
@@ -142,9 +239,6 @@ export class NetworkManager {
       this.tick();
     }, 1000);
     this.intervalId.unref?.();
-
-    // Hook net.connect to bind outgoing peer sockets to local interfaces
-    this.hookNetConnect();
   }
 
   async recoverUsbTether() {
@@ -160,13 +254,13 @@ export class NetworkManager {
     }
   }
 
-  async checkUsbTether() {
+  async checkUsbTether({ forceLaunchctl = false } = {}) {
     const rawIfaces = os.networkInterfaces() || {};
     const hasConnectedFeth = Object.entries(rawIfaces).some(
       ([dev, addrs]) => dev.startsWith('feth') && Array.isArray(addrs) && addrs.some((a) => isUsableIpv4(a.address))
     );
 
-    // Avoid spawning a separate libusb enumeration every 5s when feth is already online and identified
+    // Avoid spawning a separate libusb enumeration when feth is already online and identified
     if (!hasConnectedFeth || !this.usbTetherDevice?.found) {
       try {
         const tetherBin = getTetherDaemonBin();
@@ -194,16 +288,27 @@ export class NetworkManager {
       }
     }
 
-    try {
-      const { stdout } = await execFileAsync('launchctl', ['print', 'system/com.svorrent.tetherd'], { timeout: 4000 });
-      this.isTetherDaemonRunning = stdout.includes('state = running');
-    } catch {
-      this.isTetherDaemonRunning = false;
+    const now = Date.now();
+    if (forceLaunchctl || !this._lastLaunchctlCheckAt || (now - this._lastLaunchctlCheckAt) >= 30000) {
+      this._lastLaunchctlCheckAt = now;
+      try {
+        const { stdout } = await execFileAsync('launchctl', ['print', 'system/com.svorrent.tetherd'], { timeout: 4000 });
+        this.isTetherDaemonRunning = stdout.includes('state = running');
+      } catch {
+        this.isTetherDaemonRunning = false;
+      }
     }
   }
 
   async checkIosDevice() {
     if (process.platform !== 'darwin') {
+      this.iosDevice = { found: false, detected: false, name: null, locked: false };
+      return;
+    }
+
+    // Fast pure-Node usbmuxd check (~1-2ms, zero subprocesses) before invoking Python lockdownd probe.
+    const hasUsbIos = await probeUsbmuxHasUsbDevice(this.originalConnect || net.createConnection);
+    if (hasUsbIos === false) {
       this.iosDevice = { found: false, detected: false, name: null, locked: false };
       return;
     }
@@ -365,9 +470,10 @@ except Exception as e:
   }
 
   async rescan() {
+    this._lastIfaceSignature = getInterfaceSignature();
     await Promise.allSettled([
       this.refreshHardwarePorts(),
-      this.checkUsbTether(),
+      this.checkUsbTether({ forceLaunchctl: true }),
       this.checkIosDevice(),
     ]);
     this.tick();
@@ -433,9 +539,46 @@ except Exception as e:
     if (peer?.conn) this.wireToSocket.set(wire, peer.conn);
     const socket = peer?.conn || wire.conn;
     if (!socket) return;
-    const iface = this.getAllInterfaces().find((entry) => entry.ip === socket.localAddress);
+    const localIp = normalizeIpv4(socket.localAddress);
+    const iface = localIp ? this.getAllInterfaces().find((entry) => entry.ip === localIp) : null;
     const id = iface?.id || this.socketToInterface.get(socket);
     if (id) this.wireToInterface.set(wire, id);
+  }
+
+  syncTransportMode(ifaces = null) {
+    const client = typeof this.getClient === 'function' ? this.getClient() : null;
+    if (!client) return [];
+    const list = ifaces || this.getAllInterfaces();
+    const availableActiveIds = list
+      .filter((i) => i.connected && !this.disabledIds.has(i.id))
+      .map((i) => i.id);
+
+    // Dynamic swarm connection scaling (Plexo pattern):
+    // Scales total maxConns based on the number of bonded interfaces
+    if (availableActiveIds.length > 0 && typeof client.maxConns === 'number') {
+      const targetConns = Math.max(this.baseMaxConns || 120, 60 * availableActiveIds.length);
+      if (client.maxConns !== targetConns) {
+        client.maxConns = targetConns;
+      }
+    }
+
+    // Dynamic uTP transport mode:
+    // Use uTP on a single adapter for NAT hole-punching and broader peer reachability,
+    // and switch outgoing connections to TCP-only when 2+ adapters are bonded so every
+    // peer socket binds deterministically to a specific local interface via hookNetConnect.
+    if (typeof client.utp === 'boolean') {
+      if (typeof this._utpSupportedByClient !== 'boolean') {
+        this._utpSupportedByClient = client.utp;
+      }
+      if (this._utpSupportedByClient) {
+        const shouldUseUtp = availableActiveIds.length <= 1;
+        if (client.utp !== shouldUseUtp) {
+          client.utp = shouldUseUtp;
+        }
+      }
+    }
+
+    return availableActiveIds;
   }
 
   getAllInterfaces() {
@@ -491,6 +634,13 @@ except Exception as e:
     if (available.length === 0) return null;
     if (available.length === 1) return available[0];
 
+    if (this._rebalanceTargetId) {
+      const pinned = available.find((iface) => iface.id === this._rebalanceTargetId);
+      if (pinned) {
+        return pinned;
+      }
+    }
+
     const client = typeof this.getClient === 'function' ? this.getClient() : null;
     const ifaceDownPeers = new Map();
     const ifaceTotalPeers = new Map();
@@ -505,15 +655,32 @@ except Exception as e:
     if (client?.torrents) {
       for (const t of client.torrents) {
         if (t.destroyed || t.paused) continue;
-        if (!t.done) hasActiveDownloads = true;
-        if (!t.wires) continue;
         const isDownloading = !t.done;
-        for (const wire of t.wires) {
-          if (wire.destroyed) continue;
-          const ifaceId = this.wireToInterface?.get(wire);
-          if (ifaceId && ifaceDownPeers.has(ifaceId)) {
-            if (isDownloading) {
+        if (isDownloading) hasActiveDownloads = true;
+
+        const countedSockets = new WeakSet();
+        if (t.wires) {
+          for (const wire of t.wires) {
+            if (wire.destroyed) continue;
+            const sock = this.wireToSocket?.get(wire) || wire.conn;
+            if (sock) countedSockets.add(sock);
+            const ifaceId = this.wireToInterface?.get(wire) || (sock ? this.socketToInterface?.get(sock) : null);
+            if (ifaceId && ifaceDownPeers.has(ifaceId) && isDownloading) {
               ifaceDownPeers.set(ifaceId, ifaceDownPeers.get(ifaceId) + 1);
+            }
+          }
+        }
+
+        // Also count in-flight pending outgoing sockets so initial peer bursts distribute
+        // evenly across adapters before TCP handshakes finish.
+        if (isDownloading && t._peers && typeof t._peers.values === 'function') {
+          for (const peer of t._peers.values()) {
+            if (!peer || peer.destroyed || peer.connected) continue;
+            const sock = peer.conn;
+            if (!sock || sock.destroyed || countedSockets.has(sock)) continue;
+            const pendingId = this.socketToInterface?.get(sock);
+            if (pendingId && ifaceDownPeers.has(pendingId)) {
+              ifaceDownPeers.set(pendingId, ifaceDownPeers.get(pendingId) + 1);
             }
           }
         }
@@ -569,11 +736,200 @@ except Exception as e:
     return ifaces.find((i) => i.id === ifaceId) || null;
   }
 
+  rebalanceActiveTorrents(targetIds = [], availableActiveIds = []) {
+    const client = typeof this.getClient === 'function' ? this.getClient() : null;
+    if (!client?.torrents || targetIds.length === 0 || availableActiveIds.length < 2) return 0;
+
+    // Ensure uTP is disabled and maxConns is scaled BEFORE any redial happens
+    this.syncTransportMode();
+
+    const targetSet = new Set(targetIds.filter((id) => availableActiveIds.includes(id) && !this.disabledIds.has(id)));
+    if (targetSet.size === 0) return 0;
+    const validTargets = Array.from(targetSet);
+    let redialCount = 0;
+
+    const dialOnTarget = (torrent, addr, targetId) => {
+      if (!addr || typeof torrent.addPeer !== 'function') return false;
+      const prev = this._rebalanceTargetId;
+      this._rebalanceTargetId = targetId;
+      try {
+        return Boolean(torrent.addPeer(addr));
+      } catch {
+        return false;
+      } finally {
+        this._rebalanceTargetId = prev;
+      }
+    };
+
+    for (const t of client.torrents) {
+      if (!t || t.destroyed || t.paused || t.done) continue;
+
+      // 1. Trigger immediate tracker & DHT peer discovery
+      try {
+        if (t.discovery?.tracker?._trackers) {
+          const opts = t.discovery.tracker._defaultAnnounceOpts({ event: 'started' });
+          for (const tr of t.discovery.tracker._trackers) {
+            try { tr.announce(opts); } catch {}
+          }
+        }
+        if (typeof t.discovery?._dhtAnnounce === 'function') {
+          try { t.discovery._dhtAnnounce(); } catch {}
+        }
+        if (typeof client.dht?.lookup === 'function' && t.infoHash) {
+          try { client.dht.lookup(t.infoHash); } catch {}
+        }
+      } catch {}
+
+      // Count active + pending download peers per target interface on this torrent
+      const targetLoad = new Map(validTargets.map((id) => [id, 0]));
+      const activeAddrs = new Set();
+      const activeWires = (t.wires || []).filter((w) => w && !w.destroyed);
+      for (const wire of activeWires) {
+        const remoteIp = normalizeIpv4(wire.remoteAddress);
+        if (remoteIp && wire.remotePort) activeAddrs.add(`${remoteIp}:${wire.remotePort}`);
+        const sock = this.wireToSocket?.get(wire) || wire.conn;
+        const ifaceId = this.wireToInterface?.get(wire) || (sock ? this.socketToInterface?.get(sock) : null);
+        if (ifaceId && targetLoad.has(ifaceId)) {
+          targetLoad.set(ifaceId, targetLoad.get(ifaceId) + 1);
+        }
+      }
+
+      if (t._peers && typeof t._peers.values === 'function') {
+        for (const peer of t._peers.values()) {
+          if (!peer || peer.destroyed || peer.connected) continue;
+          const sock = peer.conn;
+          if (sock && !sock.destroyed) {
+            const pendingId = this.socketToInterface?.get(sock);
+            if (pendingId && targetLoad.has(pendingId)) {
+              targetLoad.set(pendingId, targetLoad.get(pendingId) + 1);
+            }
+          }
+        }
+      }
+
+      // 2. Immediately redial idle/known peers (clearing stale disconnected entries so
+      // WebTorrent's duplicate guard and RECONNECT_WAIT backoff are bypassed).
+      const candidateKnown = new Set();
+      if (t._knownPeers) {
+        for (const addr of t._knownPeers) {
+          if (typeof addr === 'string' && !activeAddrs.has(addr)) candidateKnown.add(addr);
+        }
+      }
+      if (t._peers && typeof t._peers.entries === 'function') {
+        for (const [id, peer] of t._peers.entries()) {
+          if (!peer || peer.connected || (peer.conn && !peer.conn.destroyed)) continue;
+          const addr = peer.addr || (typeof id === 'string' && id.includes(':') ? id : null);
+          if (addr && !activeAddrs.has(addr)) candidateKnown.add(addr);
+        }
+      }
+
+      let targetCursor = 0;
+      let knownDialed = 0;
+      const maxKnownDials = 12 * validTargets.length;
+      for (const addr of candidateKnown) {
+        if (knownDialed >= maxKnownDials) break;
+        const existingPeer = t._peers?.get?.(addr);
+        if (existingPeer && !existingPeer.connected) {
+          existingPeer.retries = 99;
+          try { t.removePeer?.(addr); } catch {}
+        }
+        const targetId = validTargets[targetCursor % validTargets.length];
+        targetCursor++;
+        if (dialOnTarget(t, addr, targetId)) {
+          targetLoad.set(targetId, (targetLoad.get(targetId) || 0) + 1);
+          knownDialed++;
+          redialCount++;
+        }
+      }
+
+      // 3. Migrate a fair share of peers from overloaded adapters or unbound uTP wires
+      // onto each newly joined/starved adapter, preserving the top fastest peer on the busy link.
+      if (activeWires.length >= 2) {
+        const fairShare = Math.max(1, Math.floor(activeWires.length / availableActiveIds.length));
+        const candidates = activeWires
+          .map((wire) => {
+            const sock = this.wireToSocket?.get(wire) || wire.conn;
+            const ifaceId = this.wireToInterface?.get(wire) || (sock ? this.socketToInterface?.get(sock) : null);
+            const isUtp = Boolean(wire._utp || String(wire.type || '').toLowerCase().includes('utp'));
+            const speed = typeof wire.downloadSpeed === 'function' ? (wire.downloadSpeed() || 0) : 0;
+            const remoteIp = normalizeIpv4(wire.remoteAddress);
+            const addr = (remoteIp && wire.remotePort && net.isIPv4(remoteIp) && !remoteIp.startsWith('127.'))
+              ? `${remoteIp}:${wire.remotePort}`
+              : null;
+            return { wire, ifaceId, isUtp, speed, choked: Boolean(wire.peerChoking), addr };
+          })
+          .filter((c) => c.addr && !targetSet.has(c.ifaceId));
+
+        // Preserve the single fastest active TCP peer on the existing interface
+        let fastestNonUtp = null;
+        for (const c of candidates) {
+          if (!c.isUtp && c.speed > 0 && (!fastestNonUtp || c.speed > fastestNonUtp.speed)) {
+            fastestNonUtp = c;
+          }
+        }
+
+        const migratable = candidates
+          .filter((c) => c !== fastestNonUtp)
+          .sort((a, b) => {
+            if (a.isUtp !== b.isUtp) return a.isUtp ? -1 : 1;
+            if (a.choked !== b.choked) return a.choked ? -1 : 1;
+            return a.speed - b.speed;
+          });
+
+        let migIdx = 0;
+        for (const targetId of validTargets) {
+          const currentLoad = targetLoad.get(targetId) || 0;
+          let deficit = Math.min(6, fairShare - currentLoad);
+          while (deficit > 0 && migIdx < migratable.length) {
+            const pick = migratable[migIdx++];
+            let peerEntry = t._peers?.get?.(pick.addr);
+            if (!peerEntry && t._peers && typeof t._peers.values === 'function') {
+              peerEntry = Array.from(t._peers.values()).find((p) => p?.wire === pick.wire) || null;
+            }
+            if (peerEntry) {
+              peerEntry.retries = 99;
+              try {
+                if (typeof t.removePeer === 'function') {
+                  t.removePeer(peerEntry.id || pick.addr);
+                } else {
+                  pick.wire.destroy();
+                }
+              } catch {}
+            } else {
+              try { pick.wire.destroy(); } catch {}
+            }
+
+            if (dialOnTarget(t, pick.addr, targetId)) {
+              targetLoad.set(targetId, (targetLoad.get(targetId) || 0) + 1);
+              redialCount++;
+            }
+            deficit--;
+          }
+        }
+      }
+
+      // 4. Immediately drain queued peers onto the updated interface pool
+      if (typeof t._drain === 'function' && Array.isArray(t._queue) && t._queue.length > 0) {
+        const drainLimit = Math.min(16, t._queue.length);
+        for (let i = 0; i < drainLimit; i++) {
+          try { t._drain(); } catch { break; }
+        }
+      }
+    }
+
+    return redialCount;
+  }
+
   toggleInterface(id, enabled) {
     if (enabled) {
       this.disabledIds.delete(id);
+      const activeIds = this.syncTransportMode();
+      if (activeIds.includes(id) && activeIds.length > 1) {
+        this.rebalanceActiveTorrents([id], activeIds);
+      }
     } else {
       this.disabledIds.add(id);
+      this.syncTransportMode();
       const client = this.getClient();
       if (client?.torrents) {
         for (const t of client.torrents) {
@@ -635,45 +991,15 @@ except Exception as e:
       this.fethLinkLocalTicks.delete('usb-unassigned');
     }
 
-    const availableActiveIds = ifaces.filter((i) => i.connected && !this.disabledIds.has(i.id)).map((i) => i.id);
+    const availableActiveIds = this.syncTransportMode(ifaces);
 
     // Detect newly attached/connected interfaces to dynamically rebalance active downloading swarms
     if (!this.previousActiveIds) this.previousActiveIds = new Set(availableActiveIds);
     const newlyConnectedIds = availableActiveIds.filter((id) => !this.previousActiveIds.has(id));
     this.previousActiveIds = new Set(availableActiveIds);
 
-    if (newlyConnectedIds.length > 0 && client.torrents) {
-      for (const t of client.torrents) {
-        if (t.destroyed || t.paused) continue;
-        if (!t.done) {
-          try {
-            if (t.discovery?.tracker?._trackers) {
-              const opts = t.discovery.tracker._defaultAnnounceOpts({ event: 'started' });
-              for (const tr of t.discovery.tracker._trackers) {
-                try { tr.announce(opts); } catch {}
-              }
-            }
-            if (typeof t.discovery?._dhtAnnounce === 'function') {
-              try { t.discovery._dhtAnnounce(); } catch {}
-            }
-          } catch {}
-
-          if (t._knownPeers && t._knownPeers.size > 0) {
-            for (const addr of t._knownPeers) {
-              try { t.addPeer(addr); } catch {}
-            }
-          }
-
-          if (t.wires && t.wires.length >= 6) {
-            const wiresToRebalance = t.wires
-              .filter((w) => !w.destroyed && w.peerChoking && (typeof w.downloadSpeed !== 'function' || w.downloadSpeed() === 0))
-              .slice(0, Math.min(3, Math.floor(t.wires.length / 3)));
-            for (const wire of wiresToRebalance) {
-              try { wire.destroy(); } catch {}
-            }
-          }
-        }
-      }
+    if (newlyConnectedIds.length > 0 && availableActiveIds.length > 1) {
+      this.rebalanceActiveTorrents(newlyConnectedIds, availableActiveIds);
     }
 
     // Plexo reconcile: if an adapter was unplugged or disabled, tear down its remaining wires
@@ -687,15 +1013,6 @@ except Exception as e:
             try { wire.destroy(); } catch {}
           }
         }
-      }
-    }
-
-    // Dynamic swarm connection scaling (Plexo pattern):
-    // Scales total maxConns based on the number of bonded interfaces
-    if (availableActiveIds.length > 0 && typeof client.maxConns === 'number') {
-      const targetConns = Math.max(this.baseMaxConns, 60 * availableActiveIds.length);
-      if (client.maxConns !== targetConns) {
-        client.maxConns = targetConns;
       }
     }
 
@@ -714,7 +1031,8 @@ except Exception as e:
 
           // 1. Direct kernel localAddress match on active physical interface
           if (socket?.localAddress) {
-            const match = ifaces.find((i) => i.ip === socket.localAddress && !this.disabledIds.has(i.id));
+            const localIp = normalizeIpv4(socket.localAddress);
+            const match = ifaces.find((i) => i.ip === localIp && !this.disabledIds.has(i.id));
             if (match) ifaceId = match.id;
           }
 
@@ -727,11 +1045,14 @@ except Exception as e:
           }
 
           // 3. Reuse a previously observed assignment. Unknown sockets must
-          // not be credited to an adapter that may not have carried them.
+          // not be credited to an adapter that may not have carried them, except
+          // when only a single active adapter exists (e.g. uTP or IPv6 peers).
           if (!ifaceId || !availableActiveIds.includes(ifaceId)) {
             const existing = this.wireToInterface.get(wire);
             if (existing && availableActiveIds.includes(existing) && !this.disabledIds.has(existing)) {
               ifaceId = existing;
+            } else if (availableActiveIds.length === 1) {
+              ifaceId = availableActiveIds[0];
             }
           }
 
@@ -810,6 +1131,30 @@ except Exception as e:
       st.upHistory.push(currentUp);
       if (st.upHistory.length > 24) {
         st.upHistory.shift();
+      }
+    }
+
+    // Starvation guard: if 2+ adapters are active and an active downloading torrent has
+    // >= 3 wires while an enabled adapter is stuck at 0 active peers, proactively rebalance
+    // onto the starved adapter (with an 8s per-adapter cooldown to avoid churn).
+    if (availableActiveIds.length > 1 && newlyConnectedIds.length === 0 && client.torrents) {
+      const hasMultiPeerDownload = client.torrents.some(
+        (t) => t && !t.destroyed && !t.paused && !t.done && (t.wires?.length || 0) >= 3
+      );
+      if (hasMultiPeerDownload) {
+        if (!this._lastStarvationRebalanceAt) this._lastStarvationRebalanceAt = new Map();
+        const now = Date.now();
+        const starvedIds = availableActiveIds.filter((id) => {
+          if ((peerMap.get(id) || 0) > 0) return false;
+          const last = this._lastStarvationRebalanceAt.get(id) || 0;
+          return (now - last) >= 8000;
+        });
+        if (starvedIds.length > 0) {
+          for (const id of starvedIds) {
+            this._lastStarvationRebalanceAt.set(id, now);
+          }
+          this.rebalanceActiveTorrents(starvedIds, availableActiveIds);
+        }
       }
     }
   }

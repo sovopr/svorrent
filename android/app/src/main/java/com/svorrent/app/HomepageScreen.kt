@@ -66,7 +66,7 @@ private object PosterBitmapCache {
 }
 
 @Composable
-private fun RemotePosterImage(
+internal fun RemotePosterImage(
     url: String,
     title: String,
     modifier: Modifier = Modifier
@@ -127,7 +127,7 @@ private fun RemotePosterImage(
 
 @Composable
 fun HomepageScreen(
-    onNavigateToSearch: (String) -> Unit,
+    onNavigateToSearch: (String, SpotlightCardItem?) -> Unit,
     onMagnetAdded: () -> Unit
 ) {
     val context = LocalContext.current
@@ -268,7 +268,7 @@ fun HomepageScreen(
                 } else {
                     val cleanQ = SearchFilterHelper.cleanReleaseSearchQuery(item.title)
                     Toast.makeText(context, "Searching alternative magnets…", Toast.LENGTH_SHORT).show()
-                    onNavigateToSearch(cleanQ)
+                    onNavigateToSearch(cleanQ, null)
                 }
             } finally {
                 if (resolvingId == item.id) {
@@ -438,7 +438,7 @@ fun HomepageScreen(
                                     .clip(RoundedCornerShape(6.dp))
                                     .border(1.dp, HomepageBorder, RoundedCornerShape(6.dp))
                                     .background(HomepageSurface)
-                                    .clickable { onNavigateToSearch(card.searchQuery) }
+                                    .clickable { onNavigateToSearch(card.searchQuery, card) }
                             ) {
                                 RemotePosterImage(
                                     url = card.poster,
@@ -687,9 +687,42 @@ fun HomepageScreen(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.clickable {
-                            onNavigateToSearch(SearchFilterHelper.cleanReleaseSearchQuery(item.title))
+                            onNavigateToSearch(SearchFilterHelper.cleanReleaseSearchQuery(item.title), null)
                         }
                     )
+
+                    val specs = remember(item.title, item.isCam) {
+                        SearchFilterHelper.extractReleaseSpecs(item.title, item.isCam)
+                    }
+                    if (specs.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(5.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            specs.forEach { spec ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .border(1.dp, HomepageBorder, RoundedCornerShape(3.dp))
+                                        .background(HomepageSurface2)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        text = spec,
+                                        color = HomepageTextSecondary,
+                                        fontSize = 9.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     Spacer(modifier = Modifier.height(6.dp))
 
@@ -806,7 +839,7 @@ fun HomepageScreen(
                                     .border(1.dp, HomepageBorder, RoundedCornerShape(5.dp))
                                     .background(HomepageBgDark)
                                     .clickable {
-                                        onNavigateToSearch(SearchFilterHelper.cleanReleaseSearchQuery(item.title))
+                                        onNavigateToSearch(SearchFilterHelper.cleanReleaseSearchQuery(item.title), null)
                                     }
                                     .padding(horizontal = 8.dp),
                                 contentAlignment = Alignment.Center

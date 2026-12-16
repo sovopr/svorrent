@@ -14,3 +14,11 @@ test('normalizes hashes and preserves encoded magnet fields', () => {
 test('rejects malformed info hashes', () => {
   assert.throws(() => cleanMagnet('magnet:?xt=urn:btih:invalid'), /Invalid torrent info hash/);
 });
+
+test('deduplicates xt parameters and drops invalid non-URL trackers like tr=DHT', () => {
+  const dirty = `magnet:?xt=urn:btih:${hash.toUpperCase()}&xt=urn:btih:${hash}&dn=Test&tr=DHT&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce`;
+  const cleaned = cleanMagnet(dirty);
+  const params = new URLSearchParams(cleaned.slice(8));
+  assert.equal(params.getAll('xt').length, 1);
+  assert.deepEqual(params.getAll('tr'), ['udp://tracker.opentrackr.org:1337/announce']);
+});

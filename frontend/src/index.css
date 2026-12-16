@@ -962,6 +962,42 @@ main:focus-visible,
   margin-right: 4px;
 }
 
+.results-table td {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  height: auto;
+}
+
+.result-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.meta-age {
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+  margin-left: 2px;
+}
+
 .results-table .col-num {
   width: 82px;
   overflow: hidden;
@@ -1173,6 +1209,42 @@ main:focus-visible,
 .is-stalled .bar-fill,
 .is-meta .bar-fill {
   background: var(--text-3);
+}
+
+.is-dead .bar-fill {
+  background: var(--text-3);
+}
+
+.dl-status-warn {
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.btn-inline-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.btn-inline-search:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.tracker-status-ok {
+  color: var(--ok);
+}
+
+.tracker-status-err {
+  color: var(--danger);
 }
 
 .dl-status {
@@ -2912,6 +2984,61 @@ main:focus-visible,
   flex: none;
   font-size: 11px;
   color: var(--text-3);
+  white-space: nowrap;
+}
+
+.search-titles-step {
+  margin-top: 2px;
+}
+
+.selected-title-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.selected-title-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.selected-title-thumb {
+  width: 36px;
+  height: 54px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.selected-title-info {
+  min-width: 0;
+}
+
+.selected-title-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.selected-title-meta {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

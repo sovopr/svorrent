@@ -279,6 +279,7 @@ fun SvorrentApp() {
 
     var currentTab by remember { mutableStateOf("search") }
     var externalSearchQuery by remember { mutableStateOf<String?>(null) }
+    var externalSearchCard by remember { mutableStateOf<SpotlightCardItem?>(null) }
     var externalSearchNonce by remember { mutableStateOf(0) }
     var swarmTarget by remember { mutableStateOf<TorrentItem?>(null) }
     var detailsTarget by remember { mutableStateOf<TorrentItem?>(null) }
@@ -441,8 +442,9 @@ fun SvorrentApp() {
         ) {
             when (currentTab) {
                 "homepage" -> HomepageScreen(
-                    onNavigateToSearch = { searchQuery ->
+                    onNavigateToSearch = { searchQuery, card ->
                         externalSearchQuery = searchQuery
+                        externalSearchCard = card
                         externalSearchNonce++
                         currentTab = "search"
                     },
@@ -452,6 +454,7 @@ fun SvorrentApp() {
                 )
                 "search" -> SearchScreen(
                     externalQuery = externalSearchQuery,
+                    externalCard = externalSearchCard,
                     externalQueryNonce = externalSearchNonce,
                     onMagnetAdded = {
                         currentTab = "downloads"
@@ -463,6 +466,12 @@ fun SvorrentApp() {
                     onToggleAutoStop = { SvorrentEngine.setAutoStopSeeding(it) },
                     onOpenSwarm = { swarmTarget = it },
                     onOpenDetails = { detailsTarget = it },
+                    onSearchAlternatives = { altQuery ->
+                        externalSearchQuery = altQuery
+                        externalSearchCard = null
+                        externalSearchNonce++
+                        currentTab = "search"
+                    },
                     onPlayVideo = { torrent ->
                         val path = torrent.primaryVideoFile
                         if (path != null) {
@@ -573,6 +582,7 @@ private fun TopNavTab(
 @Composable
 fun SearchScreen(
     externalQuery: String? = null,
+    externalCard: SpotlightCardItem? = null,
     externalQueryNonce: Int = 0,
     onMagnetAdded: () -> Unit
 ) {
@@ -586,11 +596,16 @@ fun SearchScreen(
     }
 
     var query by remember { mutableStateOf("") }
+    var titles by remember { mutableStateOf<List<SpotlightCardItem>>(emptyList()) }
+    var titlesTerm by remember { mutableStateOf("") }
+    var selectedTitle by remember { mutableStateOf<SpotlightCardItem?>(null) }
+    var titlesLoading by remember { mutableStateOf(false) }
     var searchedQuery by remember { mutableStateOf("") }
     var sortBy by remember { mutableStateOf("relevance") }
     var qualityFilter by remember { mutableStateOf("all") }
     var tagFilters by remember { mutableStateOf<Set<String>>(emptySet()) }
     var sourceFilter by remember { mutableStateOf("all") }
+    var hideCam by remember { mutableStateOf(false) }
     var currentPage by remember { mutableStateOf(1) }
     val pageSize = 20
     var loading by remember { mutableStateOf(false) }
@@ -605,34 +620,31 @@ fun SearchScreen(
         qualityFilter = "all"
         tagFilters = emptySet()
         sourceFilter = "all"
+        hideCam = false
         currentPage = 1
     }
 
-    fun triggerSearch(overrideTerm: String? = null) {
-        val term = (overrideTerm ?: query).trim()
+    fun triggerTorrentSearch(overrideTerm: String, keepTitles: Boolean = false) {
+        val term = overrideTerm.trim()
         if (term.isEmpty()) return
-        if (term.startsWith("magnet:?", ignoreCase = true) || term.matches(hexHashRegex)) {
-            SvorrentEngine.addMagnet(term).onSuccess {
-                Toast.makeText(context, "Added to Downloads", Toast.LENGTH_SHORT).show()
-                query = ""
-                onMagnetAdded()
-            }.onFailure { err ->
-                Toast.makeText(context, err.message ?: "Invalid magnet", Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
 
         searchJob?.cancel()
         val gen = activeSearchGen + 1
         activeSearchGen = gen
 
         focusManager.clearFocus()
+        if (!keepTitles) {
+            titles = emptyList()
+            titlesTerm = ""
+        }
+        titlesLoading = false
         loading = true
         syncingMore = true
         error = null
         qualityFilter = "all"
         tagFilters = emptySet()
         sourceFilter = "all"
+        hideCam = false
         currentPage = 1
         results = emptyList()
         searchedQuery = ""
@@ -640,10 +652,10 @@ fun SearchScreen(
         searchJob = scope.launch {
             try {
                 val res = SearchRepository.searchStreaming(term) { partial ->
-                    if (activeSearchGen == gen && partial.isNotEmpty()) {
+                    if (activeSearchGen == gen) {
                         results = partial
                         searchedQuery = term
-                        loading = false
+                        if (partial.isNotEmpty()) loading = false
                     }
                 }
                 if (activeSearchGen == gen) {
@@ -665,33 +677,111 @@ fun SearchScreen(
         }
     }
 
+    fun triggerSearch(overrideTerm: String? = null, forceDirect: Boolean = false) {
+        val term = (overrideTerm ?: query).trim()
+        if (term.isEmpty()) return
+        if (term.startsWith("magnet:?", ignoreCase = true) || term.matches(hexHashRegex)) {
+            SvorrentEngine.addMagnet(term).onSuccess {
+                Toast.makeText(context, "Added to Downloads", Toast.LENGTH_SHORT).show()
+                query = ""
+                onMagnetAdded()
+            }.onFailure { err ->
+                Toast.makeText(context, err.message ?: "Invalid magnet", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        selectedTitle = null
+        if (forceDirect || SearchFilterHelper.isDirectTorrentQuery(term)) {
+            triggerTorrentSearch(term, keepTitles = false)
+            return
+        }
+
+        searchJob?.cancel()
+        val gen = activeSearchGen + 1
+        activeSearchGen = gen
+
+        focusManager.clearFocus()
+        titlesLoading = true
+        loading = false
+        syncingMore = false
+        error = null
+        results = emptyList()
+        searchedQuery = ""
+        titles = emptyList()
+        titlesTerm = ""
+
+        searchJob = scope.launch {
+            val cards = try {
+                DiscoverRepository.searchTitles(term, limit = 12)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (activeSearchGen != gen) return@launch
+            titlesLoading = false
+            if (cards.isNotEmpty()) {
+                titles = cards
+                titlesTerm = term
+            } else {
+                triggerTorrentSearch(term, keepTitles = false)
+            }
+        }
+    }
+
+    fun selectTitle(card: SpotlightCardItem) {
+        selectedTitle = card
+        triggerTorrentSearch(card.searchQuery.ifBlank { card.title }, keepTitles = true)
+    }
+
+    fun backToTitles() {
+        searchJob?.cancel()
+        activeSearchGen++
+        selectedTitle = null
+        results = emptyList()
+        searchedQuery = ""
+        loading = false
+        syncingMore = false
+        error = null
+    }
+
     LaunchedEffect(externalQueryNonce) {
         if (externalQueryNonce > 0 && !externalQuery.isNullOrBlank()) {
             query = externalQuery
-            triggerSearch(externalQuery)
+            selectedTitle = externalCard
+            triggerTorrentSearch(externalQuery, keepTitles = false)
         }
     }
 
     val sources = remember(results) {
-        results.map { it.provider }.filter { it.isNotBlank() }.distinct()
+        val set = LinkedHashSet<String>()
+        for (r in results) {
+            if (r.provider.isNotBlank()) set.add(r.provider)
+            for (p in r.providers) if (p.isNotBlank()) set.add(p)
+        }
+        set.toList()
     }
-    val filterCounts = remember(results, sourceFilter, qualityFilter, tagFilters) {
+    val filterCounts = remember(results, sourceFilter, qualityFilter, tagFilters, hideCam) {
         SearchFilterHelper.getFilterCounts(
             results = results,
             source = sourceFilter,
             quality = qualityFilter,
-            tags = tagFilters
+            tags = tagFilters,
+            hideCam = hideCam
         )
     }
-    val filteredResults = remember(results, sourceFilter, qualityFilter, tagFilters) {
+    val filteredResults = remember(results, sourceFilter, qualityFilter, tagFilters, hideCam) {
         SearchFilterHelper.filterResults(
             results = results,
             source = sourceFilter,
             quality = qualityFilter,
-            tags = tagFilters
+            tags = tagFilters,
+            hideCam = hideCam
         )
     }
-    val hasActiveFilters = qualityFilter != "all" || tagFilters.isNotEmpty() || sourceFilter != "all"
+    val showHideCamPill = filterCounts.camCount > 0 && (results.size > filterCounts.camCount || hideCam)
+    val hasActiveFilters = qualityFilter != "all" || tagFilters.isNotEmpty() || sourceFilter != "all" || hideCam
 
     val sortedResults = remember(filteredResults, sortBy) {
         when (sortBy) {
@@ -706,6 +796,8 @@ fun SearchScreen(
         val start = (currentPage - 1) * pageSize
         sortedResults.drop(start).take(pageSize)
     }
+    val showingTitles = selectedTitle == null && searchedQuery.isEmpty() && !loading && !titlesLoading && titles.isNotEmpty()
+    val isBusy = loading || titlesLoading
 
     Column(
         modifier = Modifier
@@ -739,7 +831,7 @@ fun SearchScreen(
                 ) {
                     if (query.isEmpty()) {
                         Text(
-                            text = "Search torrents or paste magnet…",
+                            text = "Search movies, shows, or torrents…",
                             color = TextMuted,
                             fontSize = 13.sp,
                             maxLines = 1,
@@ -767,14 +859,27 @@ fun SearchScreen(
                         tint = TextMuted,
                         modifier = Modifier
                             .size(18.dp)
-                            .clickable { query = "" }
+                            .clickable {
+                                searchJob?.cancel()
+                                activeSearchGen++
+                                query = ""
+                                titles = emptyList()
+                                titlesTerm = ""
+                                selectedTitle = null
+                                results = emptyList()
+                                searchedQuery = ""
+                                loading = false
+                                titlesLoading = false
+                                syncingMore = false
+                                error = null
+                            }
                     )
                 }
             }
 
             Button(
                 onClick = { triggerSearch() },
-                enabled = !loading && query.isNotBlank(),
+                enabled = !isBusy && query.isNotBlank(),
                 shape = RoundedCornerShape(6.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = TextPrimary,
@@ -786,7 +891,7 @@ fun SearchScreen(
                 modifier = Modifier.height(42.dp)
             ) {
                 Text(
-                    text = if (loading) "…" else "Search",
+                    text = if (isBusy) "…" else "Search",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -795,7 +900,151 @@ fun SearchScreen(
             }
         }
 
-        if (searchedQuery.isNotEmpty() || results.isNotEmpty()) {
+        selectedTitle?.let { card ->
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, BorderDark, RoundedCornerShape(6.dp))
+                    .background(SurfaceDark, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (card.poster.isNotEmpty()) {
+                    RemotePosterImage(
+                        url = card.poster,
+                        title = card.title,
+                        modifier = Modifier
+                            .width(34.dp)
+                            .height(50.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .border(1.dp, BorderDark, RoundedCornerShape(4.dp))
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = card.title,
+                        color = TextPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val meta = listOfNotNull(
+                        card.year.takeIf { it.isNotEmpty() },
+                        card.kind.ifEmpty { card.genre }.takeIf { it.isNotEmpty() },
+                        card.cast.takeIf { it.isNotEmpty() }
+                    ).joinToString(" · ")
+                    if (meta.isNotEmpty()) {
+                        Text(
+                            text = meta,
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (titles.isNotEmpty()) {
+                    CompactActionBtn(
+                        label = "All titles",
+                        onClick = { backToTitles() }
+                    )
+                }
+            }
+        }
+
+        if (showingTitles) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "${titles.size} title${if (titles.size == 1) "" else "s"} · Tap to view torrents",
+                    color = TextSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                )
+                CompactActionBtn(
+                    label = "All torrents",
+                    onClick = { triggerTorrentSearch(titlesTerm, keepTitles = true) }
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val chunked = remember(titles) { titles.chunked(3) }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 14.dp)
+            ) {
+                itemsIndexed(chunked, key = { rowIdx, row -> "$rowIdx:${row.firstOrNull()?.id ?: ""}" }) { _, rowCards ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (col in 0 until 3) {
+                            if (col < rowCards.size) {
+                                val card = rowCards[col]
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .border(1.dp, BorderDark, RoundedCornerShape(6.dp))
+                                        .background(SurfaceDark)
+                                        .clickable { selectTitle(card) }
+                                ) {
+                                    RemotePosterImage(
+                                        url = card.poster,
+                                        title = card.title,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(2f / 3f)
+                                            .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
+                                    )
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = card.title,
+                                            color = TextPrimary,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val sub = listOfNotNull(
+                                            card.year.takeIf { it.isNotEmpty() },
+                                            card.kind.ifEmpty { card.genre }.takeIf { it.isNotEmpty() }
+                                        ).joinToString(" · ")
+                                        if (sub.isNotEmpty()) {
+                                            Text(
+                                                text = sub,
+                                                color = TextMuted,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (searchedQuery.isNotEmpty() || results.isNotEmpty()) {
             Spacer(modifier = Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -824,6 +1073,12 @@ fun SearchScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (selectedTitle == null && titles.isNotEmpty()) {
+                        CompactActionBtn(
+                            label = "Titles",
+                            onClick = { backToTitles() }
+                        )
+                    }
                     listOf("relevance" to "Top Match", "seeds" to "Seeds", "size" to "Size").forEach { (key, label) ->
                         val active = sortBy == key
                         Box(
@@ -883,6 +1138,18 @@ fun SearchScreen(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (showHideCamPill) {
+                        FilterPillChip(
+                            label = "No CAM / TS ${filterCounts.camCount}",
+                            active = hideCam,
+                            accent = true,
+                            onClick = {
+                                hideCam = !hideCam
+                                currentPage = 1
+                            }
+                        )
+                    }
+
                     SearchFilterHelper.TAG_FILTERS.forEach { tf ->
                         val count = filterCounts.tagCounts[tf.id] ?: 0
                         val active = tagFilters.contains(tf.id)
@@ -959,7 +1226,7 @@ fun SearchScreen(
             Spacer(modifier = Modifier.height(10.dp))
         }
 
-        if (loading) {
+        if (isBusy) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = AccentBlue, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
             }
@@ -975,7 +1242,7 @@ fun SearchScreen(
                     text = if (results.isNotEmpty() && hasActiveFilters) {
                         "No results match your selected filters."
                     } else {
-                        "Nothing found for \"$searchedQuery\". Try fewer or different keywords."
+                        "No active torrents found for \"$searchedQuery\"."
                     },
                     color = TextSecondary,
                     fontSize = 13.sp,
@@ -985,6 +1252,11 @@ fun SearchScreen(
                     CompactActionBtn(
                         label = "Reset filters",
                         onClick = { resetFilters() }
+                    )
+                } else if (selectedTitle != null && titles.isNotEmpty()) {
+                    CompactActionBtn(
+                        label = "Back to all titles",
+                        onClick = { backToTitles() }
                     )
                 }
             }
@@ -1004,6 +1276,13 @@ fun SearchScreen(
                             (item.infoHash.isNotEmpty() && activeDownloadHashes.contains(item.infoHash.lowercase())) ||
                                 DownloadHistoryManager.isItemDownloaded(item)
                         }
+                        val specs = remember(item.title, item.isCam, item.health) {
+                            val list = ArrayList<String>(5)
+                            if (item.health == "inflated") list.add("Low live seeds")
+                            else if (item.health == "low") list.add("Low seeds")
+                            list.addAll(SearchFilterHelper.extractReleaseSpecs(item.title, item.isCam))
+                            list
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1017,6 +1296,35 @@ fun SearchScreen(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (specs.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    specs.forEach { spec ->
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .border(1.dp, BorderDark, RoundedCornerShape(3.dp))
+                                                .background(Surface2Dark)
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = spec,
+                                                color = TextSecondary,
+                                                fontSize = 9.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             Spacer(modifier = Modifier.height(6.dp))
 
                             Row(
@@ -1186,20 +1494,21 @@ fun SearchScreen(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "Search public torrents",
+                        text = "Search movies, shows, or torrents",
                         color = TextSecondary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Enter a query above or paste a magnet link to start downloading over Wi-Fi + Mobile Data.",
+                        text = "Enter a title to browse posters, or paste a magnet link to start downloading over Wi-Fi + Mobile Data.",
                         color = TextMuted,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center
                     )
                 }
             }
+        }
         }
     }
 }
@@ -1211,6 +1520,7 @@ fun DownloadsScreen(
     onToggleAutoStop: (Boolean) -> Unit,
     onOpenSwarm: (TorrentItem) -> Unit,
     onOpenDetails: (TorrentItem) -> Unit,
+    onSearchAlternatives: (String) -> Unit = {},
     onPlayVideo: (TorrentItem) -> Unit
 ) {
     val context = LocalContext.current
@@ -1408,6 +1718,8 @@ fun DownloadsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val leftText = when {
+                                t.likelyDead && !t.paused && !t.done -> "No reachable peers (${t.waitingSeconds}s)"
+                                !t.ready && t.waitingSeconds >= 4 -> "Fetching metadata · searching (${t.waitingSeconds}s)"
                                 !t.ready -> "Fetching metadata…"
                                 t.paused -> "${String.format(java.util.Locale.US, "%.1f", pct)}% · Paused"
                                 t.done -> "100% · ${if (t.paused) "Stopped" else "Seeding"}"
@@ -1459,6 +1771,13 @@ fun DownloadsScreen(
                                     label = "▶ Play",
                                     enabled = t.canPlay,
                                     onClick = { onPlayVideo(t) }
+                                )
+                            } else if (t.likelyDead && !t.paused && !t.done) {
+                                CompactActionBtn(
+                                    label = "Find alternatives",
+                                    onClick = {
+                                        onSearchAlternatives(SearchFilterHelper.cleanReleaseSearchQuery(t.name))
+                                    }
                                 )
                             }
 

@@ -264,4 +264,184 @@ class SvorrentFeaturesTest {
             baseDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testBitSearchFixSafetyClassificationSpecsAndTitleSearch() {
+        val hash = "cd327245a48bfdad3cd8f568456361c169a27b56"
+        val bitSearchHtml = """
+            <div class="torrent-result-card">
+              <h3><a href="/torrent/123">Godzilla.Minus.Zero.2026.TS.1080p.mkv</a></h3>
+              <div class="torrent-result-meta">
+                <span><i class="fas fa-download"></i><span>4.59 GB</span></span>
+                <span><i class="fas fa-calendar"></i><span>11/18/2026</span></span>
+              </div>
+              <div class="torrent-result-meta">
+                <span class="text-green-600"><i class="fas fa-arrow-up"></i><span class="font-medium"><span data-swarm-id="123" data-swarm-field="seeders">4</span></span><span>seeders</span></span>
+                <span class="text-red-600"><i class="fas fa-arrow-down"></i><span class="font-medium"><span data-swarm-id="123" data-swarm-field="leechers">18</span></span><span>leechers</span></span>
+                <span class="text-blue-600"><i class="fas fa-download"></i><span class="font-medium">3037</span><span>downloads</span></span>
+              </div>
+              <a href="magnet:?xt=urn:btih:${hash.uppercase()}&amp;xt=urn:btih:$hash&amp;dn=Godzilla&amp;tr=DHT&amp;tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce">Magnet</a>
+            </div>
+        """.trimIndent()
+
+        val nowMs = java.text.SimpleDateFormat("MM/dd/yyyy", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }.parse("11/25/2026")!!.time
+        val parsed = SearchRepository.parseBitSearchHtml(bitSearchHtml, nowMs)
+        assertEquals(1, parsed.size)
+        assertEquals(4, parsed[0].seeds)
+        assertEquals(18, parsed[0].leechers)
+        assertEquals("7 days ago", parsed[0].age)
+        assertFalse(parsed[0].magnet.contains("tr=DHT"))
+
+        // Malware & cross-provider alias filtering + dead swarm removal
+        val sharedMalwareHash = "2eff0f5e5b000000000000000000000000000001"
+        val healthyHash = "1111111111111111111111111111111111111111"
+        val deadHash = "2222222222222222222222222222222222222222"
+        val raw = listOf(
+            SearchResultItem(
+                id = sharedMalwareHash,
+                title = "Godzilla Minus Zero 2026 1080p HD h264- ETHEL",
+                sizeBytes = 1_800_000_000L,
+                sizeFormatted = "1.8 GB",
+                seeds = 69,
+                leechers = 700,
+                provider = "extto.org",
+                infoHash = sharedMalwareHash,
+                magnet = "magnet:?xt=urn:btih:$sharedMalwareHash"
+            ),
+            SearchResultItem(
+                id = sharedMalwareHash,
+                title = "Godzilla Minus Zero 2026 1080p HD h264- ETHEL.exe",
+                sizeBytes = 1_800_000_000L,
+                sizeFormatted = "1.8 GB",
+                seeds = 61,
+                leechers = 600,
+                provider = "Torrents.csv",
+                infoHash = sharedMalwareHash,
+                magnet = "magnet:?xt=urn:btih:$sharedMalwareHash"
+            ),
+            SearchResultItem(
+                id = deadHash,
+                title = "Godzilla Minus Zero 2026 1080p BluRay x264",
+                sizeBytes = 4_000_000_000L,
+                sizeFormatted = "4.0 GB",
+                seeds = 2905,
+                leechers = 2905,
+                provider = "BitSearch",
+                infoHash = deadHash,
+                magnet = "magnet:?xt=urn:btih:$deadHash"
+            ),
+            SearchResultItem(
+                id = healthyHash,
+                title = "Godzilla Minus Zero 2026 1080p WEB-DL HEVC",
+                sizeBytes = 3_500_000_000L,
+                sizeFormatted = "3.5 GB",
+                seeds = 315,
+                leechers = 120,
+                provider = "extto.org",
+                infoHash = healthyHash,
+                magnet = "magnet:?xt=urn:btih:$healthyHash"
+            )
+        )
+        val liveMap = mapOf(
+            sharedMalwareHash to LiveSwarmStats(liveSeeds = 65, livePeers = 737, trackersResponded = 4),
+            deadHash to LiveSwarmStats(liveSeeds = 0, livePeers = 0, trackersResponded = 4),
+            healthyHash to LiveSwarmStats(liveSeeds = 275, livePeers = 110, trackersResponded = 4)
+        )
+        val ranked = SearchRepository.deduplicateAndRank(
+            rawResults = raw,
+            lowerQuery = "godzilla minus zero",
+            queryTokens = listOf("godzilla", "minus", "zero"),
+            liveStatsMap = liveMap,
+            dropDeadAndFake = true
+        )
+        assertEquals(1, ranked.size)
+        assertEquals(healthyHash, ranked[0].infoHash)
+        assertEquals(275, ranked[0].seeds)
+        assertTrue(ranked[0].liveVerified)
+
+        // Release specs, CAM detection, and direct torrent query detection
+        assertEquals(listOf("CAM / TS", "1080p", "HEVC"), SearchFilterHelper.extractReleaseSpecs("Godzilla.2026.TS.1080p.HEVC.mkv"))
+        assertFalse(SearchFilterHelper.isDirectTorrentQuery("godzilla"))
+        assertTrue(SearchFilterHelper.isDirectTorrentQuery("godzilla 1080p web-dl"))
+        assertTrue(SearchFilterHelper.isDirectTorrentQuery("ubuntu 24.04"))
+
+        // IMDb title poster search parsing
+        val imdbJson = """
+            {
+              "d": [
+                { "id": "tt32561550", "l": "Godzilla x Kong: Supernova", "y": 2027, "q": "feature", "s": "Sam Neill", "i": { "imageUrl": "https://m.media-amazon.com/images/M/a._V1_.jpg" } },
+                { "id": "tt23289160", "l": "Godzilla Minus One", "y": 2023, "q": "feature", "s": "Minami Hamabe", "i": { "imageUrl": "https://m.media-amazon.com/images/M/b._V1_.jpg" } },
+                { "id": "tt9999999", "l": "Godzilla Game", "y": 2015, "qid": "videoGame", "i": { "imageUrl": "https://m.media-amazon.com/images/M/c._V1_.jpg" } }
+              ]
+            }
+        """.trimIndent()
+        val cards = DiscoverRepository.parseImdbTitleSearch(imdbJson, "godzilla", limit = 12, currentYear = 2026)
+        assertEquals(2, cards.size)
+        assertEquals("Godzilla Minus One", cards[0].title)
+        assertEquals("Godzilla Minus One 2023", cards[0].searchQuery)
+        assertEquals("Godzilla x Kong: Supernova", cards[1].title)
+    }
+
+    @Test
+    fun testTrackerScrapeClientBep15LoopbackUdp() {
+        val h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val server = java.net.DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val worker = Thread {
+            val buf = ByteArray(1500)
+            while (!server.isClosed) {
+                try {
+                    val pkt = java.net.DatagramPacket(buf, buf.size)
+                    server.receive(pkt)
+                    if (pkt.length < 16) continue
+                    val bb = java.nio.ByteBuffer.wrap(pkt.data, 0, pkt.length).order(java.nio.ByteOrder.BIG_ENDIAN)
+                    bb.long // protocolId or connId
+                    val action = bb.int
+                    val txId = bb.int
+                    if (action == 0) {
+                        val res = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.BIG_ENDIAN)
+                        res.putInt(0)
+                        res.putInt(txId)
+                        res.putLong(0x0102030405060708L)
+                        val arr = res.array()
+                        server.send(java.net.DatagramPacket(arr, arr.size, pkt.address, pkt.port))
+                    } else if (action == 2) {
+                        val count = (pkt.length - 16) / 20
+                        val res = java.nio.ByteBuffer.allocate(8 + count * 12).order(java.nio.ByteOrder.BIG_ENDIAN)
+                        res.putInt(2)
+                        res.putInt(txId)
+                        for (i in 0 until count) {
+                            val seeds = if (i == 0) 88 else 0
+                            val peers = if (i == 0) 14 else 0
+                            res.putInt(seeds)
+                            res.putInt(200)
+                            res.putInt(peers)
+                        }
+                        val arr = res.array()
+                        server.send(java.net.DatagramPacket(arr, arr.size, pkt.address, pkt.port))
+                    }
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val res = TrackerScrapeClient.scrapeSingleTrackerBlocking(
+                UdpScrapeTracker("udp://127.0.0.1:$port/announce", "127.0.0.1", port),
+                listOf(h1, h2),
+                timeoutMs = 1500
+            )
+            assertNotNull(res)
+            assertEquals(88, res!![h1]?.seeds)
+            assertEquals(14, res[h1]?.peers)
+            assertEquals(0, res[h2]?.seeds)
+        } finally {
+            server.close()
+            worker.join(300)
+        }
+    }
 }

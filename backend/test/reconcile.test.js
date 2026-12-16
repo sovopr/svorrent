@@ -586,3 +586,56 @@ test('server removes manually deleted downloads at runtime and across restarts w
     fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test('createSession skips unchanged writes and saveAsync persists updates cleanly', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'svorrent-session-dirty-'));
+  try {
+    const session = createSession(dataDir);
+    const torrent = {
+      _isPermanentDownload: true,
+      infoHash: 'a'.repeat(40),
+      magnetURI: `magnet:?xt=urn:btih:${'a'.repeat(40)}`,
+      name: 'Movie.mkv',
+      path: '/tmp/dl',
+      ready: true,
+      done: false,
+      _hadFilesOnDisk: true,
+      files: [{ path: 'Movie.mkv' }],
+      torrentFile: Buffer.from('fake-torrent-bytes'),
+      bitfield: { buffer: Buffer.from([0x01]) },
+    };
+
+    assert.equal(session.save([torrent]), true);
+    // Unchanged state skips redundant synchronous write
+    assert.equal(session.save([torrent]), false);
+    assert.equal(await session.saveAsync([torrent]), false);
+
+    // Mutating bitfield triggers async save and updates session.json on disk
+    torrent.bitfield = { buffer: Buffer.from([0x03]) };
+    assert.equal(await session.saveAsync([torrent]), true);
+    const reloaded = session.load();
+    assert.equal(reloaded.length, 1);
+    assert.equal(reloaded[0].bitfield, Buffer.from([0x03]).toString('base64'));
+
+    // Pre-metadata torrentFile stub (ready=false, no info) must not be persisted or cached over real metadata
+    const preMeta = {
+      _isPermanentDownload: true,
+      infoHash: 'b'.repeat(40),
+      magnetURI: `magnet:?xt=urn:btih:${'b'.repeat(40)}`,
+      name: 'Pending.mkv',
+      path: '/tmp/dl',
+      ready: false,
+      done: false,
+      torrentFile: Buffer.from('metadata-less-stub'),
+    };
+    assert.equal(session.save([preMeta]), true);
+    assert.equal(session.load()[0].torrentFile, null);
+
+    preMeta.ready = true;
+    preMeta.torrentFile = Buffer.from('full-metadata-torrent');
+    assert.equal(session.save([preMeta]), true);
+    assert.equal(session.load()[0].torrentFile, Buffer.from('full-metadata-torrent').toString('base64'));
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

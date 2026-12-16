@@ -77,23 +77,64 @@ export function estimateDuration(fileLength) {
   return Math.max(1800, Math.min(7200, Math.round(fileLength / (0.44 * 1024 * 1024))));
 }
 
+// Cache for MP4 head moov-atom scans so /api/torrents polling never reads 8 MB synchronously every 1.5s.
+// Key: `${filePath}:${maxScanBytes}` -> { hasMoov, size, mtimeMs, checkedAt, finalized }
+const moovHeadCache = new Map();
+const MOOV_NEGATIVE_RECHECK_MS = 5000;
+
 /**
  * Check if the MP4 moov atom is located near the start of the file (faststart).
  */
-export function hasMoovAtBeginning(filePath, maxScanBytes = 8 * 1024 * 1024) {
+export function hasMoovAtBeginning(filePath, maxScanBytes = 8 * 1024 * 1024, options = {}) {
   try {
-    if (!filePath || !fs.existsSync(filePath)) return false;
-    const fd = fs.openSync(filePath, 'r');
-    const stat = fs.fstatSync(fd);
+    if (!filePath) return false;
+    const stat = fs.statSync(filePath);
     const toRead = Math.min(stat.size, maxScanBytes);
     if (toRead < 32) {
-      fs.closeSync(fd);
       return false;
     }
-    const buf = Buffer.alloc(toRead);
-    fs.readSync(fd, buf, 0, toRead, 0);
-    fs.closeSync(fd);
-    return buf.includes('moov');
+
+    const cacheKey = `${filePath}:${maxScanBytes}`;
+    const now = Date.now();
+    const cached = moovHeadCache.get(cacheKey);
+    if (cached) {
+      // Once moov is detected in the file prefix and the file did not shrink, keep true without re-reading
+      if (cached.hasMoov && stat.size >= cached.size) {
+        return true;
+      }
+      // Once the full scanned prefix was verified contiguous on disk and lacked moov, no re-read is needed
+      if (!cached.hasMoov && cached.finalized && stat.size >= cached.size) {
+        return false;
+      }
+      if (cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        return cached.hasMoov;
+      }
+      if (!cached.hasMoov && !options.headVerified && (now - cached.checkedAt) < MOOV_NEGATIVE_RECHECK_MS) {
+        return false;
+      }
+    }
+
+    const fd = fs.openSync(filePath, 'r');
+    let hasMoov = false;
+    try {
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, 0);
+      hasMoov = buf.subarray(0, bytesRead).includes('moov');
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    moovHeadCache.set(cacheKey, {
+      hasMoov,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      checkedAt: now,
+      finalized: Boolean(!hasMoov && options.headVerified && toRead >= maxScanBytes),
+    });
+    if (moovHeadCache.size > 500) {
+      moovHeadCache.delete(moovHeadCache.keys().next().value);
+    }
+    return hasMoov;
   } catch {
     return false;
   }
@@ -284,7 +325,8 @@ export function assessTorrentPlayability(torrent, downloadDir) {
   const isMp4 = ['.mp4', '.m4v', '.mov'].includes(path.extname(primary.name || '').toLowerCase());
   let tailReady = true;
   if (isMp4 && torrent.bitfield && torrent.pieceLength > 0) {
-    if (!hasMoovAtBeginning(primary.fullPath)) {
+    const headVerified = bufferedBytes >= 8 * 1024 * 1024;
+    if (!hasMoovAtBeginning(primary.fullPath, 8 * 1024 * 1024, { headVerified })) {
       const fileOffset = typeof primary.file?.offset === 'number' ? primary.file.offset : 0;
       const lastPieceOfFile = typeof primary.file?._endPiece === 'number'
         ? primary.file._endPiece

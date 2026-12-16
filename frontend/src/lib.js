@@ -147,8 +147,160 @@ export const SEARCH_TAG_FILTERS = [
 const QUALITY_FILTER_MAP = new Map(SEARCH_QUALITY_FILTERS.map((f) => [f.id, f]));
 const TAG_FILTER_MAP = new Map(SEARCH_TAG_FILTERS.map((f) => [f.id, f]));
 
-export function matchesSearchFilters(item, { source = 'all', quality = 'all', tags = [] } = {}) {
-  if (source !== 'all' && item.provider !== source) return false;
+const STRONG_CAM_TITLE_RE = /(?:^|[^a-z0-9])(cam|camrip|hdcam|hqcam|hdts|telesync|tsrip|telecine|workprint|1xbet|predvd)(?:$|[^a-z0-9])/i;
+const SHORT_CAM_TITLE_RE = /(?:^|[^a-z0-9])(ts|tc|scr|wp)(?:$|[^a-z0-9])/i;
+const DIGITAL_SOURCE_TITLE_RE = /(?:^|[^a-z0-9])(blu[\s._-]*ray|remux|bdremux|web[\s._-]*dl|webrip|bdrip|brrip)(?:$|[^a-z0-9])/i;
+const SPECIALTY_PROVIDERS = new Set(['RuTracker', 'TokyoTosho', 'Sukebei', 'Nyaa']);
+
+export function isCamRelease(item) {
+  if (typeof item?.isCam === 'boolean') return item.isCam;
+  const title = String(item?.title || '');
+  if (STRONG_CAM_TITLE_RE.test(title)) return true;
+  return SHORT_CAM_TITLE_RE.test(title) && !DIGITAL_SOURCE_TITLE_RE.test(title);
+}
+
+export function isDeadOrFakeResult(item) {
+  if (!item) return false;
+  if (item.risk === 'malware' || item.health === 'malware' || item.health === 'dead') return true;
+  if (!item.health && formatSwarmCount(item.seeds) === 0) return true;
+  return false;
+}
+
+export function extractReleaseSpecs(title, { isCam = false } = {}) {
+  const text = String(title || '');
+  if (!text) return [];
+  const specs = [];
+
+  if (isCam || isCamRelease({ title: text })) {
+    specs.push({ label: 'CAM / TS', tone: 'warn' });
+  }
+
+  if (/(?:^|[^a-z0-9])(2160p|4k|uhd)(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: '4K', tone: 'neutral' });
+  } else if (/(?:^|[^a-z0-9])(1080[pi]|full[\s._-]?hd|fhd)(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: '1080p', tone: 'neutral' });
+  } else if (/(?:^|[^a-z0-9])720p(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: '720p', tone: 'neutral' });
+  } else if (/(?:^|[^a-z0-9])(480p|576p|dvdrip)(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: 'SD', tone: 'neutral' });
+  }
+
+  if (/(?:^|[^a-z0-9])(remux|bdremux|uhd[\s._-]*remux)(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: 'Remux', tone: 'neutral' });
+  } else if (/(?:^|[^a-z0-9])(blu[\s._-]*ray|bdrip|brrip)(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: 'BluRay', tone: 'neutral' });
+  } else if (/(?:^|[^a-z0-9])web[\s._-]*dl(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: 'WEB-DL', tone: 'neutral' });
+  } else if (/(?:^|[^a-z0-9])webrip(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: 'WEBRip', tone: 'neutral' });
+  } else if (/(?:^|[^a-z0-9])hdtv(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: 'HDTV', tone: 'neutral' });
+  }
+
+  if (/(?:^|[^a-z0-9])(dolby[\s._-]*vision|dovi|dv)(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: 'DV', tone: 'neutral' });
+  } else if (/(?:^|[^a-z0-9])(hdr10\+|hdr10|hdr|hlg)(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: 'HDR', tone: 'neutral' });
+  }
+
+  if (specs.length < 4) {
+    if (/(?:^|[^a-z0-9])(hevc|x265|h[\s._-]*265)(?:$|[^a-z0-9])/i.test(text)) {
+      specs.push({ label: 'HEVC', tone: 'neutral' });
+    } else if (/(?:^|[^a-z0-9])av1(?:$|[^a-z0-9])/i.test(text)) {
+      specs.push({ label: 'AV1', tone: 'neutral' });
+    }
+  }
+
+  if (specs.length < 4 && /(?:^|[^a-z0-9])(atmos|truehd)(?:$|[^a-z0-9])/i.test(text)) {
+    specs.push({ label: /atmos/i.test(text) ? 'Atmos' : 'TrueHD', tone: 'neutral' });
+  }
+
+  return specs.slice(0, 4);
+}
+
+export function formatSeedRatioHint(seeds, peers) {
+  const s = formatSwarmCount(seeds);
+  const p = formatSwarmCount(peers);
+  if (s === 0) return p > 0 ? '0 seeders (leechers only)' : 'No active swarm';
+  if (p === 0) return 'High availability (0 leechers)';
+  const ratio = s / p;
+  if (ratio >= 2) return `${ratio >= 10 ? Math.round(ratio) : ratio.toFixed(1)}x seed/leech ratio (fast)`;
+  if (ratio >= 0.5) return `${ratio.toFixed(1)}x seed/leech ratio`;
+  return `${ratio.toFixed(2)}x seed/leech ratio (heavy demand)`;
+}
+
+export function applyLiveVerificationMap(items, verifiedMap) {
+  if (!Array.isArray(items) || !verifiedMap || typeof verifiedMap !== 'object') return items;
+  let changed = false;
+  const next = items.map((item) => {
+    const hash = item?.infoHash?.toLowerCase();
+    const live = hash ? verifiedMap[hash] : null;
+    if (!live || !live.trackersResponded) return item;
+
+    const claimedSeeds = formatSwarmCount(item.claimedSeeds ?? item.seeds);
+    const claimedPeers = formatSwarmCount(item.claimedPeers ?? item.peers);
+    const liveSeeds = formatSwarmCount(live.liveSeeds);
+    const livePeers = formatSwarmCount(live.livePeers);
+    const trackersResponded = Number(live.trackersResponded) || 0;
+    const providers = Array.isArray(item.providers) && item.providers.length > 0
+      ? item.providers
+      : item.provider ? [item.provider] : [];
+
+    const isSpecialtyFallback =
+      liveSeeds === 0 &&
+      livePeers === 0 &&
+      claimedSeeds >= 25 &&
+      providers.some((p) => SPECIALTY_PROVIDERS.has(p));
+
+    if (isSpecialtyFallback) return item;
+
+    changed = true;
+    let health = 'verified';
+    let healthReason = `Verified live across ${trackersResponded} tracker${trackersResponded === 1 ? '' : 's'}`;
+    if (item.risk === 'malware' || item.health === 'malware') {
+      health = 'malware';
+      healthReason = item.healthReason || 'Suspicious executable file';
+    } else if (liveSeeds === 0) {
+      health = 'dead';
+      healthReason = livePeers > 0
+        ? `0 live seeders across ${trackersResponded} trackers (${livePeers} leechers only)`
+        : `Confirmed 0 live seeders across ${trackersResponded} tracker${trackersResponded === 1 ? '' : 's'}`;
+    } else if (liveSeeds < 15 && claimedSeeds >= 50 && claimedSeeds >= liveSeeds * 8) {
+      health = 'inflated';
+      healthReason = `Live trackers report ${liveSeeds} seed${liveSeeds === 1 ? '' : 's'} (indexer claimed ${claimedSeeds.toLocaleString()})`;
+    } else if (liveSeeds < 5) {
+      health = 'low';
+      healthReason = `Low live swarm (${liveSeeds} seed${liveSeeds === 1 ? '' : 's'} across ${trackersResponded} tracker${trackersResponded === 1 ? '' : 's'})`;
+    }
+
+    return {
+      ...item,
+      seeds: liveSeeds,
+      peers: livePeers,
+      claimedSeeds,
+      claimedPeers,
+      liveVerified: true,
+      liveSeeds,
+      livePeers,
+      trackersResponded,
+      health,
+      healthReason,
+    };
+  });
+  return changed ? next : items;
+}
+
+export function matchesSearchFilters(
+  item,
+  { source = 'all', quality = 'all', tags = [], hideDead = false, hideCam = false } = {},
+) {
+  if (hideDead && isDeadOrFakeResult(item)) return false;
+  if (hideCam && isCamRelease(item)) return false;
+  if (source !== 'all') {
+    const matchesPrimary = item.provider === source;
+    const matchesMerged = Array.isArray(item.providers) && item.providers.includes(source);
+    if (!matchesPrimary && !matchesMerged) return false;
+  }
   const title = String(item.title || '');
 
   const qualityDef = QUALITY_FILTER_MAP.get(quality);
@@ -163,39 +315,79 @@ export function matchesSearchFilters(item, { source = 'all', quality = 'all', ta
   return true;
 }
 
-export function getSearchFilterCounts(results, { source = 'all', quality = 'all', tags = [] } = {}) {
+export function getSearchFilterCounts(
+  results,
+  { source = 'all', quality = 'all', tags = [], hideDead = false, hideCam = false } = {},
+) {
   const qualityCounts = Object.fromEntries(SEARCH_QUALITY_FILTERS.map((f) => [f.id, 0]));
   const availableQualities = Object.fromEntries(SEARCH_QUALITY_FILTERS.map((f) => [f.id, false]));
   const tagCounts = Object.fromEntries(SEARCH_TAG_FILTERS.map((f) => [f.id, 0]));
+  let hiddenDeadCount = 0;
+  let deadCount = 0;
+  let malwareCount = 0;
+  let camCount = 0;
+  let verifiedCount = 0;
 
   if (!Array.isArray(results) || results.length === 0) {
-    return { qualityCounts, availableQualities, tagCounts };
+    return {
+      qualityCounts,
+      availableQualities,
+      tagCounts,
+      hiddenDeadCount,
+      deadCount,
+      malwareCount,
+      camCount,
+      verifiedCount,
+    };
   }
 
   availableQualities.all = true;
   const activeTags = Array.isArray(tags) ? tags : [];
 
   for (const item of results) {
-    const title = String(item.title || '');
-    for (const qf of SEARCH_QUALITY_FILTERS) {
-      if (qf.test && qf.test(title)) availableQualities[qf.id] = true;
+    if (item.liveVerified) verifiedCount += 1;
+    if (item.risk === 'malware' || item.health === 'malware') {
+      malwareCount += 1;
+      hiddenDeadCount += 1;
+    } else if (isDeadOrFakeResult(item)) {
+      deadCount += 1;
+      hiddenDeadCount += 1;
+    }
+    if (!hideDead || !isDeadOrFakeResult(item)) {
+      if (isCamRelease(item)) camCount += 1;
     }
 
-    if (matchesSearchFilters(item, { source, quality: 'all', tags: activeTags })) {
+    const title = String(item.title || '');
+    if (!hideDead || !isDeadOrFakeResult(item)) {
+      for (const qf of SEARCH_QUALITY_FILTERS) {
+        if (qf.test && qf.test(title)) availableQualities[qf.id] = true;
+      }
+    }
+
+    if (matchesSearchFilters(item, { source, quality: 'all', tags: activeTags, hideDead, hideCam })) {
       qualityCounts.all += 1;
       for (const qf of SEARCH_QUALITY_FILTERS) {
         if (qf.test && qf.test(title)) qualityCounts[qf.id] += 1;
       }
     }
 
-    if (matchesSearchFilters(item, { source, quality, tags: activeTags })) {
+    if (matchesSearchFilters(item, { source, quality, tags: activeTags, hideDead, hideCam })) {
       for (const tf of SEARCH_TAG_FILTERS) {
         if (tf.test(item)) tagCounts[tf.id] += 1;
       }
     }
   }
 
-  return { qualityCounts, availableQualities, tagCounts };
+  return {
+    qualityCounts,
+    availableQualities,
+    tagCounts,
+    hiddenDeadCount,
+    deadCount,
+    malwareCount,
+    camCount,
+    verifiedCount,
+  };
 }
 
 export function filterSearchResults(results, filters) {
@@ -261,17 +453,36 @@ export function normalizeTorrentItems(data, generationId) {
       const lower = r.title.trim().toLowerCase();
       return lower !== 'no results returned' && lower !== 'no results found';
     })
-    .map((r, index) => ({
-      ...r,
-      _id: `${generationId}:${index}`,
-      _generation: generationId,
-      size: typeof r.size === 'string' ? r.size : '',
-      seeds: parseCount(r.seeds),
-      peers: parseCount(r.peers),
-      magnet: validMagnet(r.magnet) ? r.magnet : '',
-      desc: typeof r.desc === 'string' ? r.desc : '',
-      link: safeLink(r.link),
-    }));
+    .map((r, index) => {
+      const seeds = parseCount(r.seeds);
+      const peers = parseCount(r.peers);
+      const providers = Array.isArray(r.providers) && r.providers.length > 0
+        ? r.providers.filter(Boolean)
+        : r.provider ? [r.provider] : [];
+      return {
+        ...r,
+        _id: `${generationId}:${index}`,
+        _generation: generationId,
+        size: typeof r.size === 'string' ? r.size : '',
+        seeds,
+        peers,
+        claimedSeeds: r.claimedSeeds !== undefined ? parseCount(r.claimedSeeds) : seeds,
+        claimedPeers: r.claimedPeers !== undefined ? parseCount(r.claimedPeers) : peers,
+        liveVerified: Boolean(r.liveVerified),
+        liveSeeds: r.liveSeeds !== null && r.liveSeeds !== undefined ? parseCount(r.liveSeeds) : null,
+        livePeers: r.livePeers !== null && r.livePeers !== undefined ? parseCount(r.livePeers) : null,
+        trackersResponded: parseCount(r.trackersResponded),
+        health: typeof r.health === 'string' ? r.health : '',
+        healthReason: typeof r.healthReason === 'string' ? r.healthReason : '',
+        risk: r.risk === 'malware' ? 'malware' : null,
+        isCam: typeof r.isCam === 'boolean' ? r.isCam : isCamRelease(r),
+        providers,
+        sourceCount: providers.length || 1,
+        magnet: validMagnet(r.magnet) ? r.magnet : '',
+        desc: typeof r.desc === 'string' ? r.desc : '',
+        link: safeLink(r.link),
+      };
+    });
 }
 
 export function nextSortState(prev, key, resetKey = 'relevance') {
@@ -309,6 +520,16 @@ export function cleanReleaseSearchQuery(title) {
     clean = clean.slice(0, techCut).trim();
   }
   return clean.replace(/[-:.,\s]+$/, '').trim() || title.trim();
+}
+
+const DIRECT_TORRENT_QUERY_RE = /(?:^|[^a-z0-9])(2160p|1080[pi]|720p|480p|4k|uhd|hdr\d*|bluray|blu-ray|bdrip|brrip|web-dl|webrip|remux|x264|x265|hevc|h264|h265|av1|atmos|dts|aac|camrip|hdcam|hdts|telesync|repack|proper|s\d{1,2}e\d{1,2}|ubuntu|debian|fedora|kali|linux|windows|macos|fitgirl|dodi|codex|skidrow|keygen|crack|magnet)(?:$|[^a-z0-9])|\.(?:mkv|mp4|avi|iso|zip|rar|dmg|exe|apk|flac|mp3)\b/i;
+
+export function isDirectTorrentQuery(query) {
+  if (!query || typeof query !== 'string') return false;
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+  if (/^(?:magnet:\?|[a-f0-9]{40})$/i.test(trimmed)) return true;
+  return DIRECT_TORRENT_QUERY_RE.test(trimmed);
 }
 
 const DISCOVER_CLIENT_TTL_MS = 5 * 60 * 1000;

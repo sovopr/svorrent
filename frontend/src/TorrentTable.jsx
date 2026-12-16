@@ -1,5 +1,5 @@
 import { Icon } from './Icon';
-import { formatSwarmCount, seedClass } from './lib';
+import { extractReleaseSpecs, formatSeedRatioHint, formatSwarmCount, seedClass } from './lib';
 
 const COLUMNS = [
   { key: 'title', label: 'Name', className: 'col-name' },
@@ -8,6 +8,25 @@ const COLUMNS = [
   { key: 'peers', label: 'Leech', className: 'col-num' },
   { key: 'provider', label: 'Source', className: 'col-source' },
 ];
+
+function buildSeedTooltip(t, seeds, peers) {
+  const parts = [];
+  if (t.liveVerified) {
+    const trLabel = t.trackersResponded
+      ? `${t.trackersResponded} tracker${t.trackersResponded === 1 ? '' : 's'}`
+      : 'trackers';
+    parts.push(`Live check (${trLabel}): ${seeds.toLocaleString()} seeds, ${peers.toLocaleString()} leechers`);
+    if (typeof t.claimedSeeds === 'number' && t.claimedSeeds !== seeds) {
+      parts.push(`Indexer claimed ${t.claimedSeeds.toLocaleString()} / ${(t.claimedPeers || 0).toLocaleString()}`);
+    }
+  } else {
+    parts.push(
+      `${t.healthReason || 'Indexer reported (unverified)'}: ${seeds.toLocaleString()} seeds, ${peers.toLocaleString()} leechers`,
+    );
+  }
+  parts.push(formatSeedRatioHint(seeds, peers));
+  return parts.join(' · ');
+}
 
 export function TorrentTable({
   rows,
@@ -46,6 +65,17 @@ export function TorrentTable({
             const isDownloaded = Boolean(
               t.downloaded || (t.infoHash && activeCompletedHashes.has(t.infoHash.toLowerCase())),
             );
+            const seeds = formatSwarmCount(t.seeds);
+            const peers = formatSwarmCount(t.peers);
+            const isInflated = t.health === 'inflated';
+            const isLow = !isInflated && t.health === 'low';
+            const specs = extractReleaseSpecs(t.title, { isCam: t.isCam });
+            const providers = Array.isArray(t.providers) && t.providers.length > 0
+              ? t.providers
+              : t.provider ? [t.provider] : [];
+            const seedTooltip = buildSeedTooltip(t, seeds, peers);
+            const hasMetaRow = isInflated || isLow || specs.length > 0 || Boolean(t.age);
+
             return (
               <tr key={t._id}>
                 <td className="col-name">
@@ -53,19 +83,55 @@ export function TorrentTable({
                     <span className="cell-title" title={t.title}>
                       {t.title}
                     </span>
-                    {t.age && <span className="age-chip">{t.age}</span>}
                     {isDownloaded && (
                       <span className="downloaded-badge" title="Previously downloaded">
                         <Icon name="check" size={11} /> Downloaded
                       </span>
                     )}
                   </div>
+                  {hasMetaRow && (
+                    <div className="result-meta-row">
+                      {isInflated && (
+                        <span className="meta-chip" title={t.healthReason}>
+                          Low live seeds
+                        </span>
+                      )}
+                      {isLow && (
+                        <span className="meta-chip" title={t.healthReason}>
+                          Low seeds
+                        </span>
+                      )}
+                      {specs.map((spec) => (
+                        <span
+                          key={spec.label}
+                          className="meta-chip"
+                          title={spec.tone === 'warn' ? 'Camera or telesync theater recording' : undefined}
+                        >
+                          {spec.label}
+                        </span>
+                      ))}
+                      {t.age && <span className="meta-age">{t.age}</span>}
+                    </div>
+                  )}
                 </td>
                 <td className="col-num mono">{t.size || '—'}</td>
-                <td className={`col-num mono ${seedClass(formatSwarmCount(t.seeds))}`}>{formatSwarmCount(t.seeds)}</td>
-                <td className="col-num mono muted">{formatSwarmCount(t.peers)}</td>
+                <td className={`col-num mono ${seedClass(seeds)}`} title={seedTooltip}>
+                  {seeds.toLocaleString()}
+                </td>
+                <td className="col-num mono muted" title={seedTooltip}>
+                  {peers.toLocaleString()}
+                </td>
                 <td className="col-source">
-                  <span className="provider-pill">{t.provider}</span>
+                  <span
+                    className="provider-pill"
+                    title={
+                      providers.length > 1
+                        ? `Found on ${providers.length} indexers: ${providers.join(', ')}`
+                        : t.provider
+                    }
+                  >
+                    {t.provider}
+                  </span>
                 </td>
                 <td className="col-actions">
                   <div className="row-actions">

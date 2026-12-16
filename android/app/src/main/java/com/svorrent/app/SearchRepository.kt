@@ -109,9 +109,21 @@ object SearchRepository {
 
     private val BS_TITLE_REGEX = Regex("""<h3[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)</a>""", RegexOption.IGNORE_CASE)
     private val BS_MAGNET_REGEX = Regex("""href="(magnet:\?[^"]+)"""", RegexOption.IGNORE_CASE)
-    private val BS_SEED_REGEX = Regex("""text-green-600[\s\S]*?<span class="font-medium">(\d+)</span>""", RegexOption.IGNORE_CASE)
-    private val BS_LEECH_REGEX = Regex("""text-red-600[\s\S]*?<span class="font-medium">(\d+)</span>""", RegexOption.IGNORE_CASE)
-    private val BS_SIZE_REGEX = Regex("""fa-download[^>]*></i>[\s\S]*?<span>([\d.]+\s*[KMGT]?i?B)</span>""", RegexOption.IGNORE_CASE)
+    private val BS_SEED_FIELD_REGEX = Regex("""data-swarm-field="seeders"[^>]*>\s*([\d,]+)\s*<""", RegexOption.IGNORE_CASE)
+    private val BS_SEED_FALLBACK_REGEX = Regex("""text-green-600(?:(?!text-red-600|text-blue-600)[\s\S]){0,240}?<span class="font-medium">\s*(?:<span[^>]*>)?([\d,]+)\s*<""", RegexOption.IGNORE_CASE)
+    private val BS_LEECH_FIELD_REGEX = Regex("""data-swarm-field="leechers"[^>]*>\s*([\d,]+)\s*<""", RegexOption.IGNORE_CASE)
+    private val BS_LEECH_FALLBACK_REGEX = Regex("""text-red-600(?:(?!text-blue-600)[\s\S]){0,240}?<span class="font-medium">\s*(?:<span[^>]*>)?([\d,]+)\s*<""", RegexOption.IGNORE_CASE)
+    private val BS_SIZE_REGEX = Regex("""fa-download[^>]*></i>[\s\S]{0,120}?<span>([\d.]+\s*[KMGT]?i?B)</span>""", RegexOption.IGNORE_CASE)
+    private val BS_DATE_REGEX = Regex("""fa-calendar[^>]*></i>[\s\S]{0,120}?<span>\s*([^<]+?)\s*</span>""", RegexOption.IGNORE_CASE)
+    private val VALID_TRACKER_URL_RE = Regex("""^(?:udp|https?|wss?)://\S+$""", RegexOption.IGNORE_CASE)
+
+    private val DOUBLE_EXT_MALWARE_RE = Regex("""\.(?:mkv|mp4|avi|mov|wmv|flv|webm|m4v|srt|iso|pdf|mp3)\.(?:exe|scr|bat|cmd|msi|vbs|pif|lnk|ps1|hta)\b""", RegexOption.IGNORE_CASE)
+    private val EXECUTABLE_EXT_RE = Regex("""\.(?:exe|msi|scr|bat|cmd|vbs|pif|lnk|ps1|hta)(?:$|[\s\]\)"',])""", RegexOption.IGNORE_CASE)
+    private val VIDEO_TRAP_HINT_RE = Regex("""(?:^|[^a-z0-9])(2160p|1080[pi]|720p|480p|4k|uhd|hd|h264|h265|x264|x265|hevc|avc|bluray|blu-ray|bdrip|brrip|web-dl|webrip|camrip|hdcam|hdts|telesync|ts|dvdrip|mkv|mp4|avi|remux|dublado|subbed|dubbed|s\d{1,2}e\d{1,2})(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val SOFTWARE_QUERY_HINT_RE = Regex("""\b(exe|msi|setup|installer|portable|crack|keygen|patch|repack|windows|win64|win32|software|driver|adobe|office|photoshop|game|fitgirl|dodi|codex|skidrow|apk|mac|dmg)\b""", RegexOption.IGNORE_CASE)
+    private val HD_TRAP_RE = Regex("""(?:^|[^a-z0-9])(2160p|1080[pi]|4k|uhd|bluray|blu-ray|remux|web-dl|webrip|camrip|hdcam|hdts)(?:$|[^a-z0-9])""", RegexOption.IGNORE_CASE)
+    private val SMALL_LEGIT_MEDIA_RE = Regex("""\b(sample|trailer|clip|teaser|srt|sub|subs|subtitle|subtitles|nfo|ost|soundtrack|theme|mp3|flac|short|ep|episode)\b""", RegexOption.IGNORE_CASE)
+    private val SPECIALTY_TRACKER_PROVIDERS = setOf("RuTracker", "TokyoTosho", "Sukebei", "Nyaa")
 
     private val NYAA_ITEM_REGEX = Regex("""<item>([\s\S]*?)</item>""", RegexOption.IGNORE_CASE)
     private val NYAA_TITLE_REGEX = Regex("""<title>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
@@ -243,6 +255,193 @@ object SearchRepository {
         return "magnet:?xt=urn:btih:$cleanHash&dn=$encodedName$trackersPart"
     }
 
+    fun sanitizeMagnetUri(rawMagnet: String, fallbackHash: String = "", fallbackTitle: String = ""): String {
+        val hash = extractInfoHash(rawMagnet).ifEmpty { extractInfoHash(fallbackHash) }
+        val trimmed = rawMagnet.trim()
+        if (!trimmed.startsWith("magnet:?", ignoreCase = true)) {
+            return if (hash.isNotEmpty()) buildMagnetUri(hash, fallbackTitle.ifBlank { "Torrent" }) else ""
+        }
+        val queryPart = trimmed.substringAfter('?', "")
+        if (queryPart.isEmpty()) {
+            return if (hash.isNotEmpty()) buildMagnetUri(hash, fallbackTitle.ifBlank { "Torrent" }) else ""
+        }
+        val outParams = ArrayList<String>()
+        if (hash.isNotEmpty()) {
+            outParams.add("xt=urn:btih:$hash")
+        }
+        var hasXt = hash.isNotEmpty()
+        var hasDn = false
+        val seenTrackers = HashSet<String>()
+        for (pair in queryPart.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val key = (if (eq >= 0) pair.substring(0, eq) else pair).lowercase(Locale.US)
+            val rawVal = if (eq >= 0) pair.substring(eq + 1) else ""
+            when (key) {
+                "xt" -> {
+                    if (!hasXt && rawVal.isNotBlank()) {
+                        outParams.add("xt=$rawVal")
+                        hasXt = true
+                    }
+                }
+                "dn" -> {
+                    if (!hasDn && rawVal.isNotBlank()) {
+                        outParams.add("dn=$rawVal")
+                        hasDn = true
+                    }
+                }
+                "tr" -> {
+                    val decoded = runCatching { java.net.URLDecoder.decode(rawVal, "UTF-8").trim() }.getOrDefault(rawVal.trim())
+                    if (VALID_TRACKER_URL_RE.matches(decoded) && seenTrackers.add(decoded)) {
+                        outParams.add("tr=${URLEncoder.encode(decoded, "UTF-8")}")
+                    }
+                }
+                else -> outParams.add(pair)
+            }
+        }
+        if (!hasXt) return ""
+        if (!hasDn && fallbackTitle.isNotBlank()) {
+            outParams.add(1, "dn=${URLEncoder.encode(fallbackTitle, "UTF-8")}")
+        }
+        return "magnet:?${outParams.joinToString("&")}"
+    }
+
+    fun isSuspectedFakeOrMalware(
+        title: String,
+        sizeBytes: Long = 0L,
+        query: String = "",
+        aliasTitles: List<String> = emptyList()
+    ): Pair<Boolean, String> {
+        val titles = (listOf(title) + aliasTitles).filter { it.isNotBlank() }
+        if (titles.isEmpty()) return false to ""
+        val queryWantsSoftware = SOFTWARE_QUERY_HINT_RE.containsMatchIn(query)
+
+        for (t in titles) {
+            if (DOUBLE_EXT_MALWARE_RE.containsMatchIn(t)) {
+                return true to "Executable disguised as media file"
+            }
+            if (EXECUTABLE_EXT_RE.containsMatchIn(t)) {
+                if (VIDEO_TRAP_HINT_RE.containsMatchIn(t)) {
+                    return true to "Executable file (.exe) disguised as video release"
+                }
+                if (!queryWantsSoftware && RELEASE_YEAR_REGEX.containsMatchIn(t) && !GAME_OR_SOFTWARE_REGEX.containsMatchIn(t)) {
+                    return true to "Suspicious executable file for media search"
+                }
+            }
+        }
+
+        val primary = titles[0]
+        if (sizeBytes in 1L until (25L * 1024L * 1024L) &&
+            HD_TRAP_RE.containsMatchIn(primary) &&
+            !SMALL_LEGIT_MEDIA_RE.containsMatchIn(primary)
+        ) {
+            return true to "Suspiciously small file for HD video release"
+        }
+
+        return false to ""
+    }
+
+    fun classifySearchResultHealth(
+        item: SearchResultItem,
+        liveStats: LiveSwarmStats? = null,
+        query: String = "",
+        aliasTitles: List<String> = emptyList()
+    ): SearchResultItem {
+        val claimedSeeds = sanitizeSwarmCount(item.claimedSeeds.takeIf { it > 0 } ?: item.seeds)
+        val claimedPeers = sanitizeSwarmCount(item.claimedPeers.takeIf { it > 0 } ?: item.leechers)
+        val providers = item.providers.ifEmpty { if (item.provider.isNotBlank()) listOf(item.provider) else emptyList() }
+        val (flaggedMalware, malwareReason) = if (item.risk == "malware") {
+            true to (item.healthReason.ifBlank { "Suspicious executable file disguised as media release" })
+        } else {
+            isSuspectedFakeOrMalware(item.title, item.sizeBytes, query, aliasTitles)
+        }
+        val isCam = item.isCam || SearchFilterHelper.isCamRelease(item.title)
+
+        val hasLive = liveStats != null && liveStats.trackersResponded > 0
+        val rawLiveSeeds = if (hasLive) sanitizeSwarmCount(liveStats!!.liveSeeds) else 0
+        val rawLivePeers = if (hasLive) sanitizeSwarmCount(liveStats!!.livePeers) else 0
+        val responders = liveStats?.trackersResponded ?: 0
+
+        val isSpecialtyFallback = hasLive &&
+            rawLiveSeeds == 0 &&
+            rawLivePeers == 0 &&
+            claimedSeeds >= 25 &&
+            providers.any { SPECIALTY_TRACKER_PROVIDERS.contains(it) }
+
+        val liveVerified = hasLive && !isSpecialtyFallback
+        val effectiveSeeds = if (liveVerified) rawLiveSeeds else claimedSeeds
+        val effectivePeers = if (liveVerified) rawLivePeers else claimedPeers
+
+        val health: String
+        val risk: String?
+        val reason: String
+
+        when {
+            flaggedMalware -> {
+                health = "malware"
+                risk = "malware"
+                reason = malwareReason
+            }
+            liveVerified && rawLiveSeeds == 0 -> {
+                health = "dead"
+                risk = null
+                reason = if (rawLivePeers > 0) {
+                    "0 live seeders across $responders trackers ($rawLivePeers leechers only)"
+                } else {
+                    "Confirmed 0 live seeders across $responders trackers"
+                }
+            }
+            liveVerified && rawLiveSeeds < 15 && claimedSeeds >= 50 && claimedSeeds >= rawLiveSeeds * 8 -> {
+                health = "inflated"
+                risk = null
+                reason = "Live trackers report $rawLiveSeeds seeds (indexer claimed $claimedSeeds)"
+            }
+            liveVerified && rawLiveSeeds < 5 -> {
+                health = "low"
+                risk = null
+                reason = "Low live swarm ($rawLiveSeeds seeds across $responders trackers)"
+            }
+            liveVerified -> {
+                health = "verified"
+                risk = null
+                reason = "Verified live across $responders trackers"
+            }
+            isSpecialtyFallback -> {
+                health = "unverified"
+                risk = null
+                reason = "Not listed on public UDP trackers (indexer reports $claimedSeeds seeds)"
+            }
+            claimedSeeds == 0 -> {
+                health = "dead"
+                risk = null
+                reason = "Indexer reports 0 seeders"
+            }
+            claimedSeeds < 5 -> {
+                health = "low"
+                risk = null
+                reason = "Indexer reports $claimedSeeds seeds"
+            }
+            else -> {
+                health = "unverified"
+                risk = null
+                reason = "Indexer reported"
+            }
+        }
+
+        return item.copy(
+            seeds = effectiveSeeds,
+            leechers = effectivePeers,
+            claimedSeeds = claimedSeeds,
+            claimedPeers = claimedPeers,
+            liveVerified = liveVerified,
+            health = health,
+            healthReason = reason,
+            risk = risk,
+            isCam = isCam,
+            providers = providers
+        )
+    }
+
     fun normalizeTitleForDedup(title: String): String {
         return title.lowercase()
             .replace(SQUARE_BRACKET_REGEX, " ")
@@ -324,9 +523,28 @@ object SearchRepository {
             score -= 8000L
         }
 
-        // 6. Capped seed count so fake seeds cannot overpower genuine movie releases
+        // 6. Seed health, safety, quality trust & multi-source consensus
         val seeds = item.seeds.coerceAtLeast(0)
-        score += seeds.coerceAtMost(2500)
+        val peers = item.leechers.coerceAtLeast(0)
+        when {
+            item.risk == "malware" || item.health == "malware" -> score -= 35000L
+            item.health == "dead" || seeds == 0 -> score -= if (peers > 0) 11500L else 13000L
+            else -> {
+                score += seeds.coerceAtMost(2500) + (kotlin.math.log10(seeds + 1.0) * 900.0).toLong()
+                if (item.liveVerified && seeds >= 5) {
+                    score += 1200L
+                } else if (item.health == "inflated") {
+                    score -= 1200L
+                }
+            }
+        }
+        if (item.isCam || SearchFilterHelper.isCamRelease(title)) {
+            score -= 2200L
+        }
+        val sourceCount = item.providers.size.coerceAtLeast(1)
+        if (sourceCount >= 2) {
+            score += ((sourceCount - 1) * 700L).coerceAtMost(2100L)
+        }
 
         return score
     }
@@ -752,7 +970,25 @@ object SearchRepository {
     }
 
     // 2. BitSearch (Linear chunked HTML parser - avoids lookahead backtracking on 180 KB HTML)
-    private fun parseBitSearchHtml(html: String): List<SearchResultItem> {
+    private fun parseBitSearchDateMs(raw: String?): Long? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        val formats = arrayOf("MM/dd/yyyy", "yyyy-MM-dd", "dd/MM/yyyy", "MMM dd, yyyy")
+        for (pattern in formats) {
+            try {
+                val sdf = SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                    isLenient = false
+                }
+                val parsed = sdf.parse(trimmed)
+                if (parsed != null) return parsed.time
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    internal fun parseBitSearchHtml(html: String, nowMs: Long = System.currentTimeMillis()): List<SearchResultItem> {
         val chunks = html.split("torrent-result-card", ignoreCase = true)
         if (chunks.size <= 1) return emptyList()
         val results = ArrayList<SearchResultItem>(chunks.size - 1)
@@ -765,20 +1001,30 @@ object SearchRepository {
             if (title.isBlank()) continue
 
             val magnetMatch = BS_MAGNET_REGEX.find(card)
-            var magnet = magnetMatch?.groupValues?.get(1)
+            val rawMagnet = magnetMatch?.groupValues?.get(1)
                 ?.replace("&#x3D;", "=", ignoreCase = true)
                 ?.replace("&amp;", "&")
                 ?: ""
-            val infoHash = extractInfoHash(magnet)
+            val infoHash = extractInfoHash(rawMagnet)
             if (infoHash.isEmpty()) continue
-            if (magnet.isEmpty()) {
-                magnet = buildMagnetUri(infoHash, title)
-            }
+            val magnet = sanitizeMagnetUri(rawMagnet, infoHash, title)
 
-            val seeds = sanitizeSwarmCount(BS_SEED_REGEX.find(card)?.groupValues?.get(1))
-            val leechers = sanitizeSwarmCount(BS_LEECH_REGEX.find(card)?.groupValues?.get(1))
+            val seedRaw = BS_SEED_FIELD_REGEX.find(card)?.groupValues?.get(1)
+                ?: BS_SEED_FALLBACK_REGEX.find(card)?.groupValues?.get(1)
+                ?: "0"
+            val seeds = sanitizeSwarmCount(seedRaw.replace(",", ""))
+
+            val leechRaw = BS_LEECH_FIELD_REGEX.find(card)?.groupValues?.get(1)
+                ?: BS_LEECH_FALLBACK_REGEX.find(card)?.groupValues?.get(1)
+                ?: "0"
+            val leechers = sanitizeSwarmCount(leechRaw.replace(",", ""))
+
             val sizeFormatted = BS_SIZE_REGEX.find(card)?.groupValues?.get(1)?.trim() ?: ""
             val sizeBytes = parseFormattedSize(sizeFormatted)
+
+            val dateStr = BS_DATE_REGEX.find(card)?.groupValues?.get(1)?.trim()
+            val dateMs = parseBitSearchDateMs(dateStr)
+            val age = if (dateMs != null) Formatters.formatRelativeAgeFromMs(dateMs, nowMs) else ""
 
             val lowerTitle = title.lowercase()
             val category = when {
@@ -798,7 +1044,8 @@ object SearchRepository {
                     provider = "BitSearch",
                     infoHash = infoHash,
                     magnet = magnet,
-                    category = category
+                    category = category,
+                    age = age
                 )
             )
         }
@@ -834,6 +1081,8 @@ object SearchRepository {
             val sizeBytes = item.optLong("size_bytes", 0L)
             val seeds = sanitizeSwarmCount(item.opt("seeders"))
             val leechers = sanitizeSwarmCount(item.opt("leechers"))
+            val createdUnix = item.optLong("created_unix", 0L)
+            val age = if (createdUnix > 1_000_000_000L) Formatters.formatRelativeAgeFromMs(createdUnix * 1000L) else ""
 
             results.add(
                 SearchResultItem(
@@ -846,7 +1095,8 @@ object SearchRepository {
                     provider = "Torrents.csv",
                     infoHash = infoHash,
                     magnet = buildMagnetUri(infoHash, title),
-                    category = "Video"
+                    category = "Video",
+                    age = age
                 )
             )
         }
@@ -1042,16 +1292,25 @@ object SearchRepository {
         return ""
     }
 
-    private fun deduplicateAndRank(
+    private class CanonicalSearchEntry(
+        var item: SearchResultItem,
+        val providers: LinkedHashSet<String>,
+        val aliasTitles: MutableList<String>
+    )
+
+    internal fun deduplicateAndRank(
         rawResults: List<SearchResultItem>,
         lowerQuery: String,
-        queryTokens: List<String>
+        queryTokens: List<String>,
+        liveStatsMap: Map<String, LiveSwarmStats> = emptyMap(),
+        dropDeadAndFake: Boolean = true
     ): List<SearchResultItem> {
-        val seenByHash = HashMap<String, SearchResultItem>(rawResults.size)
-        val seenByTitle = HashMap<String, SearchResultItem>(rawResults.size)
+        val seenByHash = HashMap<String, CanonicalSearchEntry>(rawResults.size)
+        val seenByTitle = HashMap<String, CanonicalSearchEntry>(rawResults.size)
+        val canonicalList = ArrayList<CanonicalSearchEntry>(rawResults.size)
 
-        for (item in rawResults) {
-            val title = item.title.trim()
+        for (rawItem in rawResults) {
+            val title = rawItem.title.trim()
             val lowerTitle = title.lowercase()
 
             // Filter out placeholders, broken scrapes, and non-matching fragments
@@ -1059,43 +1318,78 @@ object SearchRepository {
             if (title.startsWith("(") && title.endsWith(")")) continue
             if (queryTokens.isNotEmpty() && !queryTokens.any { lowerTitle.contains(it) }) continue
 
-            val infoHash = item.infoHash.lowercase()
+            val infoHash = rawItem.infoHash.lowercase()
+            val cleanedMagnet = if (rawItem.magnet.isNotBlank()) {
+                sanitizeMagnetUri(rawItem.magnet, infoHash, title)
+            } else if (infoHash.length == 40) {
+                buildMagnetUri(infoHash, title)
+            } else {
+                ""
+            }
+            val item = rawItem.copy(title = title, infoHash = infoHash, magnet = cleanedMagnet)
             val normTitle = normalizeTitleForDedup(title)
             val sizeMb = item.sizeBytes / (1024L * 1024L)
             val titleKey = if (normTitle.isNotEmpty()) "$normTitle|$sizeMb" else ""
 
-            var existing: SearchResultItem? = null
-            if (infoHash.isNotEmpty() && seenByHash.containsKey(infoHash)) {
-                existing = seenByHash[infoHash]
-            } else if (titleKey.isNotEmpty() && seenByTitle.containsKey(titleKey)) {
-                existing = seenByTitle[titleKey]
-            }
+            val existing = (if (infoHash.isNotEmpty()) seenByHash[infoHash] else null)
+                ?: (if (titleKey.isNotEmpty()) seenByTitle[titleKey] else null)
 
             if (existing != null) {
-                if (item.seeds > existing.seeds) {
-                    val merged = item.copy(
-                        magnet = if (item.magnet.isEmpty()) existing.magnet else item.magnet,
-                        age = item.age.ifEmpty { existing.age },
-                        imdbId = item.imdbId.ifEmpty { existing.imdbId },
-                        detailUrl = item.detailUrl.ifEmpty { existing.detailUrl }
+                if (item.provider.isNotBlank()) existing.providers.add(item.provider)
+                if (!existing.aliasTitles.contains(title)) existing.aliasTitles.add(title)
+                if (item.seeds > existing.item.seeds) {
+                    existing.item = item.copy(
+                        magnet = item.magnet.ifEmpty { existing.item.magnet },
+                        infoHash = item.infoHash.ifEmpty { existing.item.infoHash },
+                        age = item.age.ifEmpty { existing.item.age },
+                        imdbId = item.imdbId.ifEmpty { existing.item.imdbId },
+                        detailUrl = item.detailUrl.ifEmpty { existing.item.detailUrl }
                     )
-                    if (infoHash.isNotEmpty()) seenByHash[infoHash] = merged
-                    if (titleKey.isNotEmpty()) seenByTitle[titleKey] = merged
+                } else {
+                    existing.item = existing.item.copy(
+                        magnet = existing.item.magnet.ifEmpty { item.magnet },
+                        infoHash = existing.item.infoHash.ifEmpty { item.infoHash },
+                        age = existing.item.age.ifEmpty { item.age },
+                        imdbId = existing.item.imdbId.ifEmpty { item.imdbId },
+                        detailUrl = existing.item.detailUrl.ifEmpty { item.detailUrl }
+                    )
                 }
+                if (infoHash.isNotEmpty()) seenByHash[infoHash] = existing
+                if (titleKey.isNotEmpty()) seenByTitle[titleKey] = existing
                 continue
             }
 
-            if (infoHash.isNotEmpty()) seenByHash[infoHash] = item
-            if (titleKey.isNotEmpty()) seenByTitle[titleKey] = item
+            val providers = LinkedHashSet<String>()
+            if (item.provider.isNotBlank()) providers.add(item.provider)
+            val entry = CanonicalSearchEntry(
+                item = item,
+                providers = providers,
+                aliasTitles = mutableListOf(title)
+            )
+            canonicalList.add(entry)
+            if (infoHash.isNotEmpty()) seenByHash[infoHash] = entry
+            if (titleKey.isNotEmpty()) seenByTitle[titleKey] = entry
         }
 
-        val deduped = (seenByHash.values + seenByTitle.values).distinctBy {
-            if (it.infoHash.isNotEmpty()) it.infoHash else it.title
+        val classified = ArrayList<SearchResultItem>(canonicalList.size)
+        for (entry in canonicalList) {
+            val withProviders = entry.item.copy(providers = entry.providers.toList())
+            val live = if (withProviders.infoHash.length == 40) liveStatsMap[withProviders.infoHash] else null
+            val healthItem = classifySearchResultHealth(
+                item = withProviders,
+                liveStats = live,
+                query = lowerQuery,
+                aliasTitles = entry.aliasTitles
+            )
+            if (dropDeadAndFake && (healthItem.risk == "malware" || healthItem.health == "malware" || healthItem.health == "dead")) {
+                continue
+            }
+            classified.add(healthItem)
         }
 
         // Precompute scores once in O(N) instead of recomputing inside O(N log N) comparator
-        val scored = ArrayList<ScoredSearchItem>(deduped.size)
-        for (item in deduped) {
+        val scored = ArrayList<ScoredSearchItem>(classified.size)
+        for (item in classified) {
             scored.add(ScoredSearchItem(item, scoreSearchResultTokens(item, lowerQuery, queryTokens)))
         }
 
@@ -1271,6 +1565,31 @@ object SearchRepository {
 
             if (rankedResults.isEmpty() && successfulProviders.get() == 0) {
                 throw IOException("Could not reach search indexers. Check your internet connection.")
+            }
+
+            // Live BEP-15 UDP tracker verification for top 50 candidates to drop dead swarms & update counts
+            if (rankedResults.isNotEmpty()) {
+                val candidateHashes = TrackerScrapeClient.normalizeHexHashes(
+                    rankedResults.map { it.infoHash },
+                    maxCount = 50
+                )
+                if (candidateHashes.isNotEmpty()) {
+                    val liveMap = runCatching {
+                        TrackerScrapeClient.scrapeInfoHashesBatch(candidateHashes, timeoutMs = 1100L)
+                    }.getOrDefault(emptyMap())
+                    if (liveMap.isNotEmpty()) {
+                        rankedResults = deduplicateAndRank(
+                            rawResults = rawResults,
+                            lowerQuery = lowerQuery,
+                            queryTokens = queryTokens,
+                            liveStatsMap = liveMap,
+                            dropDeadAndFake = true
+                        )
+                        withContext(callerContext) {
+                            onPartialResults(rankedResults)
+                        }
+                    }
+                }
             }
 
             saveToQueryCache(lowerQuery, rankedResults)

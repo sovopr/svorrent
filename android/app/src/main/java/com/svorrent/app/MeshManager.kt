@@ -1,0 +1,2242 @@
+package com.svorrent.app
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Build
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.MulticastSocket
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URL
+import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.util.Base64
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+data class RemotePlayLaunchEvent(
+    val streamUrl: String,
+    val title: String,
+    val subtitlePath: String?,
+    val startTimeSec: Int
+)
+
+object MeshManager {
+    private const val MESH_MULTICAST_ADDR = "239.255.77.83"
+    private const val MESH_DISCOVERY_PORT = 51591
+    private const val PREFERRED_MESH_PORT = 51590
+    private const val PAIRING_TTL_MS = 5 * 60 * 1000L
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serverExecutor = Executors.newCachedThreadPool()
+    private val initialized = AtomicBoolean(false)
+
+    private lateinit var appContext: Context
+    private lateinit var stateFile: File
+    private lateinit var resumeFile: File
+    private lateinit var streamCacheDir: File
+
+    @Volatile private var deviceId: String = ""
+    @Volatile private var deviceName: String = "Android Device"
+    @Volatile private var meshId: String = ""
+    @Volatile private var meshSecret: String = ""
+    @Volatile private var relayUrl: String = ""
+    @Volatile private var remoteEndpoint: String = ""
+    @Volatile private var meshPort: Int = 0
+    @Volatile private var localProxyPort: Int = 0
+    @Volatile private var relayConnected: Boolean = false
+
+    private var peerServerSocket: ServerSocket? = null
+    private var localProxySocket: ServerSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    private val peers = ConcurrentHashMap<String, PairedDeviceInfo>()
+    private val pairingTokens = ConcurrentHashMap<String, Long>()
+    private val nearbyPeers = ConcurrentHashMap<String, NearbyPeerBeacon>()
+    private val activeRoutes = ConcurrentHashMap<String, PeerRoute>()
+    private val resumeEntries = ConcurrentHashMap<String, MeshResumeEntry>()
+    private val resolvedLocalItems = ConcurrentHashMap<String, ResolvedLocalMedia>()
+    private val proxySessions = ConcurrentHashMap<String, LocalProxySession>()
+    private val transfers = ConcurrentHashMap<String, TransferRuntime>()
+    private val relayPending = ConcurrentHashMap<String, RelayPendingCall>()
+    private val relayOnlineIds = ConcurrentHashMap.newKeySet<String>()
+
+    private val _uiState = MutableStateFlow(MeshUiSnapshot())
+    val uiState: StateFlow<MeshUiSnapshot> = _uiState.asStateFlow()
+
+    private val _remotePlayEvents = MutableSharedFlow<RemotePlayLaunchEvent>(extraBufferCapacity = 4)
+    val remotePlayEvents: SharedFlow<RemotePlayLaunchEvent> = _remotePlayEvents.asSharedFlow()
+
+    private val VIDEO_EXTENSIONS = setOf(".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts", ".flv", ".wmv", ".m2ts")
+    private val SUB_EXTENSIONS = setOf(".srt", ".vtt", ".ass", ".ssa")
+
+    private data class NearbyPeerBeacon(
+        val deviceId: String,
+        val deviceName: String,
+        val platform: String,
+        val address: String,
+        val transport: String,
+        val lastSeenAt: Long
+    )
+
+    private data class PeerRoute(
+        val transport: String,
+        val address: String,
+        val rttMs: Int,
+        val hostSupportsTranscode: Boolean,
+        val verifiedAt: Long
+    )
+
+    private data class ResolvedLocalMedia(
+        val item: MeshMediaItem,
+        val file: File,
+        val subtitles: List<File>
+    )
+
+    private data class HttpResp(
+        val status: Int,
+        val headers: Map<String, String>,
+        val body: ByteArray
+    )
+
+    private class RelayPendingCall(
+        val meshSecret: String,
+        val latch: java.util.concurrent.CountDownLatch = java.util.concurrent.CountDownLatch(1)
+    ) {
+        @Volatile var result: HttpResp? = null
+        @Volatile var error: Throwable? = null
+    }
+
+    private class TransferRuntime(
+        @Volatile var state: MeshTransferState,
+        val cancelled: AtomicBoolean = AtomicBoolean(false)
+    )
+
+    private class LocalProxySession(
+        val sessionId: String,
+        val deviceId: String,
+        val deviceName: String,
+        val item: MeshMediaItem,
+        val plan: MeshStreamPlan,
+        val cacheFile: File,
+        val subtitlePath: String?,
+        val startTimeSec: Int
+    ) {
+        val raf = RandomAccessFile(cacheFile, "rw")
+        val totalChunks: Int = max(1, ceil(item.size.toDouble() / plan.chunkSize.toDouble()).toInt())
+        val chunkState = IntArray(totalChunks) // 0=missing, 1=fetching, 2=ready
+        val chunkLocks = ConcurrentHashMap<Int, Any>()
+        val hlsCache = ConcurrentHashMap<Int, ByteArray>()
+        @Volatile var hlsPlaylistRaw: String? = null
+        @Volatile var activeTransport: String = plan.transport
+        @Volatile var status: String = "buffering"
+        @Volatile var readCursorChunk: Int = 0
+        @Volatile var speedBytesPerSec: Long = 0L
+        val closed = AtomicBoolean(false)
+        val lastActivityAt = AtomicLong(System.currentTimeMillis())
+
+        fun chunkBounds(idx: Int): Pair<Long, Long> {
+            val start = idx.toLong() * plan.chunkSize.toLong()
+            val end = min(item.size - 1L, start + plan.chunkSize.toLong() - 1L)
+            return start to end
+        }
+
+        fun bufferAheadBytes(): Long {
+            var ahead = 0L
+            for (i in readCursorChunk until totalChunks) {
+                if (chunkState[i] == 2) {
+                    val (s, e) = chunkBounds(i)
+                    ahead += (e - s + 1L)
+                } else {
+                    break
+                }
+            }
+            return ahead
+        }
+
+        fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            status = "closed"
+            runCatching { raf.close() }
+            runCatching { if (cacheFile.exists()) cacheFile.delete() }
+            subtitlePath?.let { p -> runCatching { File(p).delete() } }
+            hlsCache.clear()
+        }
+    }
+
+    fun hasActiveOperations(): Boolean {
+        val activeStreams = proxySessions.values.any { !it.closed.get() }
+        val activeTransfers = transfers.values.any { it.state.status == "downloading" }
+        return activeStreams || activeTransfers
+    }
+
+    fun init(context: Context) {
+        if (!initialized.compareAndSet(false, true)) return
+        appContext = context.applicationContext
+        stateFile = File(appContext.filesDir, "mesh.json")
+        resumeFile = File(appContext.filesDir, "mesh-resume.json")
+        streamCacheDir = File(appContext.cacheDir, "mesh-stream-cache").apply {
+            mkdirs()
+            listFiles()?.forEach { runCatching { it.delete() } }
+        }
+
+        loadIdentityAndPeers()
+        loadResumeEntries()
+        startPeerHttpServer()
+        startLocalProxyServer()
+        startDiscoveryLoop()
+        startRelayLoop()
+        publishState()
+
+        scope.launch {
+            while (isActive) {
+                delay(30_000L)
+                runCatching { syncAllPeers(silent = true) }
+            }
+        }
+    }
+
+    private fun defaultAndroidName(): String {
+        val model = (Build.MODEL ?: "Android").trim()
+        val mfr = (Build.MANUFACTURER ?: "").trim()
+        val combined = if (mfr.isNotEmpty() && !model.startsWith(mfr, ignoreCase = true)) {
+            "${mfr.replaceFirstChar { it.uppercase() }} $model"
+        } else {
+            model
+        }
+        return combined.take(48).ifEmpty { "Android Device" }
+    }
+
+    private fun loadIdentityAndPeers() {
+        try {
+            if (stateFile.exists()) {
+                val obj = JSONObject(stateFile.readText(Charsets.UTF_8))
+                val dId = obj.optString("deviceId", "")
+                val secret = obj.optString("meshSecret", "")
+                if (MeshProtocol.isSafeMeshId(dId) && secret.length >= 32) {
+                    deviceId = dId
+                    deviceName = obj.optString("deviceName", defaultAndroidName()).take(48).ifEmpty { defaultAndroidName() }
+                    meshId = obj.optString("meshId", "").takeIf { MeshProtocol.isSafeMeshId(it) } ?: MeshProtocol.randomHex(16)
+                    meshSecret = secret
+                    relayUrl = obj.optString("relayUrl", "")
+                    remoteEndpoint = obj.optString("remoteEndpoint", "")
+                    val arr = obj.optJSONArray("peers") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val p = arr.optJSONObject(i) ?: continue
+                        val pId = p.optString("deviceId", "")
+                        if (!MeshProtocol.isSafeMeshId(pId) || pId == deviceId) continue
+                        val lanList = ArrayList<String>()
+                        val lanArr = p.optJSONArray("lanAddresses") ?: JSONArray()
+                        for (j in 0 until lanArr.length()) {
+                            lanArr.optString(j, "").takeIf { it.isNotBlank() }?.let { lanList.add(it) }
+                        }
+                        val cachedItems = parseCatalogItems(p.optJSONArray("cachedCatalog"))
+                        peers[pId] = PairedDeviceInfo(
+                            deviceId = pId,
+                            deviceName = p.optString("deviceName", "Paired Device"),
+                            platform = p.optString("platform", "unknown"),
+                            meshId = p.optString("meshId", meshId),
+                            meshSecret = p.optString("meshSecret", meshSecret).ifEmpty { meshSecret },
+                            lanAddresses = lanList,
+                            remoteEndpoint = p.optString("remoteEndpoint", ""),
+                            relayUrl = p.optString("relayUrl", ""),
+                            addedAt = p.optLong("addedAt", 0L),
+                            lastSeenAt = p.optLong("lastSeenAt", 0L),
+                            items = cachedItems
+                        )
+                    }
+                    return
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        deviceId = MeshProtocol.randomHex(16)
+        deviceName = defaultAndroidName()
+        meshId = MeshProtocol.randomHex(16)
+        meshSecret = MeshProtocol.randomHex(32)
+        persistIdentityAndPeers()
+    }
+
+    @Synchronized
+    private fun persistIdentityAndPeers() {
+        runCatching {
+            val root = JSONObject().apply {
+                put("version", 1)
+                put("deviceId", deviceId)
+                put("deviceName", deviceName)
+                put("platform", "android")
+                put("meshId", meshId)
+                put("meshSecret", meshSecret)
+                put("relayUrl", relayUrl)
+                put("remoteEndpoint", remoteEndpoint)
+                val arr = JSONArray()
+                for (p in peers.values) {
+                    arr.put(JSONObject().apply {
+                        put("deviceId", p.deviceId)
+                        put("deviceName", p.deviceName)
+                        put("platform", p.platform)
+                        put("meshId", p.meshId)
+                        put("meshSecret", p.meshSecret)
+                        put("lanAddresses", JSONArray(p.lanAddresses))
+                        put("remoteEndpoint", p.remoteEndpoint)
+                        put("relayUrl", p.relayUrl)
+                        put("addedAt", p.addedAt)
+                        put("lastSeenAt", p.lastSeenAt)
+                        put("cachedCatalog", serializeCatalogItems(p.items))
+                    })
+                }
+                put("peers", arr)
+            }
+            val tmp = File(stateFile.parentFile, "mesh.json.tmp")
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            tmp.renameTo(stateFile)
+        }
+    }
+
+    private fun loadResumeEntries() {
+        runCatching {
+            if (!resumeFile.exists()) return
+            val arr = JSONArray(resumeFile.readText(Charsets.UTF_8))
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val key = o.optString("itemKey", "")
+                if (key.isEmpty()) continue
+                resumeEntries[key] = MeshResumeEntry(
+                    itemKey = key,
+                    titleKey = o.optString("titleKey", MeshProtocol.normalizeTitleKey(o.optString("title", ""))),
+                    title = o.optString("title", ""),
+                    positionSec = o.optInt("positionSec", 0),
+                    durationSec = o.optInt("durationSec", 0),
+                    progressRatio = o.optDouble("progressRatio", 0.0),
+                    completed = o.optBoolean("completed", false),
+                    sourceDeviceId = o.optString("sourceDeviceId", ""),
+                    updatedByDeviceId = o.optString("updatedByDeviceId", ""),
+                    updatedByDeviceName = o.optString("updatedByDeviceName", ""),
+                    updatedAt = o.optLong("updatedAt", 0L)
+                )
+            }
+        }
+    }
+
+    @Synchronized
+    private fun persistResumeEntries() {
+        runCatching {
+            val arr = JSONArray()
+            for (e in resumeEntries.values.sortedByDescending { it.updatedAt }.take(500)) {
+                arr.put(JSONObject().apply {
+                    put("itemKey", e.itemKey)
+                    put("titleKey", e.titleKey)
+                    put("title", e.title)
+                    put("positionSec", e.positionSec)
+                    put("durationSec", e.durationSec)
+                    put("progressRatio", e.progressRatio)
+                    put("completed", e.completed)
+                    put("sourceDeviceId", e.sourceDeviceId)
+                    put("updatedByDeviceId", e.updatedByDeviceId)
+                    put("updatedByDeviceName", e.updatedByDeviceName)
+                    put("updatedAt", e.updatedAt)
+                })
+            }
+            resumeFile.writeText(arr.toString(), Charsets.UTF_8)
+        }
+    }
+
+    fun collectLocalLanAddresses(port: Int = meshPort): List<String> {
+        if (port <= 0) return emptyList()
+        val out = LinkedHashSet<String>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (!ip.startsWith("169.254.")) out.add("$ip:$port")
+                    }
+                }
+            }
+        }
+        return out.toList()
+    }
+
+    // -----------------------------------------------------------------------
+    // Local Media Catalog (Active Torrents + Download/Svorrent folder)
+    // -----------------------------------------------------------------------
+    fun buildLocalCatalog(): List<MeshMediaItem> {
+        val result = ArrayList<MeshMediaItem>()
+        val seenPaths = HashSet<String>()
+        val resolved = HashMap<String, ResolvedLocalMedia>()
+        val rootDir = runCatching { SvorrentEngine.downloadDir }.getOrNull()
+
+        // 1. Active & completed torrents from SvorrentEngine
+        for (t in SvorrentEngine.torrents.value) {
+            val pPath = t.primaryVideoFile ?: continue
+            val f = File(pPath)
+            if (!f.exists() || !f.isFile || f.length() <= 0L) continue
+            val canon = runCatching { f.canonicalPath }.getOrNull() ?: continue
+            seenPaths.add(canon)
+
+            val itemId = MeshProtocol.sha256Hex("torrent:${t.infoHash}:${f.name}").take(24)
+            val subs = findSidecarSubtitles(f)
+            val totalSize = max(f.length(), t.length)
+            val dur = estimateDurationSec(totalSize)
+            val resume = findResume(itemId, f.name)
+            val item = MeshMediaItem(
+                itemId = itemId,
+                infoHash = t.infoHash,
+                title = t.name.ifBlank { f.name },
+                fileName = f.name,
+                ext = ".${f.extension.lowercase(Locale.US)}",
+                mimeType = MeshProtocol.mimeForFile(f.name),
+                size = totalSize,
+                progress = t.progress.toDouble(),
+                done = t.done,
+                isActiveDownload = !t.done && !t.paused,
+                duration = dur,
+                bitrateBps = if (dur > 0) (totalSize * 8L) / dur else 8_000_000L,
+                tags = extractTags(t.name.ifBlank { f.name }),
+                subtitles = subs.mapIndexed { idx, sf -> MeshSubtitleItem(idx, sf.name, ".${sf.extension.lowercase(Locale.US)}") },
+                mtime = f.lastModified(),
+                resumePositionSec = resume?.positionSec ?: 0,
+                resumeProgress = resume?.progressRatio ?: 0.0
+            )
+            result.add(item)
+            resolved[itemId] = ResolvedLocalMedia(item, f, subs)
+        }
+
+        // 2. Standalone media files inside Download/Svorrent
+        if (rootDir != null && rootDir.exists()) {
+            val files = ArrayList<File>()
+            collectVideoFiles(rootDir, files, depth = 0)
+            for (f in files) {
+                val canon = runCatching { f.canonicalPath }.getOrNull() ?: continue
+                if (canon in seenPaths) continue
+                seenPaths.add(canon)
+                val itemId = MeshProtocol.sha256Hex("folder:${f.parentFile?.name ?: ""}:${f.name}").take(24)
+                val subs = findSidecarSubtitles(f)
+                val dur = estimateDurationSec(f.length())
+                val resume = findResume(itemId, f.name)
+                val item = MeshMediaItem(
+                    itemId = itemId,
+                    title = f.name,
+                    fileName = f.name,
+                    ext = ".${f.extension.lowercase(Locale.US)}",
+                    mimeType = MeshProtocol.mimeForFile(f.name),
+                    size = f.length(),
+                    progress = 1.0,
+                    done = true,
+                    duration = dur,
+                    bitrateBps = if (dur > 0) (f.length() * 8L) / dur else 8_000_000L,
+                    tags = extractTags(f.name),
+                    subtitles = subs.mapIndexed { idx, sf -> MeshSubtitleItem(idx, sf.name, ".${sf.extension.lowercase(Locale.US)}") },
+                    mtime = f.lastModified(),
+                    resumePositionSec = resume?.positionSec ?: 0,
+                    resumeProgress = resume?.progressRatio ?: 0.0
+                )
+                result.add(item)
+                resolved[itemId] = ResolvedLocalMedia(item, f, subs)
+            }
+        }
+
+        resolvedLocalItems.clear()
+        resolvedLocalItems.putAll(resolved)
+        result.sortByDescending { it.mtime }
+        return result
+    }
+
+    private fun collectVideoFiles(dir: File, out: MutableList<File>, depth: Int) {
+        if (depth > 2) return
+        val list = dir.listFiles() ?: return
+        for (f in list) {
+            if (f.isDirectory) {
+                collectVideoFiles(f, out, depth + 1)
+            } else if (f.isFile && f.length() > 1024L) {
+                val ext = ".${f.extension.lowercase(Locale.US)}"
+                if (ext in VIDEO_EXTENSIONS && !f.name.endsWith(".svorrent-part")) {
+                    out.add(f)
+                }
+            }
+        }
+    }
+
+    private fun findSidecarSubtitles(videoFile: File): List<File> {
+        val dir = videoFile.parentFile ?: return emptyList()
+        val stem = videoFile.nameWithoutExtension.lowercase(Locale.US)
+        val subs = ArrayList<File>()
+        val entries = dir.listFiles() ?: return emptyList()
+        for (f in entries) {
+            if (f.isFile) {
+                val ext = ".${f.extension.lowercase(Locale.US)}"
+                if (ext in SUB_EXTENSIONS && (f.nameWithoutExtension.lowercase(Locale.US).startsWith(stem) || entries.size <= 8)) {
+                    subs.add(f)
+                }
+            }
+        }
+        return subs.take(8)
+    }
+
+    private fun estimateDurationSec(sizeBytes: Long): Int {
+        if (sizeBytes <= 0L) return 5400
+        return when {
+            sizeBytes > 25L * 1024 * 1024 * 1024 -> (sizeBytes / (5.6 * 1024 * 1024)).toInt().coerceIn(3600, 14400)
+            sizeBytes > 4L * 1024 * 1024 * 1024 -> (sizeBytes / (1.25 * 1024 * 1024)).toInt().coerceIn(3600, 10800)
+            else -> (sizeBytes / (0.44 * 1024 * 1024)).toInt().coerceIn(1800, 7200)
+        }
+    }
+
+    private fun extractTags(name: String): List<String> {
+        val tags = ArrayList<String>()
+        val lower = name.lowercase(Locale.US)
+        when {
+            Regex("(?:^|[^a-z0-9])(2160p|4k|uhd)(?:$|[^a-z0-9])").containsMatchIn(lower) -> tags.add("4K")
+            Regex("(?:^|[^a-z0-9])1080[pi](?:$|[^a-z0-9])").containsMatchIn(lower) -> tags.add("1080p")
+            Regex("(?:^|[^a-z0-9])720p(?:$|[^a-z0-9])").containsMatchIn(lower) -> tags.add("720p")
+        }
+        when {
+            lower.contains("remux") -> tags.add("Remux")
+            lower.contains("bluray") || lower.contains("blu-ray") || lower.contains("bdrip") -> tags.add("BluRay")
+            lower.contains("web-dl") || lower.contains("webdl") || lower.contains("webrip") -> tags.add("WEB-DL")
+        }
+        if (lower.contains("hevc") || lower.contains("x265") || lower.contains("h265")) tags.add("HEVC")
+        return tags.take(4)
+    }
+
+    private fun findResume(itemId: String, title: String): MeshResumeEntry? {
+        resumeEntries[itemId]?.let { return it }
+        val key = MeshProtocol.normalizeTitleKey(title)
+        if (key.isEmpty()) return null
+        return resumeEntries.values.filter { it.titleKey == key }.maxByOrNull { it.updatedAt }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 1: Embedded Authenticated Mesh Peer HTTP Server (0.0.0.0:51590)
+    // -----------------------------------------------------------------------
+    private fun startPeerHttpServer() {
+        var srv: ServerSocket? = null
+        for (p in PREFERRED_MESH_PORT until PREFERRED_MESH_PORT + 10) {
+            try {
+                srv = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress("0.0.0.0", p))
+                }
+                break
+            } catch (_: Exception) {
+            }
+        }
+        if (srv == null) {
+            srv = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress("0.0.0.0", 0))
+            }
+        }
+        peerServerSocket = srv
+        meshPort = srv.localPort
+
+        serverExecutor.execute {
+            while (!srv.isClosed) {
+                try {
+                    val client = srv.accept()
+                    serverExecutor.execute { handlePeerSocket(client) }
+                } catch (_: Exception) {
+                    if (srv.isClosed) break
+                }
+            }
+        }
+    }
+
+    private fun handlePeerSocket(socket: Socket) {
+        socket.use { sock ->
+            sock.soTimeout = 20_000
+            val input = BufferedInputStream(sock.getInputStream())
+            val output = sock.getOutputStream()
+
+            val requestLine = readAsciiLine(input) ?: return
+            val parts = requestLine.split(" ")
+            if (parts.size < 2) return
+            val method = parts[0].uppercase(Locale.US)
+            val rawPath = parts[1]
+
+            val headers = LinkedHashMap<String, String>()
+            while (true) {
+                val line = readAsciiLine(input) ?: break
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    headers[line.substring(0, colon).trim().lowercase(Locale.US)] =
+                        line.substring(colon + 1).trim()
+                }
+            }
+
+            val contentLen = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 256 * 1024) ?: 0
+            val bodyBytes = if (contentLen > 0) readExact(input, contentLen) else ByteArray(0)
+            val remoteIp = sock.inetAddress?.hostAddress ?: ""
+
+            // Streaming file range directly from disk avoids allocating full file in RAM
+            val qIdx = rawPath.indexOf('?')
+            val pathname = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
+            val mediaMatch = Regex("^/mesh/media/([a-zA-Z0-9_-]{8,64})$").matchEntire(pathname)
+            if ((method == "GET" || method == "HEAD") && mediaMatch != null) {
+                val (authOk, authMsg) = MeshProtocol.verifyAuthHeaders(headers, method, rawPath, ::resolvePeerSecret)
+                if (!authOk) {
+                    writeHttpResponse(output, 401, mapOf("Content-Type" to "application/json"), """{"error":"$authMsg"}""".toByteArray())
+                    return
+                }
+                serveDirectMediaFile(output, method, mediaMatch.groupValues[1], headers["range"])
+                return
+            }
+
+            val resp = handleVirtualMeshRequest(method, rawPath, headers, bodyBytes, remoteIp)
+            writeHttpResponse(output, resp.status, resp.headers, if (method == "HEAD") ByteArray(0) else resp.body)
+        }
+    }
+
+    private fun serveDirectMediaFile(output: OutputStream, method: String, itemId: String, rangeHeader: String?) {
+        val resolved = resolvedLocalItems[itemId] ?: run {
+            buildLocalCatalog()
+            resolvedLocalItems[itemId]
+        }
+        if (resolved == null || !resolved.file.exists()) {
+            writeHttpResponse(output, 404, mapOf("Content-Type" to "application/json"), """{"error":"Media item not found"}""".toByteArray())
+            return
+        }
+        val file = resolved.file
+        val fileSize = file.length()
+        val mime = MeshProtocol.mimeForFile(file.name)
+
+        val start: Long
+        val end: Long
+        val status: Int
+        if (!rangeHeader.isNullOrBlank()) {
+            val parsed = MeshProtocol.parseHttpRange(rangeHeader, fileSize)
+            if (parsed == null) {
+                writeHttpResponse(output, 416, mapOf("Content-Range" to "bytes */$fileSize"), ByteArray(0))
+                return
+            }
+            start = parsed.start
+            end = parsed.end
+            status = 206
+        } else {
+            start = 0L
+            end = fileSize - 1L
+            status = 200
+        }
+
+        val length = end - start + 1L
+        val respHeaders = LinkedHashMap<String, String>().apply {
+            put("Content-Type", mime)
+            put("Accept-Ranges", "bytes")
+            put("Content-Length", length.toString())
+            put("Cache-Control", "no-store")
+            if (status == 206) put("Content-Range", "bytes $start-$end/$fileSize")
+        }
+        writeHttpHeaders(output, status, respHeaders)
+        if (method == "HEAD") {
+            output.flush()
+            return
+        }
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(start)
+            val buf = ByteArray(64 * 1024)
+            var remaining = length
+            while (remaining > 0L) {
+                val toRead = min(buf.size.toLong(), remaining).toInt()
+                val n = raf.read(buf, 0, toRead)
+                if (n <= 0) break
+                output.write(buf, 0, n)
+                remaining -= n.toLong()
+            }
+            output.flush()
+        }
+    }
+
+    private fun resolvePeerSecret(callerDeviceId: String): String? {
+        if (callerDeviceId == deviceId) return meshSecret
+        return peers[callerDeviceId]?.meshSecret
+    }
+
+    private fun handleVirtualMeshRequest(
+        method: String,
+        rawPath: String,
+        headers: Map<String, String>,
+        bodyBytes: ByteArray,
+        remoteIp: String
+    ): HttpResp {
+        val qIdx = rawPath.indexOf('?')
+        val pathname = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
+        val query = if (qIdx >= 0) rawPath.substring(qIdx + 1) else ""
+
+        fun json(status: Int, obj: JSONObject): HttpResp = HttpResp(
+            status = status,
+            headers = mapOf("Content-Type" to "application/json", "Cache-Control" to "no-store"),
+            body = obj.toString().toByteArray(Charsets.UTF_8)
+        )
+
+        if (method == "POST" && pathname == "/mesh/pair/accept") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val token = req.optString("pairToken", "")
+            val exp = pairingTokens.remove(token)
+            if (exp == null || exp <= System.currentTimeMillis()) {
+                return json(403, JSONObject().put("error", "Pairing code expired or already used"))
+            }
+            val callerId = req.optString("deviceId", "")
+            if (!MeshProtocol.isSafeMeshId(callerId)) {
+                return json(400, JSONObject().put("error", "Invalid caller deviceId"))
+            }
+            val lanList = ArrayList<String>()
+            val callerPort = req.optInt("meshPort", 0)
+            if (remoteIp.isNotBlank() && remoteIp != "relay" && callerPort in 1..65535) {
+                lanList.add("$remoteIp:$callerPort")
+            }
+            val reqLans = req.optJSONArray("lanAddresses") ?: JSONArray()
+            for (i in 0 until reqLans.length()) {
+                val a = reqLans.optString(i, "")
+                if (a.isNotBlank() && a !in lanList) lanList.add(a)
+            }
+
+            peers[callerId] = PairedDeviceInfo(
+                deviceId = callerId,
+                deviceName = req.optString("deviceName", "Svorrent Device").take(48),
+                platform = req.optString("platform", "unknown").take(20),
+                meshId = meshId,
+                meshSecret = meshSecret,
+                lanAddresses = lanList.take(8),
+                remoteEndpoint = req.optString("remoteEndpoint", ""),
+                relayUrl = req.optString("relayUrl", relayUrl),
+                addedAt = System.currentTimeMillis(),
+                lastSeenAt = System.currentTimeMillis(),
+                online = true,
+                transport = if (remoteIp == "relay") "relay" else "lan"
+            )
+            persistIdentityAndPeers()
+            publishState()
+
+            val hostObj = JSONObject().apply {
+                put("deviceId", deviceId)
+                put("deviceName", deviceName)
+                put("platform", "android")
+                put("meshId", meshId)
+                put("meshPort", meshPort)
+                put("lanAddresses", JSONArray(collectLocalLanAddresses()))
+                put("remoteEndpoint", remoteEndpoint)
+                put("relayUrl", relayUrl)
+            }
+            val knownArr = JSONArray()
+            for (p in peers.values) {
+                if (p.deviceId == callerId) continue
+                knownArr.put(JSONObject().apply {
+                    put("deviceId", p.deviceId)
+                    put("deviceName", p.deviceName)
+                    put("platform", p.platform)
+                    put("lanAddresses", JSONArray(p.lanAddresses))
+                    put("remoteEndpoint", p.remoteEndpoint)
+                    put("relayUrl", p.relayUrl)
+                })
+            }
+            return json(200, JSONObject().put("ok", true).put("host", hostObj).put("knownPeers", knownArr))
+        }
+
+        val (authOk, authResult) = MeshProtocol.verifyAuthHeaders(headers, method, rawPath, ::resolvePeerSecret)
+        if (!authOk) {
+            return json(401, JSONObject().put("error", authResult))
+        }
+
+        if (method == "GET" && pathname == "/mesh/ping") {
+            return json(200, JSONObject().apply {
+                put("ok", true)
+                put("deviceId", deviceId)
+                put("deviceName", deviceName)
+                put("platform", "android")
+                put("meshId", meshId)
+                put("meshPort", meshPort)
+                put("serverTime", System.currentTimeMillis())
+                put("capabilities", JSONObject().apply {
+                    put("rangeStreaming", true)
+                    put("subtitles", true)
+                    put("probe", true)
+                    put("resumeSync", true)
+                    put("hlsTranscode", false)
+                    put("remotePlay", true)
+                })
+            })
+        }
+
+        if (method == "GET" && pathname == "/mesh/catalog") {
+            val items = buildLocalCatalog()
+            val resumeArr = JSONArray()
+            for (r in resumeEntries.values.take(150)) {
+                resumeArr.put(JSONObject().apply {
+                    put("itemKey", r.itemKey)
+                    put("title", r.title)
+                    put("positionSec", r.positionSec)
+                    put("durationSec", r.durationSec)
+                    put("progressRatio", r.progressRatio)
+                    put("completed", r.completed)
+                    put("updatedByDeviceId", r.updatedByDeviceId)
+                    put("updatedByDeviceName", r.updatedByDeviceName)
+                    put("updatedAt", r.updatedAt)
+                })
+            }
+            return json(200, JSONObject().apply {
+                put("items", serializeCatalogItems(items))
+                put("resumeEntries", resumeArr)
+                put("generatedAt", System.currentTimeMillis())
+            })
+        }
+
+        if ((method == "GET" || method == "POST") && pathname == "/mesh/probe") {
+            val bytesParam = Regex("bytes=(\\d+)").find(query)?.groupValues?.get(1)?.toIntOrNull() ?: 524288
+            val size = bytesParam.coerceIn(16 * 1024, 2 * 1024 * 1024)
+            val payload = ByteArray(size) { 0x53 }
+            return HttpResp(
+                status = 200,
+                headers = mapOf(
+                    "Content-Type" to "application/octet-stream",
+                    "Content-Length" to size.toString()
+                ),
+                body = payload
+            )
+        }
+
+        if (pathname == "/mesh/sync/resume") {
+            if (method == "POST") {
+                val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+                mergeRemoteResume(req.optJSONArray("entries"))
+            }
+            val arr = JSONArray()
+            for (r in resumeEntries.values.take(150)) {
+                arr.put(JSONObject().apply {
+                    put("itemKey", r.itemKey)
+                    put("title", r.title)
+                    put("positionSec", r.positionSec)
+                    put("durationSec", r.durationSec)
+                    put("progressRatio", r.progressRatio)
+                    put("completed", r.completed)
+                    put("updatedAt", r.updatedAt)
+                })
+            }
+            return json(200, JSONObject().put("ok", true).put("entries", arr))
+        }
+
+        if (method == "POST" && pathname == "/mesh/remote/play") {
+            val req = runCatching { JSONObject(String(bodyBytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            val sourceId = req.optString("sourceDeviceId", authResult)
+            val itemId = req.optString("itemId", "")
+            val quality = req.optString("quality", "auto")
+            val startSec = req.optInt("startTimeSec", 0)
+            scope.launch {
+                runCatching {
+                    val prepared = prepareStream(sourceId, itemId, quality, startSec)
+                    _remotePlayEvents.tryEmit(
+                        RemotePlayLaunchEvent(
+                            streamUrl = prepared.localUrl,
+                            title = prepared.title,
+                            subtitlePath = prepared.subtitlePath,
+                            startTimeSec = startSec
+                        )
+                    )
+                }
+            }
+            return json(200, JSONObject().put("ok", true).put("launched", true))
+        }
+
+        // Virtual range read (used when serving over E2EE Relay!)
+        val mediaMatch = Regex("^/mesh/media/([a-zA-Z0-9_-]{8,64})$").matchEntire(pathname)
+        if ((method == "GET" || method == "HEAD") && mediaMatch != null) {
+            val resolved = resolvedLocalItems[mediaMatch.groupValues[1]] ?: run {
+                buildLocalCatalog()
+                resolvedLocalItems[mediaMatch.groupValues[1]]
+            }
+            if (resolved == null || !resolved.file.exists()) {
+                return json(404, JSONObject().put("error", "Media item not found"))
+            }
+            val fileSize = resolved.file.length()
+            val rangeHdr = headers["range"]
+            val parsed = if (!rangeHdr.isNullOrBlank()) MeshProtocol.parseHttpRange(rangeHdr, fileSize) else null
+            val start = parsed?.start ?: 0L
+            val end = parsed?.end ?: min(fileSize - 1L, 2L * 1024 * 1024 - 1L)
+            val len = (end - start + 1L).toInt().coerceAtLeast(0)
+            val out = ByteArray(len)
+            if (method != "HEAD" && len > 0) {
+                RandomAccessFile(resolved.file, "r").use { raf ->
+                    raf.seek(start)
+                    raf.readFully(out)
+                }
+            }
+            return HttpResp(
+                status = if (parsed != null) 206 else 200,
+                headers = mapOf(
+                    "Content-Type" to MeshProtocol.mimeForFile(resolved.file.name),
+                    "Content-Range" to "bytes $start-$end/$fileSize",
+                    "Content-Length" to len.toString()
+                ),
+                body = out
+            )
+        }
+
+        val subMatch = Regex("^/mesh/media/([a-zA-Z0-9_-]{8,64})/subtitle/(\\d{1,2})$").matchEntire(pathname)
+        if (method == "GET" && subMatch != null) {
+            val resolved = resolvedLocalItems[subMatch.groupValues[1]]
+            val idx = subMatch.groupValues[2].toIntOrNull() ?: -1
+            val sf = resolved?.subtitles?.getOrNull(idx)
+            if (sf == null || !sf.exists()) return json(404, JSONObject().put("error", "Subtitle not found"))
+            val bytes = sf.readBytes()
+            return HttpResp(
+                status = 200,
+                headers = mapOf("Content-Type" to MeshProtocol.mimeForFile(sf.name), "Content-Length" to bytes.size.toString()),
+                body = bytes
+            )
+        }
+
+        return json(404, JSONObject().put("error", "Unknown mesh endpoint"))
+    }
+
+    // -----------------------------------------------------------------------
+    // Localhost Virtual Stream Proxy (127.0.0.1 -> VLC / Android Video Player)
+    // -----------------------------------------------------------------------
+    private fun startLocalProxyServer() {
+        val srv = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress("127.0.0.1", 0))
+        }
+        localProxySocket = srv
+        localProxyPort = srv.localPort
+
+        serverExecutor.execute {
+            while (!srv.isClosed) {
+                try {
+                    val client = srv.accept()
+                    serverExecutor.execute { handleLocalProxyClient(client) }
+                } catch (_: Exception) {
+                    if (srv.isClosed) break
+                }
+            }
+        }
+    }
+
+    private fun handleLocalProxyClient(socket: Socket) {
+        socket.use { sock ->
+            sock.soTimeout = 30_000
+            val input = BufferedInputStream(sock.getInputStream())
+            val output = sock.getOutputStream()
+
+            val requestLine = readAsciiLine(input) ?: return
+            val parts = requestLine.split(" ")
+            if (parts.size < 2) return
+            val method = parts[0].uppercase(Locale.US)
+            val rawPath = parts[1].substringBefore('?')
+
+            val headers = LinkedHashMap<String, String>()
+            while (true) {
+                val line = readAsciiLine(input) ?: break
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) headers[line.substring(0, colon).trim().lowercase(Locale.US)] = line.substring(colon + 1).trim()
+            }
+
+            // HLS playlist: /proxy/<sessionId>/hls/index.m3u8
+            val hlsPlMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/hls/index\\.m3u8$").matchEntire(rawPath)
+            if (hlsPlMatch != null) {
+                val sess = proxySessions[hlsPlMatch.groupValues[1]]
+                if (sess == null || sess.closed.get()) {
+                    writeHttpResponse(output, 404, emptyMap(), ByteArray(0))
+                    return
+                }
+                val qs = buildHlsQuery(sess.plan)
+                val rawM3u8 = sess.hlsPlaylistRaw ?: run {
+                    val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/index.m3u8$qs")
+                    String(r.body, Charsets.UTF_8).also { sess.hlsPlaylistRaw = it }
+                }
+                val rewritten = rawM3u8.replace(Regex("^seg/(\\d+)\\.ts$", RegexOption.MULTILINE)) { m ->
+                    "/proxy/${sess.sessionId}/hls/seg/${m.groupValues[1]}.ts"
+                }
+                writeHttpResponse(output, 200, mapOf("Content-Type" to "application/vnd.apple.mpegurl; charset=utf-8"), rewritten.toByteArray(Charsets.UTF_8))
+                return
+            }
+
+            // HLS segment: /proxy/<sessionId>/hls/seg/<idx>.ts
+            val hlsSegMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/hls/seg/(\\d+)\\.ts$").matchEntire(rawPath)
+            if (hlsSegMatch != null) {
+                val sess = proxySessions[hlsSegMatch.groupValues[1]]
+                val segIdx = hlsSegMatch.groupValues[2].toIntOrNull() ?: 0
+                if (sess == null || sess.closed.get()) {
+                    writeHttpResponse(output, 404, emptyMap(), ByteArray(0))
+                    return
+                }
+                val qs = buildHlsQuery(sess.plan)
+                val bytes = sess.hlsCache[segIdx] ?: run {
+                    val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/seg/$segIdx.ts$qs", timeoutMs = 30_000)
+                    r.body.also { sess.hlsCache[segIdx] = it }
+                }
+                recordLocalResume(sess.item.itemId, sess.item.title, segIdx * 4, sess.item.duration, sess.deviceId)
+                writeHttpResponse(output, 200, mapOf("Content-Type" to "video/mp2t", "Content-Length" to bytes.size.toString()), bytes)
+                return
+            }
+
+            // Direct Byte-Range stream: /proxy/<sessionId>/<filename>
+            val streamMatch = Regex("^/proxy/([a-zA-Z0-9_-]+)/.+$").matchEntire(rawPath)
+            if (streamMatch != null) {
+                val sess = proxySessions[streamMatch.groupValues[1]]
+                if (sess == null || sess.closed.get()) {
+                    writeHttpResponse(output, 404, emptyMap(), ByteArray(0))
+                    return
+                }
+                sess.status = "streaming"
+                sess.lastActivityAt.set(System.currentTimeMillis())
+
+                val fileSize = sess.item.size
+                val rangeHdr = headers["range"]
+                val start: Long
+                val end: Long
+                val status: Int
+                if (!rangeHdr.isNullOrBlank()) {
+                    val parsed = MeshProtocol.parseHttpRange(rangeHdr, fileSize)
+                    if (parsed == null) {
+                        writeHttpResponse(output, 416, mapOf("Content-Range" to "bytes */$fileSize"), ByteArray(0))
+                        return
+                    }
+                    start = parsed.start
+                    end = parsed.end
+                    status = 206
+                } else {
+                    start = 0L
+                    end = fileSize - 1L
+                    status = 200
+                }
+
+                val respHeaders = LinkedHashMap<String, String>().apply {
+                    put("Content-Type", sess.item.mimeType)
+                    put("Accept-Ranges", "bytes")
+                    put("Content-Length", (end - start + 1L).toString())
+                    put("Cache-Control", "no-store")
+                    if (status == 206) put("Content-Range", "bytes $start-$end/$fileSize")
+                }
+                writeHttpHeaders(output, status, respHeaders)
+                if (method == "HEAD") {
+                    output.flush()
+                    return
+                }
+
+                var cursor = start
+                val step = min(sess.plan.chunkSize.toLong(), 512L * 1024L)
+                while (cursor <= end && !sess.closed.get()) {
+                    val sliceEnd = min(end, cursor + step - 1L)
+                    val data = readSessionRange(sess, cursor, sliceEnd)
+                    output.write(data)
+                    cursor = sliceEnd + 1L
+                }
+                output.flush()
+                return
+            }
+
+            writeHttpResponse(output, 404, emptyMap(), ByteArray(0))
+        }
+    }
+
+    private fun buildHlsQuery(plan: MeshStreamPlan): String {
+        val sb = StringBuilder("?preset=${plan.preset}")
+        if (plan.targetBitrateKbps > 0) sb.append("&bitrateKbps=${plan.targetBitrateKbps}")
+        return sb.toString()
+    }
+
+    private fun ensureChunkCached(sess: LocalProxySession, idx: Int) {
+        if (idx < 0 || idx >= sess.totalChunks || sess.closed.get()) return
+        if (sess.chunkState[idx] == 2) return
+        val lock = sess.chunkLocks.computeIfAbsent(idx) { Any() }
+        synchronized(lock) {
+            if (sess.chunkState[idx] == 2 || sess.closed.get()) return
+            sess.chunkState[idx] = 1
+            val (start, end) = sess.chunkBounds(idx)
+            var lastErr: Throwable? = null
+            for (attempt in 0 until 3) {
+                if (sess.closed.get()) return
+                try {
+                    val t0 = System.nanoTime()
+                    val r = requestPeerBlocking(
+                        sess.deviceId,
+                        "GET",
+                        "/mesh/media/${sess.item.itemId}",
+                        extraHeaders = mapOf("Range" to "bytes=$start-$end"),
+                        timeoutMs = 20_000
+                    )
+                    if (r.status != 206 && r.status != 200) throw IllegalStateException("Range HTTP ${r.status}")
+                    synchronized(sess.raf) {
+                        sess.raf.seek(start)
+                        sess.raf.write(r.body)
+                    }
+                    val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
+                    sess.speedBytesPerSec = (r.body.size.toLong() * 1000L) / elapsedMs
+                    sess.chunkState[idx] = 2
+                    activeRoutes[sess.deviceId]?.let { sess.activeTransport = it.transport }
+                    sess.lastActivityAt.set(System.currentTimeMillis())
+                    return
+                } catch (t: Throwable) {
+                    lastErr = t
+                    Thread.sleep(200L * (attempt + 1))
+                }
+            }
+            sess.chunkState[idx] = 0
+            throw lastErr ?: IllegalStateException("Failed to fetch stream chunk $idx")
+        }
+    }
+
+    private fun readSessionRange(sess: LocalProxySession, start: Long, end: Long): ByteArray {
+        val firstChunk = (start / sess.plan.chunkSize).toInt()
+        val lastChunk = (end / sess.plan.chunkSize).toInt()
+        sess.readCursorChunk = firstChunk
+        for (c in firstChunk..lastChunk) {
+            ensureChunkCached(sess, c)
+        }
+        val len = (end - start + 1L).toInt()
+        val buf = ByteArray(len)
+        synchronized(sess.raf) {
+            sess.raf.seek(start)
+            sess.raf.readFully(buf)
+        }
+
+        // Schedule background read-ahead ahead of playhead
+        scope.launch {
+            val aheadTarget = min(sess.totalChunks - 1, firstChunk + 8)
+            for (c in (firstChunk + 1)..aheadTarget) {
+                if (sess.closed.get()) break
+                if (sess.chunkState[c] == 0) {
+                    runCatching { ensureChunkCached(sess, c) }
+                }
+            }
+        }
+
+        val ratio = end.toDouble() / max(1L, sess.item.size).toDouble()
+        if (ratio in 0.02..0.96 && sess.item.duration > 30) {
+            recordLocalResume(sess.item.itemId, sess.item.title, (ratio * sess.item.duration).roundToInt(), sess.item.duration, sess.deviceId)
+        }
+        return buf
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 1: LAN / Hotspot / USB UDP Discovery
+    // -----------------------------------------------------------------------
+    private fun startDiscoveryLoop() {
+        runCatching {
+            val wm = appContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            multicastLock = wm?.createMulticastLock("svorrent_mesh_mdns")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+
+        // Listener socket
+        scope.launch {
+            try {
+                val mSock = MulticastSocket(MESH_DISCOVERY_PORT).apply {
+                    reuseAddress = true
+                    runCatching { joinGroup(InetAddress.getByName(MESH_MULTICAST_ADDR)) }
+                }
+                val buf = ByteArray(1024)
+                while (isActive && !mSock.isClosed) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    mSock.receive(pkt)
+                    handleDiscoveryPacket(pkt.data.copyOf(pkt.length), pkt.address?.hostAddress ?: "")
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // Periodic beacon sender
+        scope.launch {
+            while (isActive) {
+                runCatching { broadcastBeacon() }
+                delay(4000L)
+            }
+        }
+    }
+
+    fun broadcastBeacon() {
+        if (meshPort <= 0) return
+        val payload = JSONObject().apply {
+            put("t", "svorrent-mesh-v1")
+            put("d", deviceId)
+            put("n", deviceName)
+            put("p", "android")
+            put("m", MeshProtocol.meshHash(meshId))
+            put("port", meshPort)
+            put("ts", System.currentTimeMillis())
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        runCatching {
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                runCatching {
+                    sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(MESH_MULTICAST_ADDR), MESH_DISCOVERY_PORT))
+                }
+                val ifaces = NetworkInterface.getNetworkInterfaces()
+                while (ifaces != null && ifaces.hasMoreElements()) {
+                    val nif = ifaces.nextElement()
+                    if (!nif.isUp || nif.isLoopback) continue
+                    for (ia in nif.interfaceAddresses) {
+                        val bcast = ia.broadcast ?: continue
+                        runCatching {
+                            sock.send(DatagramPacket(payload, payload.size, bcast, MESH_DISCOVERY_PORT))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleDiscoveryPacket(bytes: ByteArray, senderIp: String) {
+        val obj = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull() ?: return
+        if (obj.optString("t") != "svorrent-mesh-v1") return
+        val remoteId = obj.optString("d", "")
+        if (!MeshProtocol.isSafeMeshId(remoteId) || remoteId == deviceId) return
+        val port = obj.optInt("port", 0)
+        if (port !in 1..65535 || senderIp.isBlank()) return
+
+        val address = "$senderIp:$port"
+        val transport = when {
+            senderIp.startsWith("172.20.10.") || senderIp.startsWith("192.168.43.") -> "hotspot"
+            else -> "lan"
+        }
+        nearbyPeers[remoteId] = NearbyPeerBeacon(
+            deviceId = remoteId,
+            deviceName = obj.optString("n", "Svorrent Device").take(48),
+            platform = obj.optString("p", "unknown").take(20),
+            address = address,
+            transport = transport,
+            lastSeenAt = System.currentTimeMillis()
+        )
+
+        val existing = peers[remoteId]
+        if (existing != null) {
+            val newLans = if (address in existing.lanAddresses) existing.lanAddresses else (listOf(address) + existing.lanAddresses).take(8)
+            peers[remoteId] = existing.copy(
+                deviceName = obj.optString("n", existing.deviceName).take(48),
+                lanAddresses = newLans,
+                online = true,
+                transport = transport,
+                lastSeenAt = System.currentTimeMillis()
+            )
+            publishState()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Blind E2EE Relay Long-Poll Client (100% Node.js compatible!)
+    // -----------------------------------------------------------------------
+    private fun startRelayLoop() {
+        scope.launch {
+            while (isActive) {
+                val ep = MeshProtocol.parseSafeEndpoint(relayUrl)
+                if (ep == null) {
+                    relayConnected = false
+                    delay(3000L)
+                    continue
+                }
+                try {
+                    val mHash = MeshProtocol.meshHash(meshId)
+                    val url = URL("${ep.origin}/relay/poll?deviceId=${URLEncoder.encode(deviceId, "UTF-8")}&meshHash=$mHash")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 6000
+                        readTimeout = 25000
+                    }
+                    val status = conn.responseCode
+                    relayConnected = status == 200 || status == 204
+                    if (status == 200) {
+                        val from = conn.getHeaderField("X-Relay-From") ?: ""
+                        val to = conn.getHeaderField("X-Relay-To") ?: ""
+                        val reqId = conn.getHeaderField("X-Relay-Req-Id") ?: ""
+                        val kind = conn.getHeaderField("X-Relay-Kind") ?: ""
+                        val cipherBytes = conn.inputStream.use { it.readBytes() }
+                        conn.disconnect()
+                        if (cipherBytes.isNotEmpty()) {
+                            scope.launch { handleIncomingRelayFrame(ep, from, to, reqId, kind, cipherBytes) }
+                        }
+                    } else {
+                        conn.disconnect()
+                        delay(1500L)
+                    }
+                } catch (_: Throwable) {
+                    relayConnected = false
+                    delay(2000L)
+                }
+            }
+        }
+    }
+
+    private fun packClearEnvelope(meta: JSONObject, body: ByteArray): ByteArray {
+        val metaBytes = meta.toString().toByteArray(Charsets.UTF_8)
+        val out = ByteArray(4 + metaBytes.size + body.size)
+        ByteBuffer.wrap(out, 0, 4).putInt(metaBytes.size)
+        System.arraycopy(metaBytes, 0, out, 4, metaBytes.size)
+        if (body.isNotEmpty()) System.arraycopy(body, 0, out, 4 + metaBytes.size, body.size)
+        return out
+    }
+
+    private fun unpackClearEnvelope(clear: ByteArray): Pair<JSONObject, ByteArray> {
+        val metaLen = ByteBuffer.wrap(clear, 0, 4).int
+        val meta = JSONObject(String(clear, 4, metaLen, Charsets.UTF_8))
+        val body = clear.copyOfRange(4 + metaLen, clear.size)
+        return meta to body
+    }
+
+    private fun handleIncomingRelayFrame(
+        ep: MeshEndpoint,
+        from: String,
+        to: String,
+        reqId: String,
+        kind: String,
+        ciphertext: ByteArray
+    ) {
+        if (kind == "res") {
+            val pending = relayPending.remove(reqId) ?: return
+            try {
+                val clear = MeshProtocol.decryptEnvelope(pending.meshSecret, ciphertext, "$from:$to:$reqId:res")
+                val (meta, body) = unpackClearEnvelope(clear)
+                val hdrs = HashMap<String, String>()
+                val hObj = meta.optJSONObject("headers")
+                if (hObj != null) {
+                    val keys = hObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        hdrs[k.lowercase(Locale.US)] = hObj.optString(k, "")
+                    }
+                }
+                pending.result = HttpResp(meta.optInt("status", 200), hdrs, body)
+            } catch (t: Throwable) {
+                pending.error = t
+            } finally {
+                pending.latch.countDown()
+            }
+            return
+        }
+
+        if (kind == "req") {
+            val secret = resolvePeerSecret(from) ?: meshSecret
+            val (meta, body) = try {
+                val clear = MeshProtocol.decryptEnvelope(secret, ciphertext, "$from:$deviceId:$reqId:req")
+                unpackClearEnvelope(clear)
+            } catch (_: Throwable) {
+                return
+            }
+            val hdrs = HashMap<String, String>()
+            meta.optJSONObject("headers")?.let { hObj ->
+                val keys = hObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    hdrs[k.lowercase(Locale.US)] = hObj.optString(k, "")
+                }
+            }
+            val resp = handleVirtualMeshRequest(
+                method = meta.optString("method", "GET"),
+                rawPath = meta.optString("path", "/"),
+                headers = hdrs,
+                bodyBytes = body,
+                remoteIp = "relay"
+            )
+            val respMeta = JSONObject().apply {
+                put("status", resp.status)
+                put("headers", JSONObject(resp.headers))
+            }
+            val enc = MeshProtocol.encryptEnvelope(secret, packClearEnvelope(respMeta, resp.body), "$deviceId:$from:$reqId:res")
+            runCatching {
+                val conn = (URL("${ep.origin}/relay/frame").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 6000
+                    readTimeout = 15000
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setRequestProperty("X-Relay-From", deviceId)
+                    setRequestProperty("X-Relay-To", from)
+                    setRequestProperty("X-Relay-Req-Id", reqId)
+                    setRequestProperty("X-Relay-Kind", "res")
+                    setRequestProperty("X-Relay-Mesh-Hash", MeshProtocol.meshHash(meshId))
+                }
+                conn.outputStream.use { it.write(enc) }
+                conn.responseCode
+                conn.disconnect()
+            }
+        }
+    }
+
+    private fun requestViaRelay(
+        targetDeviceId: String,
+        secret: String,
+        method: String,
+        path: String,
+        headers: Map<String, String>,
+        body: ByteArray,
+        overrideRelayUrl: String?,
+        timeoutMs: Int
+    ): HttpResp {
+        val ep = MeshProtocol.parseSafeEndpoint(overrideRelayUrl?.ifBlank { relayUrl } ?: relayUrl)
+            ?: throw IllegalStateException("No relay URL configured")
+        val reqId = MeshProtocol.randomHex(10)
+        val pending = RelayPendingCall(secret)
+        relayPending[reqId] = pending
+
+        val meta = JSONObject().apply {
+            put("method", method)
+            put("path", path)
+            put("headers", JSONObject(headers))
+        }
+        val enc = MeshProtocol.encryptEnvelope(secret, packClearEnvelope(meta, body), "$deviceId:$targetDeviceId:$reqId:req")
+
+        val conn = (URL("${ep.origin}/relay/frame").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 6000
+            readTimeout = min(timeoutMs, 10000)
+            setRequestProperty("Content-Type", "application/octet-stream")
+            setRequestProperty("X-Relay-From", deviceId)
+            setRequestProperty("X-Relay-To", targetDeviceId)
+            setRequestProperty("X-Relay-Req-Id", reqId)
+            setRequestProperty("X-Relay-Kind", "req")
+            setRequestProperty("X-Relay-Mesh-Hash", MeshProtocol.meshHash(meshId))
+        }
+        conn.outputStream.use { it.write(enc) }
+        val status = conn.responseCode
+        conn.disconnect()
+        if (status != 202) {
+            relayPending.remove(reqId)
+            throw IllegalStateException("Target device offline on relay ($status)")
+        }
+
+        val ok = pending.latch.await(timeoutMs.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+        relayPending.remove(reqId)
+        if (!ok) throw IllegalStateException("Relay request timed out")
+        pending.error?.let { throw it }
+        return pending.result ?: throw IllegalStateException("Empty relay response")
+    }
+
+    // -----------------------------------------------------------------------
+    // Peer HTTP Client + LAN-first Path Racing & Failover
+    // -----------------------------------------------------------------------
+    private fun directHttpCall(
+        address: String,
+        method: String,
+        path: String,
+        headers: Map<String, String> = emptyMap(),
+        body: ByteArray? = null,
+        timeoutMs: Int = 8000
+    ): HttpResp {
+        val ep = MeshProtocol.parseSafeEndpoint(address) ?: throw IllegalArgumentException("Invalid peer endpoint")
+        val conn = (URL("${ep.origin}$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = min(timeoutMs, 3500)
+            readTimeout = timeoutMs
+            for ((k, v) in headers) setRequestProperty(k, v)
+            if (body != null && body.isNotEmpty()) {
+                doOutput = true
+                if (!headers.keys.any { it.equals("content-type", ignoreCase = true) }) {
+                    setRequestProperty("Content-Type", "application/json")
+                }
+            }
+        }
+        if (body != null && body.isNotEmpty()) {
+            conn.outputStream.use { it.write(body) }
+        }
+        val status = conn.responseCode
+        val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+        val respBody = stream?.use { it.readBytes() } ?: ByteArray(0)
+        val respHeaders = HashMap<String, String>()
+        for ((k, v) in conn.headerFields) {
+            if (k != null && !v.isNullOrEmpty()) respHeaders[k.lowercase(Locale.US)] = v.first()
+        }
+        conn.disconnect()
+        return HttpResp(status, respHeaders, respBody)
+    }
+
+    private fun resolveBestRouteBlocking(targetDeviceId: String, forceRefresh: Boolean = false): PeerRoute {
+        val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device is not paired")
+        val now = System.currentTimeMillis()
+        val cached = if (!forceRefresh) activeRoutes[targetDeviceId]?.takeIf { now - it.verifiedAt < 45_000L } else null
+        val nearby = nearbyPeers[targetDeviceId]?.takeIf { now - it.lastSeenAt < 15_000L }
+        if (cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null)) {
+            return cached
+        }
+
+        val secret = peer.meshSecret
+        fun tryPing(addr: String, transport: String, timeoutMs: Int): PeerRoute? {
+            try {
+                val t0 = System.currentTimeMillis()
+                val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+                val r = directHttpCall(addr, "GET", "/mesh/ping", auth, timeoutMs = timeoutMs)
+                if (r.status != 200) return null
+                val json = JSONObject(String(r.body, Charsets.UTF_8))
+                val caps = json.optJSONObject("capabilities")
+                return PeerRoute(
+                    transport = transport,
+                    address = addr,
+                    rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                    hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                    verifiedAt = System.currentTimeMillis()
+                )
+            } catch (_: Throwable) {
+                return null
+            }
+        }
+
+        // Tier 1: Local LAN / Hotspot
+        val lanCandidates = LinkedHashMap<String, String>()
+        if (nearby != null) lanCandidates[nearby.address] = nearby.transport
+        for (a in peer.lanAddresses) lanCandidates.putIfAbsent(a, "lan")
+        for ((addr, tr) in lanCandidates) {
+            val r = tryPing(addr, tr, 1000)
+            if (r != null) {
+                activeRoutes[targetDeviceId] = r
+                return r
+            }
+        }
+
+        // Tier 2: Direct WAN endpoint
+        if (peer.remoteEndpoint.isNotBlank()) {
+            val r = tryPing(peer.remoteEndpoint, "wan", 2500)
+            if (r != null) {
+                activeRoutes[targetDeviceId] = r
+                return r
+            }
+        }
+
+        // Tier 3: E2EE Relay
+        val rUrl = peer.relayUrl.ifBlank { relayUrl }
+        if (rUrl.isNotBlank()) {
+            val t0 = System.currentTimeMillis()
+            val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+            val r = requestViaRelay(targetDeviceId, secret, "GET", "/mesh/ping", auth, ByteArray(0), rUrl, 5000)
+            if (r.status == 200) {
+                val json = JSONObject(String(r.body, Charsets.UTF_8))
+                val caps = json.optJSONObject("capabilities")
+                val route = PeerRoute(
+                    transport = "relay",
+                    address = rUrl,
+                    rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                    hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                    verifiedAt = System.currentTimeMillis()
+                )
+                activeRoutes[targetDeviceId] = route
+                return route
+            }
+        }
+
+        activeRoutes.remove(targetDeviceId)
+        throw IllegalStateException("Device \"${peer.deviceName}\" is currently unreachable")
+    }
+
+    private fun requestPeerBlocking(
+        targetDeviceId: String,
+        method: String,
+        path: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        body: ByteArray? = null,
+        timeoutMs: Int = 15000
+    ): HttpResp {
+        val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device not paired")
+        val secret = peer.meshSecret
+
+        fun execute(route: PeerRoute): HttpResp {
+            val auth = MeshProtocol.createAuthHeaders(secret, method, path, deviceId)
+            val merged = LinkedHashMap<String, String>().apply {
+                putAll(extraHeaders)
+                putAll(auth)
+            }
+            return if (route.transport == "relay") {
+                requestViaRelay(targetDeviceId, secret, method, path, merged, body ?: ByteArray(0), route.address, timeoutMs)
+            } else {
+                directHttpCall(route.address, method, path, merged, body, timeoutMs)
+            }
+        }
+
+        val route = resolveBestRouteBlocking(targetDeviceId)
+        return try {
+            execute(route)
+        } catch (_: Throwable) {
+            activeRoutes.remove(targetDeviceId)
+            val freshRoute = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true)
+            execute(freshRoute)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Public Actions for Compose UI
+    // -----------------------------------------------------------------------
+    fun createPairingSession(): PairingSessionUi {
+        val now = System.currentTimeMillis()
+        pairingTokens.entries.removeIf { it.value <= now }
+        val token = MeshProtocol.randomHex(16)
+        val expiresAt = now + PAIRING_TTL_MS
+        pairingTokens[token] = expiresAt
+
+        val lans = collectLocalLanAddresses().take(4)
+        val sb = StringBuilder("svorrent://pair?v=1")
+        sb.append("&d=").append(URLEncoder.encode(deviceId, "UTF-8"))
+        sb.append("&n=").append(URLEncoder.encode(deviceName, "UTF-8"))
+        sb.append("&p=android")
+        sb.append("&m=").append(URLEncoder.encode(meshId, "UTF-8"))
+        sb.append("&k=").append(URLEncoder.encode(meshSecret, "UTF-8"))
+        sb.append("&t=").append(URLEncoder.encode(token, "UTF-8"))
+        if (lans.isNotEmpty()) sb.append("&a=").append(URLEncoder.encode(lans.joinToString(","), "UTF-8"))
+        if (remoteEndpoint.isNotBlank()) sb.append("&e=").append(URLEncoder.encode(remoteEndpoint, "UTF-8"))
+        if (relayUrl.isNotBlank()) sb.append("&r=").append(URLEncoder.encode(relayUrl, "UTF-8"))
+
+        val uri = sb.toString()
+        val code = "SV1-" + Base64.getUrlEncoder().withoutPadding().encodeToString(uri.toByteArray(Charsets.UTF_8))
+        val qr = MeshQrEncoder.encode(uri)
+        return PairingSessionUi(token, uri, code, qr, lans, expiresAt)
+    }
+
+    suspend fun pairWithCode(rawCode: String): PairedDeviceInfo = withContext(Dispatchers.IO) {
+        val parsed = MeshProtocol.parsePairingInput(rawCode)
+        val bodyObj = JSONObject().apply {
+            put("pairToken", parsed.pairToken)
+            put("deviceId", deviceId)
+            put("deviceName", deviceName)
+            put("platform", "android")
+            put("meshPort", meshPort)
+            put("lanAddresses", JSONArray(collectLocalLanAddresses()))
+            put("remoteEndpoint", remoteEndpoint)
+            put("relayUrl", relayUrl.ifBlank { parsed.relayUrl })
+        }
+        val bodyBytes = bodyObj.toString().toByteArray(Charsets.UTF_8)
+
+        val candidates = ArrayList<String>().apply {
+            addAll(parsed.lanAddresses)
+            if (parsed.remoteEndpoint.isNotBlank()) add(parsed.remoteEndpoint)
+        }
+
+        var responseJson: JSONObject? = null
+        var usedAddr = ""
+        var lastErr: Throwable? = null
+
+        for (addr in candidates) {
+            try {
+                val r = directHttpCall(addr, "POST", "/mesh/pair/accept", body = bodyBytes, timeoutMs = 4500)
+                val j = runCatching { JSONObject(String(r.body, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+                if (r.status in 200..299 && j.optBoolean("ok", false)) {
+                    responseJson = j
+                    usedAddr = addr
+                    break
+                }
+                val err = IllegalStateException(j.optString("error", "Pairing rejected (${r.status})"))
+                if (r.status in listOf(400, 401, 403)) throw err
+                lastErr = err
+            } catch (t: Throwable) {
+                if (t is IllegalStateException && t.message?.contains("expired", ignoreCase = true) == true) throw t
+                lastErr = t
+            }
+        }
+
+        if (responseJson == null && (parsed.relayUrl.isNotBlank() || relayUrl.isNotBlank())) {
+            val r = requestViaRelay(
+                targetDeviceId = parsed.deviceId,
+                secret = parsed.meshSecret,
+                method = "POST",
+                path = "/mesh/pair/accept",
+                headers = mapOf("content-type" to "application/json"),
+                body = bodyBytes,
+                overrideRelayUrl = parsed.relayUrl.ifBlank { relayUrl },
+                timeoutMs = 8000
+            )
+            val j = runCatching { JSONObject(String(r.body, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+            if (r.status in 200..299 && j.optBoolean("ok", false)) {
+                responseJson = j
+                usedAddr = "relay"
+            } else {
+                lastErr = IllegalStateException(j.optString("error", "Relay pairing rejected (${r.status})"))
+            }
+        }
+
+        val accepted = responseJson ?: throw (lastErr ?: IllegalStateException("Could not reach host device"))
+
+        meshId = parsed.meshId
+        meshSecret = parsed.meshSecret
+        if (parsed.relayUrl.isNotBlank() && relayUrl.isBlank()) relayUrl = parsed.relayUrl
+
+        val host = accepted.optJSONObject("host") ?: JSONObject()
+        val lanList = LinkedHashSet<String>()
+        if (usedAddr.isNotBlank() && usedAddr != "relay") lanList.add(usedAddr)
+        host.optJSONArray("lanAddresses")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optString(i, "").takeIf { it.isNotBlank() }?.let { lanList.add(it) }
+        }
+        lanList.addAll(parsed.lanAddresses)
+
+        val peerId = host.optString("deviceId", parsed.deviceId)
+        val saved = PairedDeviceInfo(
+            deviceId = peerId,
+            deviceName = host.optString("deviceName", parsed.deviceName).take(48),
+            platform = host.optString("platform", parsed.platform).take(20),
+            meshId = parsed.meshId,
+            meshSecret = parsed.meshSecret,
+            lanAddresses = lanList.toList().take(8),
+            remoteEndpoint = host.optString("remoteEndpoint", parsed.remoteEndpoint),
+            relayUrl = host.optString("relayUrl", parsed.relayUrl),
+            addedAt = System.currentTimeMillis(),
+            lastSeenAt = System.currentTimeMillis(),
+            online = true,
+            transport = if (usedAddr == "relay") "relay" else "lan"
+        )
+        peers[peerId] = saved
+        persistIdentityAndPeers()
+        runCatching { syncPeer(peerId) }
+        publishState()
+        saved
+    }
+
+    fun unpairDevice(targetDeviceId: String) {
+        peers.remove(targetDeviceId)
+        activeRoutes.remove(targetDeviceId)
+        persistIdentityAndPeers()
+        publishState()
+    }
+
+    fun updateSettings(newName: String, newRelayUrl: String, newRemoteEndpoint: String) {
+        val cleanName = newName.trim().take(48)
+        if (cleanName.isNotEmpty()) deviceName = cleanName
+        val cleanRelay = newRelayUrl.trim()
+        relayUrl = if (cleanRelay.isNotEmpty()) MeshProtocol.parseSafeEndpoint(cleanRelay)?.origin ?: throw IllegalArgumentException("Invalid relay URL") else ""
+        val cleanEp = newRemoteEndpoint.trim()
+        remoteEndpoint = if (cleanEp.isNotEmpty()) MeshProtocol.parseSafeEndpoint(cleanEp)?.origin ?: throw IllegalArgumentException("Invalid remote endpoint") else ""
+        persistIdentityAndPeers()
+        publishState()
+    }
+
+    fun exportRecoveryKey(): String {
+        val obj = JSONObject().apply {
+            put("v", 1)
+            put("m", meshId)
+            put("k", meshSecret)
+            put("r", relayUrl)
+        }
+        return "SVKEY-" + Base64.getUrlEncoder().withoutPadding().encodeToString(obj.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    fun importRecoveryKey(code: String) {
+        val trimmed = code.trim()
+        if (!trimmed.startsWith("SVKEY-")) throw IllegalArgumentException("Invalid recovery key format")
+        val obj = JSONObject(String(Base64.getUrlDecoder().decode(trimmed.substring(6)), Charsets.UTF_8))
+        val m = obj.optString("m", "")
+        val k = obj.optString("k", "")
+        if (!MeshProtocol.isSafeMeshId(m) || k.length < 32) throw IllegalArgumentException("Incomplete recovery key")
+        meshId = m
+        meshSecret = k
+        obj.optString("r", "").takeIf { it.isNotBlank() }?.let { r ->
+            MeshProtocol.parseSafeEndpoint(r)?.origin?.let { relayUrl = it }
+        }
+        persistIdentityAndPeers()
+        publishState()
+    }
+
+    suspend fun syncPeer(targetDeviceId: String) = withContext(Dispatchers.IO) {
+        val existing = peers[targetDeviceId] ?: return@withContext
+        try {
+            val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/catalog", timeoutMs = 8000)
+            if (r.status != 200) throw IllegalStateException("Catalog HTTP ${r.status}")
+            val json = JSONObject(String(r.body, Charsets.UTF_8))
+            val items = parseCatalogItems(json.optJSONArray("items"))
+            mergeRemoteResume(json.optJSONArray("resumeEntries"))
+            val route = activeRoutes[targetDeviceId]
+            peers[targetDeviceId] = existing.copy(
+                online = true,
+                transport = route?.transport ?: "lan",
+                rttMs = route?.rttMs,
+                lastSeenAt = System.currentTimeMillis(),
+                items = items
+            )
+            persistIdentityAndPeers()
+        } catch (_: Throwable) {
+            val nearby = nearbyPeers[targetDeviceId]?.takeIf { System.currentTimeMillis() - it.lastSeenAt < 15_000L }
+            peers[targetDeviceId] = existing.copy(
+                online = nearby != null,
+                transport = nearby?.transport ?: "offline",
+                rttMs = if (nearby != null) 2 else null
+            )
+        }
+        publishState()
+    }
+
+    suspend fun syncAllPeers(silent: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!silent) _uiState.value = _uiState.value.copy(isSyncing = true)
+        runCatching { broadcastBeacon() }
+        coroutineScope {
+            peers.keys.map { id -> async { runCatching { syncPeer(id) } } }.awaitAll()
+        }
+        publishState(isSyncing = false)
+    }
+
+    suspend fun prepareStream(
+        targetDeviceId: String,
+        itemId: String,
+        quality: String = "auto",
+        startTimeSec: Int = 0
+    ): MeshActiveStreamState = withContext(Dispatchers.IO) {
+        val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device not paired")
+        val item = peer.items.find { it.itemId == itemId } ?: throw IllegalStateException("Media item not found")
+
+        val route = resolveBestRouteBlocking(targetDeviceId, forceRefresh = true)
+        // Quick bandwidth & jitter probe
+        val probe = probeBandwidthBlocking(targetDeviceId, route)
+        val plan = MeshProtocol.computeStreamPlan(
+            fileSize = item.size,
+            mediaBitrateBps = item.bitrateBps,
+            durationSec = item.duration,
+            probe = probe,
+            requestedQuality = quality
+        )
+
+        val sessionId = MeshProtocol.randomHex(12)
+        // Download first sidecar subtitle if present
+        var subPath: String? = null
+        if (item.subtitles.isNotEmpty()) {
+            runCatching {
+                val sub = item.subtitles.first()
+                val sr = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/subtitle/${sub.index}", timeoutMs = 6000)
+                if (sr.status == 200 && sr.body.isNotEmpty()) {
+                    val safeExt = if (sub.ext in SUB_EXTENSIONS) sub.ext else ".srt"
+                    val f = File(streamCacheDir, "$sessionId$safeExt")
+                    f.writeBytes(sr.body)
+                    subPath = f.absolutePath
+                }
+            }
+        }
+
+        val cacheFile = File(streamCacheDir, "$sessionId.cache")
+        val sess = LocalProxySession(
+            sessionId = sessionId,
+            deviceId = targetDeviceId,
+            deviceName = peer.deviceName,
+            item = item,
+            plan = plan,
+            cacheFile = cacheFile,
+            subtitlePath = subPath,
+            startTimeSec = startTimeSec
+        )
+        proxySessions[sessionId] = sess
+
+        try {
+            if (plan.mode == "hls-transcode") {
+                val qs = buildHlsQuery(plan)
+                val plRes = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/index.m3u8$qs", timeoutMs = 15_000)
+                if (plRes.status != 200) throw IllegalStateException("Host HLS failed (${plRes.status})")
+                sess.hlsPlaylistRaw = String(plRes.body, Charsets.UTF_8)
+                val seg0 = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/seg/0.ts$qs", timeoutMs = 30_000)
+                if (seg0.status == 200) sess.hlsCache[0] = seg0.body
+            } else {
+                // Parallel pre-buffer of head cushion + tail Cues/moov seek index BEFORE opening VLC!
+                val headCount = max(1, min(sess.totalChunks, ceil(plan.prebufferBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
+                val targets = ArrayList<Int>()
+                for (i in 0 until headCount) targets.add(i)
+                if (sess.totalChunks > headCount) targets.add(sess.totalChunks - 1)
+                coroutineScope {
+                    targets.map { idx -> async(Dispatchers.IO) { ensureChunkCached(sess, idx) } }.awaitAll()
+                }
+            }
+            sess.status = "ready"
+        } catch (t: Throwable) {
+            sess.close()
+            proxySessions.remove(sessionId)
+            throw t
+        }
+
+        publishState()
+        sessionToUiState(sess)
+    }
+
+    private fun probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute): MeshBandwidthProbe {
+        val speeds = ArrayList<Double>()
+        for (sz in listOf(256 * 1024, 512 * 1024)) {
+            val t0 = System.nanoTime()
+            val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sz", timeoutMs = 8000)
+            val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
+            if (r.status == 200 && r.body.isNotEmpty()) {
+                speeds.add((r.body.size.toDouble() / elapsedMs.toDouble()) * 1000.0)
+            }
+        }
+        val avgBytesPerSec = if (speeds.isNotEmpty()) speeds.average() else 2_000_000.0
+        val maxSpeed = speeds.maxOrNull() ?: avgBytesPerSec
+        val minSpeed = speeds.minOrNull() ?: avgBytesPerSec
+        val jitter = if (speeds.size >= 2 && avgBytesPerSec > 0.0) {
+            (maxSpeed - minSpeed) / avgBytesPerSec
+        } else 0.05
+        return MeshBandwidthProbe(
+            transport = route.transport,
+            rttMs = route.rttMs,
+            bitsPerSec = (avgBytesPerSec * 8.0).toLong(),
+            jitterRatio = jitter,
+            hostSupportsTranscode = route.hostSupportsTranscode
+        )
+    }
+
+    fun stopStream(sessionId: String) {
+        proxySessions.remove(sessionId)?.close()
+        publishState()
+    }
+
+    fun startCopy(targetDeviceId: String, itemId: String): MeshTransferState {
+        val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device not paired")
+        val item = peer.items.find { it.itemId == itemId } ?: throw IllegalStateException("Media item not found")
+        val dlDir = SvorrentEngine.downloadDir.apply { mkdirs() }
+        val safeName = item.fileName.replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1f]"), "_").ifBlank { "media.mkv" }
+        val finalFile = File(dlDir, safeName)
+        val partFile = File(dlDir, "$safeName.svorrent-part")
+        val existingBytes = if (partFile.exists() && partFile.length() < item.size) partFile.length() else 0L
+
+        val txId = MeshProtocol.randomHex(10)
+        val initial = MeshTransferState(
+            transferId = txId,
+            deviceId = targetDeviceId,
+            deviceName = peer.deviceName,
+            itemId = itemId,
+            title = item.title,
+            fileName = safeName,
+            totalBytes = item.size,
+            downloadedBytes = existingBytes,
+            progress = if (item.size > 0L) existingBytes.toDouble() / item.size.toDouble() else 0.0,
+            speedBytesPerSec = 0L,
+            transport = peer.transport,
+            status = "downloading"
+        )
+        val runtime = TransferRuntime(initial)
+        transfers[txId] = runtime
+        publishState()
+
+        scope.launch {
+            try {
+                val chunkBytes = 2L * 1024L * 1024L
+                var offset = existingBytes
+                val tStart = System.currentTimeMillis()
+                var bytesSinceStart = 0L
+
+                RandomAccessFile(partFile, "rw").use { raf ->
+                    while (offset < item.size) {
+                        if (runtime.cancelled.get()) {
+                            runtime.state = runtime.state.copy(status = "cancelled")
+                            publishState()
+                            return@launch
+                        }
+                        val end = min(item.size - 1L, offset + chunkBytes - 1L)
+                        val r = requestPeerBlocking(
+                            targetDeviceId,
+                            "GET",
+                            "/mesh/media/$itemId",
+                            extraHeaders = mapOf("Range" to "bytes=$offset-$end"),
+                            timeoutMs = 25_000
+                        )
+                        if (r.status != 206 && r.status != 200) throw IllegalStateException("HTTP ${r.status}")
+                        raf.seek(offset)
+                        raf.write(r.body)
+                        offset += r.body.size.toLong()
+                        bytesSinceStart += r.body.size.toLong()
+                        val sec = max(0.05, (System.currentTimeMillis() - tStart) / 1000.0)
+                        runtime.state = runtime.state.copy(
+                            downloadedBytes = offset,
+                            progress = min(1.0, offset.toDouble() / max(1L, item.size).toDouble()),
+                            speedBytesPerSec = (bytesSinceStart / sec).toLong(),
+                            transport = activeRoutes[targetDeviceId]?.transport ?: runtime.state.transport
+                        )
+                        publishState()
+                    }
+                }
+                if (finalFile.exists()) finalFile.delete()
+                partFile.renameTo(finalFile)
+                runtime.state = runtime.state.copy(status = "completed", progress = 1.0)
+            } catch (t: Throwable) {
+                runtime.state = runtime.state.copy(
+                    status = if (runtime.cancelled.get()) "cancelled" else "error",
+                    error = if (runtime.cancelled.get()) null else (t.message ?: "Transfer failed")
+                )
+            }
+            publishState()
+        }
+        return initial
+    }
+
+    fun cancelCopy(transferId: String) {
+        transfers[transferId]?.cancelled?.set(true)
+        publishState()
+    }
+
+    suspend fun castToDevice(targetDeviceId: String, sourceDeviceId: String, itemId: String, quality: String = "auto") =
+        withContext(Dispatchers.IO) {
+            val payload = JSONObject().apply {
+                put("sourceDeviceId", sourceDeviceId)
+                put("itemId", itemId)
+                put("quality", quality)
+            }
+            val r = requestPeerBlocking(
+                targetDeviceId,
+                "POST",
+                "/mesh/remote/play",
+                body = payload.toString().toByteArray(Charsets.UTF_8),
+                timeoutMs = 15_000
+            )
+            if (r.status != 200) throw IllegalStateException("Remote cast failed (${r.status})")
+        }
+
+    private fun recordLocalResume(itemKey: String, title: String, posSec: Int, durationSec: Int, sourceDeviceId: String) {
+        val ratio = if (durationSec > 0) min(1.0, posSec.toDouble() / durationSec.toDouble()) else 0.0
+        val completed = durationSec > 60 && ratio >= 0.93
+        resumeEntries[itemKey] = MeshResumeEntry(
+            itemKey = itemKey,
+            titleKey = MeshProtocol.normalizeTitleKey(title),
+            title = title.take(180),
+            positionSec = if (completed) 0 else posSec,
+            durationSec = durationSec,
+            progressRatio = if (completed) 1.0 else ratio,
+            completed = completed,
+            sourceDeviceId = sourceDeviceId,
+            updatedByDeviceId = deviceId,
+            updatedByDeviceName = deviceName,
+            updatedAt = System.currentTimeMillis()
+        )
+        persistResumeEntries()
+    }
+
+    private fun mergeRemoteResume(arr: JSONArray?) {
+        if (arr == null) return
+        var changed = false
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val key = o.optString("itemKey", "")
+            val updatedAt = o.optLong("updatedAt", 0L)
+            if (key.isEmpty() || updatedAt <= 0L) continue
+            val existing = resumeEntries[key]
+            if (existing == null || updatedAt > existing.updatedAt) {
+                val title = o.optString("title", "")
+                resumeEntries[key] = MeshResumeEntry(
+                    itemKey = key,
+                    titleKey = MeshProtocol.normalizeTitleKey(title),
+                    title = title.take(180),
+                    positionSec = o.optInt("positionSec", 0),
+                    durationSec = o.optInt("durationSec", 0),
+                    progressRatio = o.optDouble("progressRatio", 0.0),
+                    completed = o.optBoolean("completed", false),
+                    updatedByDeviceId = o.optString("updatedByDeviceId", ""),
+                    updatedByDeviceName = o.optString("updatedByDeviceName", ""),
+                    updatedAt = updatedAt
+                )
+                changed = true
+            }
+        }
+        if (changed) persistResumeEntries()
+    }
+
+    private fun sessionToUiState(s: LocalProxySession): MeshActiveStreamState {
+        val safeName = URLEncoder.encode(s.item.fileName, "UTF-8").replace("+", "%20")
+        val url = if (s.plan.mode == "hls-transcode") {
+            "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/hls/index.m3u8"
+        } else {
+            "http://127.0.0.1:$localProxyPort/proxy/${s.sessionId}/$safeName"
+        }
+        return MeshActiveStreamState(
+            sessionId = s.sessionId,
+            deviceId = s.deviceId,
+            deviceName = s.deviceName,
+            itemId = s.item.itemId,
+            title = s.item.title,
+            fileName = s.item.fileName,
+            mode = s.plan.mode,
+            preset = s.plan.preset,
+            transport = s.activeTransport,
+            status = s.status,
+            localUrl = url,
+            subtitlePath = s.subtitlePath,
+            bufferAheadBytes = s.bufferAheadBytes(),
+            speedBytesPerSec = s.speedBytesPerSec
+        )
+    }
+
+    private fun publishState(isSyncing: Boolean = _uiState.value.isSyncing) {
+        val localItems = runCatching { buildLocalCatalog() }.getOrElse { emptyList() }
+        val enrichedPeers = peers.values.sortedByDescending { it.online }.map { p ->
+            val items = p.items.map { mediaItem ->
+                val r = findResume(mediaItem.itemId, mediaItem.fileName)
+                if (r != null) mediaItem.copy(resumePositionSec = r.positionSec, resumeProgress = r.progressRatio) else mediaItem
+            }
+            p.copy(items = items)
+        }
+        _uiState.value = MeshUiSnapshot(
+            local = MeshLocalDeviceState(
+                deviceId = deviceId,
+                deviceName = deviceName,
+                platform = "android",
+                meshId = meshId,
+                meshPort = meshPort,
+                lanAddresses = collectLocalLanAddresses(),
+                relayUrl = relayUrl,
+                remoteEndpoint = remoteEndpoint,
+                relayConnected = relayConnected,
+                localItems = localItems
+            ),
+            peers = enrichedPeers,
+            activeStreams = proxySessions.values.filter { !it.closed.get() }.map(::sessionToUiState),
+            transfers = transfers.values.map { it.state },
+            isSyncing = isSyncing
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // JSON & Raw HTTP Socket Helpers
+    // -----------------------------------------------------------------------
+    private fun serializeCatalogItems(items: List<MeshMediaItem>): JSONArray {
+        val arr = JSONArray()
+        for (it in items) {
+            arr.put(JSONObject().apply {
+                put("itemId", it.itemId)
+                if (it.infoHash != null) put("infoHash", it.infoHash)
+                put("title", it.title)
+                put("fileName", it.fileName)
+                put("ext", it.ext)
+                put("mimeType", it.mimeType)
+                put("size", it.size)
+                put("progress", it.progress)
+                put("done", it.done)
+                put("isActiveDownload", it.isActiveDownload)
+                put("duration", it.duration)
+                put("bitrateBps", it.bitrateBps)
+                put("resolution", it.resolution)
+                put("tags", JSONArray(it.tags))
+                val subs = JSONArray()
+                for (s in it.subtitles) {
+                    subs.put(JSONObject().put("index", s.index).put("name", s.name).put("ext", s.ext))
+                }
+                put("subtitles", subs)
+                put("mtime", it.mtime)
+                put("resumePositionSec", it.resumePositionSec)
+                put("resumeProgress", it.resumeProgress)
+            })
+        }
+        return arr
+    }
+
+    private fun parseCatalogItems(arr: JSONArray?): List<MeshMediaItem> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<MeshMediaItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val itemId = o.optString("itemId", "")
+            if (itemId.isEmpty()) continue
+            val tags = ArrayList<String>()
+            o.optJSONArray("tags")?.let { tArr ->
+                for (j in 0 until tArr.length()) tArr.optString(j, "").takeIf { it.isNotBlank() }?.let { tags.add(it) }
+            }
+            val subs = ArrayList<MeshSubtitleItem>()
+            o.optJSONArray("subtitles")?.let { sArr ->
+                for (j in 0 until sArr.length()) {
+                    val s = sArr.optJSONObject(j) ?: continue
+                    subs.add(MeshSubtitleItem(s.optInt("index", j), s.optString("name", ""), s.optString("ext", ".srt")))
+                }
+            }
+            out.add(
+                MeshMediaItem(
+                    itemId = itemId,
+                    infoHash = o.optString("infoHash", "").ifBlank { null },
+                    title = o.optString("title", o.optString("fileName", "Video")),
+                    fileName = o.optString("fileName", "video.mkv"),
+                    ext = o.optString("ext", ".mkv"),
+                    mimeType = o.optString("mimeType", "video/x-matroska"),
+                    size = o.optLong("size", 0L),
+                    progress = o.optDouble("progress", 1.0),
+                    done = o.optBoolean("done", true),
+                    isActiveDownload = o.optBoolean("isActiveDownload", false),
+                    duration = o.optInt("duration", 5400),
+                    bitrateBps = o.optLong("bitrateBps", 8_000_000L),
+                    resolution = o.optString("resolution", ""),
+                    tags = tags,
+                    subtitles = subs,
+                    mtime = o.optLong("mtime", 0L),
+                    resumePositionSec = o.optInt("resumePositionSec", 0),
+                    resumeProgress = o.optDouble("resumeProgress", 0.0)
+                )
+            )
+        }
+        return out
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val baos = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (baos.size() == 0) null else baos.toString("ISO-8859-1")
+            if (b == '\n'.code) break
+            if (b != '\r'.code) baos.write(b)
+        }
+        return baos.toString("ISO-8859-1")
+    }
+
+    private fun readExact(input: InputStream, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val n = input.read(buf, offset, count - offset)
+            if (n <= 0) break
+            offset += n
+        }
+        return if (offset == count) buf else buf.copyOf(offset)
+    }
+
+    private fun writeHttpHeaders(output: OutputStream, status: Int, headers: Map<String, String>) {
+        val reason = when (status) {
+            200 -> "OK"
+            206 -> "Partial Content"
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
+            403 -> "Forbidden"
+            404 -> "Not Found"
+            416 -> "Range Not Satisfiable"
+            else -> "Error"
+        }
+        val sb = StringBuilder("HTTP/1.1 $status $reason\r\n")
+        for ((k, v) in headers) sb.append(k).append(": ").append(v).append("\r\n")
+        sb.append("Connection: close\r\n\r\n")
+        output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+    }
+
+    private fun writeHttpResponse(output: OutputStream, status: Int, headers: Map<String, String>, body: ByteArray) {
+        val all = LinkedHashMap(headers)
+        if (!all.keys.any { it.equals("content-length", ignoreCase = true) }) {
+            all["Content-Length"] = body.size.toString()
+        }
+        writeHttpHeaders(output, status, all)
+        if (body.isNotEmpty()) output.write(body)
+        output.flush()
+    }
+}

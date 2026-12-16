@@ -176,7 +176,7 @@ object TrackerScrapeClient {
         val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(150)
 
         var sock: DatagramSocket? = null
-        return try {
+        try {
             sock = DatagramSocket()
             val connectTx = random.nextInt() and 0x7FFFFFFF
             val connectBytes = buildConnectPacket(connectTx)
@@ -214,7 +214,7 @@ object TrackerScrapeClient {
                 if (parsed != null) return parsed
             }
         } catch (_: Throwable) {
-            null
+            return null
         } finally {
             runCatching { sock?.close() }
         }

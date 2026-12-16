@@ -1916,17 +1916,37 @@ export function parseImdbTitleSearch(data, query = '', { limit = 12, currentYear
     .map(({ _isFuture, ...card }) => card);
 }
 
+const SAFE_IMDB_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789_';
+
+function buildSafeImdbSuggestionUrl(rawQuery) {
+  const normalized = String(rawQuery || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 48);
+  let safeSlug = '';
+  for (let i = 0; i < normalized.length; i++) {
+    const idx = SAFE_IMDB_ALPHABET.indexOf(normalized[i]);
+    if (idx !== -1) safeSlug += SAFE_IMDB_ALPHABET.charAt(idx);
+  }
+  if (!safeSlug) return null;
+  const firstIdx = SAFE_IMDB_ALPHABET.indexOf(safeSlug[0]);
+  const safeBucket = firstIdx >= 0 && firstIdx < 36 ? SAFE_IMDB_ALPHABET.charAt(firstIdx) : 'x';
+  const url = new URL(`/suggestion/${safeBucket}/${safeSlug}.json`, 'https://v3.sg.media-imdb.com');
+  if (url.origin !== 'https://v3.sg.media-imdb.com' || !/^\/suggestion\/[a-z0-9]\/[a-z0-9_]{1,48}\.json$/.test(url.pathname)) {
+    return null;
+  }
+  return { slug: safeSlug, href: url.href };
+}
+
 export async function searchTitleCatalog(query, { limit = 12, signal } = {}) {
   if (!query || typeof query !== 'string') return [];
   const trimmed = query.trim();
   if (trimmed.length < 2 || isDirectTorrentQuery(trimmed)) return [];
 
-  const slug = trimmed
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_|_$/g, '')
-    .slice(0, 48);
-  if (!slug) return [];
+  const target = buildSafeImdbSuggestionUrl(trimmed);
+  if (!target) return [];
+  const { slug, href } = target;
 
   const now = Date.now();
   const cached = titleSearchCache.get(slug);
@@ -1934,12 +1954,11 @@ export async function searchTitleCatalog(query, { limit = 12, signal } = {}) {
     return cached.cards.slice(0, limit).map((c) => ({ ...c }));
   }
 
-  const bucket = /^[a-z0-9]/.test(slug) ? slug[0] : 'x';
   const fetchSignal = signal
     ? AbortSignal.any([signal, AbortSignal.timeout(3000)])
     : AbortSignal.timeout(3000);
 
-  const res = await fetch(`https://v3.sg.media-imdb.com/suggestion/${bucket}/${encodeURIComponent(slug)}.json`, {
+  const res = await fetch(href, {
     signal: fetchSignal,
     headers: { ...THERARBG_HEADERS, Accept: 'application/json' },
   });

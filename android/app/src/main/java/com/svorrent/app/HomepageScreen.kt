@@ -839,7 +839,7 @@ fun HomepageScreen(
                                     .border(1.dp, HomepageBorder, RoundedCornerShape(5.dp))
                                     .background(HomepageBgDark)
                                     .clickable {
-                                        onNavigateToSearch(SearchFilterHelper.cleanReleaseSearchQuery(item.title))
+                                        onNavigateToSearch(SearchFilterHelper.cleanReleaseSearchQuery(item.title), null)
                                     }
                                     .padding(horizontal = 8.dp),
                                 contentAlignment = Alignment.Center

@@ -401,30 +401,6 @@ test('Zero-copy direct LAN/AWDL stream tokens mint safely, serve exact byte rang
       timeoutMs: 5000,
     });
     assert.equal(missingRes.status, 404);
-
-    // Built-in Local LAN File Server (browseable HTML + direct 206 Range file + clean stop revocation)
-    const lanShare = managerA.startLanShare();
-    assert.equal(lanShare.active, true);
-    assert.match(lanShare.token, /^[a-f0-9]{32}$/);
-    const lanBase = `http://127.0.0.1:${portA}/mesh/lan/${lanShare.token}`;
-
-    const indexRes = await fetch(`${lanBase}/`);
-    assert.equal(indexRes.status, 200);
-    const html = await indexRes.text();
-    assert.ok(html.includes('Local Server'));
-    assert.ok(html.includes('Remux'));
-    assert.ok(html.includes('Open in VLC'));
-
-    const lanFileRes = await fetch(`${lanBase}/file/${item.itemId}/Remux.Sample.2160p.mkv`, {
-      headers: { Range: 'bytes=1024-8191' },
-    });
-    assert.equal(lanFileRes.status, 206);
-    const lanFileBuf = Buffer.from(await lanFileRes.arrayBuffer());
-    assert.deepEqual(lanFileBuf, payload.subarray(1024, 8192));
-
-    managerA.stopLanShare();
-    const stoppedRes = await fetch(`${lanBase}/`);
-    assert.equal(stoppedRes.status, 403);
   } finally {
     await managerA.stop();
     await managerB.stop();

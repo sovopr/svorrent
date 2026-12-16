@@ -206,17 +206,6 @@ export class MeshManager {
     });
   }
 
-  startLanShare() {
-    this.peerServer.startLanShare();
-    const local = this.identityStore.getLocalInfo(this.peerServer.port);
-    return this.peerServer.getLanShareStatus(local.lanAddresses);
-  }
-
-  stopLanShare() {
-    this.peerServer.stopLanShare();
-    return { active: false, urls: [], primaryUrl: '', expiresAt: 0, qrMatrix: null };
-  }
-
   createPairingSession() {
     const session = this.identityStore.createPairingSession(this.peerServer.port, {
       publicUdpAddress: this.p2pUdp.getPublicAddressString(),
@@ -471,7 +460,6 @@ export class MeshManager {
         cloudRelayConnected: this.cloudRelay.isConnected(),
         cloudRelayBrokers: this.cloudRelay.getConnectedBrokers(),
         awdlReady: Boolean(this.awdlBridge?.ready),
-        lanShare: this.peerServer.getLanShareStatus(local.lanAddresses),
         publicStunAddress: this.p2pUdp.publicEndpoint || this.publicStunAddress,
         publicUdpAddress: this.p2pUdp.getPublicAddressString(),
       },

@@ -114,7 +114,7 @@ test('Phase 2: Intelligent bufferless WAN stream planner adapts to LAN, fast WAN
   });
   assert.equal(cloudMidAuto.mode, 'hls-transcode');
   assert.equal(cloudMidAuto.preset, '720p');
-  assert.ok(cloudMidAuto.targetBitrateKbps >= 2000 && cloudMidAuto.targetBitrateKbps <= 4500);
+  assert.ok(cloudMidAuto.targetBitrateKbps >= 1600 && cloudMidAuto.targetBitrateKbps <= 2400);
 
   // 4. Slow WAN + explicit Original -> direct-buffered with larger pre-buffer cushion
   const slowWanOriginal = computeStreamPlan({

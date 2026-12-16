@@ -71,22 +71,27 @@ struct NetworksView: View {
                         sub: interfaces.first?.displayName ?? "No IPv4 interface"
                     )
                     kpiCard(
+                        title: "AirDrop P2P",
+                        value: mesh.local.awdlReady ? "Ready" : "Standby",
+                        sub: "Direct 5 GHz peer Wi-Fi"
+                    )
+                    kpiCard(
                         title: "Cloud E2EE",
                         value: mesh.local.cloudRelayConnected ? "Ready" : "Connecting",
                         sub: "TLS 1.3 outbound relay"
-                    )
-                    kpiCard(
-                        title: "Direct P2P",
-                        value: mesh.local.publicUdpAddress.isEmpty ? "Standby" : "Mapped",
-                        sub: mesh.local.publicUdpAddress.isEmpty ? "STUN NAT traversal" : mesh.local.publicUdpAddress
                     )
                 }
 
                 // Active Network Interfaces table
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Interfaces")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(SvorrentTheme.textPrimary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Interfaces")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(SvorrentTheme.textPrimary)
+                        Text("iOS uses a single active internet route at a time; multi-adapter bonding is available on macOS, Windows, and Linux.")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(SvorrentTheme.textMuted)
+                    }
 
                     if interfaces.isEmpty {
                         Text("No active IPv4 adapters detected.")

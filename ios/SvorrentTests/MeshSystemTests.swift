@@ -199,7 +199,7 @@ final class MeshSystemTests: XCTestCase {
         )
         XCTAssertEqual(cloudPlan.mode, "hls-transcode")
         XCTAssertEqual(cloudPlan.preset, "1080p")
-        XCTAssertTrue(cloudPlan.targetBitrateKbps >= 3800 && cloudPlan.targetBitrateKbps <= 6200)
+        XCTAssertTrue(cloudPlan.targetBitrateKbps >= 3200 && cloudPlan.targetBitrateKbps <= 4200)
         XCTAssertEqual(cloudPlan.chunkSize, 192 * 1024)
 
         let cloudMidPlan = MeshProtocol.computeStreamPlan(
@@ -211,6 +211,7 @@ final class MeshSystemTests: XCTestCase {
         )
         XCTAssertEqual(cloudMidPlan.mode, "hls-transcode")
         XCTAssertEqual(cloudMidPlan.preset, "720p")
+        XCTAssertTrue(cloudMidPlan.targetBitrateKbps >= 1600 && cloudMidPlan.targetBitrateKbps <= 2400)
 
         let nativeRemuxPlan = MeshProtocol.computeStreamPlan(
             fileSize: 60 * 1024 * 1024 * 1024,

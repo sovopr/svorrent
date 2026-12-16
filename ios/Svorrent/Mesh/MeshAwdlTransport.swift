@@ -15,6 +15,9 @@ final class MeshAwdlTransport: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.svorrent.ios.awdl", attributes: .concurrent)
     private var browser: NWBrowser?
     private var listener: NWListener?
+    private var pathMonitor: NWPathMonitor?
+    private var nonP2pInterfaces: [NWInterface] = []
+    private var blockedInterfaceNames = Set<String>()
     private var discovered: [String: NWEndpoint] = [:]
     private var started = false
 
@@ -32,6 +35,7 @@ final class MeshAwdlTransport: @unchecked Sendable {
         started = true
         lock.unlock()
 
+        startPathMonitorAndWaitInitial()
         startBrowser()
         startListener()
     }
@@ -41,10 +45,54 @@ final class MeshAwdlTransport: @unchecked Sendable {
         started = false
         let b = browser; browser = nil
         let l = listener; listener = nil
+        let pm = pathMonitor; pathMonitor = nil
+        nonP2pInterfaces.removeAll()
+        blockedInterfaceNames.removeAll()
         discovered.removeAll()
         lock.unlock()
+        pm?.cancel()
         b?.cancel()
         l?.cancel()
+    }
+
+    private func startPathMonitorAndWaitInitial() {
+        let mon = NWPathMonitor()
+        let initialSem = DispatchSemaphore(value: 0)
+        let initLock = NSLock()
+        var signaled = false
+
+        mon.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let blocked = path.availableInterfaces.filter {
+                !$0.name.hasPrefix("awdl") && !$0.name.hasPrefix("llw")
+            }
+            let names = Set(blocked.map(\.name))
+
+            self.lock.lock()
+            let prevNames = self.blockedInterfaceNames
+            self.nonP2pInterfaces = blocked
+            self.blockedInterfaceNames = names
+            let isRunning = self.started
+            let hadBrowser = self.browser != nil
+            self.lock.unlock()
+
+            initLock.lock()
+            let shouldSignal = !signaled
+            signaled = true
+            initLock.unlock()
+            if shouldSignal {
+                initialSem.signal()
+            } else if isRunning && hadBrowser && names != prevNames {
+                self.startBrowser()
+            }
+        }
+
+        lock.lock()
+        pathMonitor?.cancel()
+        pathMonitor = mon
+        lock.unlock()
+        mon.start(queue: queue)
+        _ = initialSem.wait(timeout: .now() + .milliseconds(500))
     }
 
     func hasPeer(_ deviceId: String) -> Bool {
@@ -65,17 +113,31 @@ final class MeshAwdlTransport: @unchecked Sendable {
         return started && browser != nil
     }
 
-    private func makeP2pTcpParams() -> NWParameters {
+    private func makeP2pTcpParams(prohibitInfrastructure: Bool = true) -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
         params.includePeerToPeer = true
+        if prohibitInfrastructure {
+            lock.lock()
+            let blocked = nonP2pInterfaces
+            lock.unlock()
+            if !blocked.isEmpty {
+                params.prohibitedInterfaces = blocked
+            }
+        }
         return params
     }
 
     private func startBrowser() {
         let params = NWParameters()
         params.includePeerToPeer = true
+        lock.lock()
+        let blocked = nonP2pInterfaces
+        lock.unlock()
+        if !blocked.isEmpty {
+            params.prohibitedInterfaces = blocked
+        }
         let b = NWBrowser(for: .bonjour(type: "_svorrent._tcp", domain: nil), using: params)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self = self else { return }
@@ -86,6 +148,10 @@ final class MeshAwdlTransport: @unchecked Sendable {
             self.lock.lock()
             let prevKeys = Set(self.discovered.keys)
             for res in results {
+                let hasP2p = res.interfaces.isEmpty || res.interfaces.contains(where: {
+                    $0.name.hasPrefix("awdl") || $0.name.hasPrefix("llw")
+                })
+                guard hasP2p else { continue }
                 if case let .service(name, _, _, _) = res.endpoint,
                    !name.isEmpty, name != localId {
                     nextMap[name] = res.endpoint
@@ -122,7 +188,7 @@ final class MeshAwdlTransport: @unchecked Sendable {
         let localPort = getLocalMeshPort()
         guard !localId.isEmpty, localPort > 0 else { return }
 
-        let params = makeP2pTcpParams()
+        let params = makeP2pTcpParams(prohibitInfrastructure: false)
         params.allowLocalEndpointReuse = true
         guard let l = try? NWListener(using: params) else { return }
         l.service = NWListener.Service(name: localId, type: "_svorrent._tcp")
@@ -328,7 +394,7 @@ final class MeshAwdlTransport: @unchecked Sendable {
         }
 
         // Guard against stalled AWDL setup if peer walks out of range
-        queue.asyncAfter(deadline: .now() + 6.0) {
+        queue.asyncAfter(deadline: .now() + 8.0) {
             stateLock.lock()
             let shouldAbort = !connected && !finished
             stateLock.unlock()

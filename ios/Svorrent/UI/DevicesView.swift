@@ -7,7 +7,7 @@ struct DevicesView: View {
     let onToast: (String) -> Void
 
     @State private var selectedDeviceId = "all"
-    @State private var selectedQuality = "original"
+    @State private var selectedQuality = "auto"
     @State private var busyKey: String?
 
     @State private var showQrScanner = false
@@ -279,7 +279,7 @@ struct DevicesView: View {
                                 .foregroundColor(SvorrentTheme.textPrimary)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    ForEach([("original", "Original (Native)"), ("auto", "Auto"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p")], id: \.0) { id, label in
+                                    ForEach([("auto", "Auto (Native nearby)"), ("original", "Original (Native)"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p")], id: \.0) { id, label in
                                         let active = selectedQuality == id
                                         Button(label) { selectedQuality = id }
                                             .font(.system(size: 11.5, weight: active ? .semibold : .regular))

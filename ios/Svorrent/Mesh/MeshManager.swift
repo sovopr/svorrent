@@ -119,6 +119,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         var chunkWaiters: [Int: [DispatchSemaphore]] = [:]
         var hlsCache: [Int: Data] = [:]
         var hlsInFlight = Set<Int>()
+        var lastHlsSegIdx: Int = 0
         var activeReadAheadWorkers: Int = 0
         var hlsPlaylistRaw: String?
         var activeTransport: String
@@ -174,6 +175,15 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         func bufferAheadBytes() -> Int64 {
             stateLock.lock()
             defer { stateLock.unlock() }
+            if plan.mode == "hls-transcode" {
+                var ahead: Int64 = 0
+                var idx = lastHlsSegIdx
+                while let seg = hlsCache[idx] {
+                    ahead += Int64(seg.count)
+                    idx += 1
+                }
+                return ahead
+            }
             var ahead: Int64 = 0
             for i in readCursorChunk..<totalChunks {
                 if chunkState[i] == 2 {
@@ -1108,16 +1118,20 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             let numStr = String(subPath.dropFirst("hls/seg/".count).dropLast(3))
             let segIdx = Int(numStr) ?? 0
             let qs = buildHlsQuery(s.plan)
-            s.stateLock.lock(); let cached = s.hlsCache[segIdx]; s.stateLock.unlock()
+            s.stateLock.lock()
+            s.lastHlsSegIdx = segIdx
+            s.status = "streaming"
+            let cached = s.hlsCache[segIdx]
+            s.stateLock.unlock()
             let bytes: Data
             if let c = cached {
                 bytes = c
-            } else if let r = try? requestPeerBlocking(targetDeviceId: s.deviceId, method: "GET", path: "/mesh/media/\(s.item.itemId)/hls/seg/\(segIdx).ts\(qs)", timeoutMs: 30_000),
+            } else if let r = try? requestPeerBlocking(targetDeviceId: s.deviceId, method: "GET", path: "/mesh/media/\(s.item.itemId)/hls/seg/\(segIdx).ts\(qs)", timeoutMs: 35_000),
                       r.status == 200, !r.body.isEmpty {
                 s.stateLock.lock()
                 s.hlsCache[segIdx] = r.body
-                if s.hlsCache.count > 12 {
-                    for k in s.hlsCache.keys where k < segIdx - 2 || k > segIdx + 8 {
+                if s.hlsCache.count > 24 {
+                    for k in s.hlsCache.keys where k < segIdx - 2 || k > segIdx + 16 {
                         s.hlsCache.removeValue(forKey: k)
                     }
                 }
@@ -1127,7 +1141,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                 writeHttpResponse(fd: fd, status: 502, headers: [:], body: Data())
                 return
             }
-            prefetchHlsSegments(s, startIdx: segIdx + 1, count: 2)
+            prefetchHlsSegments(s, startIdx: segIdx + 1, count: 8)
             recordLocalResume(itemKey: s.item.itemId, title: s.item.title, posSec: segIdx * 4, durationSec: s.item.duration, sourceDeviceId: s.deviceId)
             writeHttpResponse(fd: fd, status: 200, headers: ["Content-Type": "video/mp2t", "Content-Length": "\(bytes.count)"], body: bytes)
             return
@@ -1308,7 +1322,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
 
     private func scheduleParallelReadAhead(_ sess: LocalProxySession) {
         let maxWorkers = max(1, min(6, sess.plan.concurrency))
-        let windowChunks = max(16, min(128, (64 * 1024 * 1024) / max(1, sess.plan.chunkSize)))
+        let windowChunks = max(24, min(256, (128 * 1024 * 1024) / max(1, sess.plan.chunkSize)))
 
         sess.stateLock.lock()
         let needToSpawn = sess.closed ? 0 : max(0, maxWorkers - sess.activeReadAheadWorkers)
@@ -1555,7 +1569,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             guard let awdl = awdlTransport, awdl.hasPeer(targetDeviceId) else { return nil }
             let t0 = MeshProtocol.nowMs()
             let auth = MeshProtocol.createAuthHeaders(secret: secret, method: "GET", path: "/mesh/ping", deviceId: localId)
-            guard let r = try? awdl.httpRequestBlocking(deviceId: targetDeviceId, method: "GET", path: "/mesh/ping", headers: auth, timeoutMs: 2200),
+            guard let r = try? awdl.httpRequestBlocking(deviceId: targetDeviceId, method: "GET", path: "/mesh/ping", headers: auth, timeoutMs: 4500),
                   r.status == 200 else { return nil }
             let json = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
             let caps = json["capabilities"] as? [String: Any]
@@ -1855,7 +1869,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                     path: "/mesh/pair/accept",
                     headers: ["content-type": "application/json"],
                     body: bodyBytes,
-                    timeoutMs: 3500
+                    timeoutMs: 5000
                 )
                 let j = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
                 if r.status >= 200 && r.status < 300 && (j["ok"] as? Bool) == true {
@@ -2103,7 +2117,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
     }
 
     // MARK: - Stream Preparation, Copy, Remote Cast, Remote Download
-    func prepareStream(targetDeviceId: String, itemId: String, quality: String = "original", startTimeSec: Int = 0) async throws -> MeshActiveStreamState {
+    func prepareStream(targetDeviceId: String, itemId: String, quality: String = "auto", startTimeSec: Int = 0) async throws -> MeshActiveStreamState {
         try await withCheckedThrowingContinuation { cont in
             workQueue.async { [weak self] in
                 guard let self = self else {
@@ -2240,13 +2254,37 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                     throw MeshProtocolError.message("Host HLS failed (\(pl.status))")
                 }
                 sess.stateLock.lock(); sess.hlsPlaylistRaw = plStr; sess.stateLock.unlock()
-                let seg0 = try requestPeerBlocking(targetDeviceId: targetDeviceId, method: "GET", path: "/mesh/media/\(itemId)/hls/seg/0.ts\(qs)", timeoutMs: 30_000)
-                if seg0.status == 200 { sess.stateLock.lock(); sess.hlsCache[0] = seg0.body; sess.stateLock.unlock() }
-                // Immediately begin pre-warming segments 1 and 2 in background so 1080p/720p plays smoothly
-                prefetchHlsSegments(sess, startIdx: 1, count: 2)
+
+                // Deterministic remote HLS launch cushion: pre-fetch 4 segments (16s) in parallel before opening VLC
+                let initialSegs = [0, 1, 2, 3]
+                let grp = DispatchGroup()
+                for segIdx in initialSegs {
+                    grp.enter()
+                    workQueue.async { [weak self] in
+                        defer { grp.leave() }
+                        guard let self = self else { return }
+                        if let r = try? self.requestPeerBlocking(
+                            targetDeviceId: targetDeviceId,
+                            method: "GET",
+                            path: "/mesh/media/\(itemId)/hls/seg/\(segIdx).ts\(qs)",
+                            timeoutMs: 35_000
+                        ), r.status == 200, !r.body.isEmpty {
+                            sess.stateLock.lock()
+                            if !sess.closed { sess.hlsCache[segIdx] = r.body }
+                            sess.stateLock.unlock()
+                        }
+                    }
+                }
+                grp.wait()
+                sess.stateLock.lock(); let hasSeg0 = sess.hlsCache[0] != nil; sess.stateLock.unlock()
+                if !hasSeg0 {
+                    throw MeshProtocolError.message("Host HLS initial segment timed out")
+                }
+                // Keep 8 segments (32s) rolling ahead of VLC's playhead
+                prefetchHlsSegments(sess, startIdx: 4, count: 6)
             } else {
-                // Fast-start initial cushion for native original/Remux streaming; background workers keep filling up to 64 MB ahead
-                let launchCap: Int64 = plan.isLocal ? (4 * 1024 * 1024) : (plan.transport == "cloud" ? (8 * 1024 * 1024) : (16 * 1024 * 1024))
+                // Deep deterministic cushion for remote Original/Remux streaming; background workers fill up to 128 MB ahead
+                let launchCap: Int64 = plan.isLocal ? (4 * 1024 * 1024) : (plan.transport == "cloud" ? (20 * 1024 * 1024) : (32 * 1024 * 1024))
                 let launchBytes = min(plan.prebufferBytes, launchCap)
                 let headCount = max(1, min(sess.totalChunks, Int(ceil(Double(launchBytes) / Double(plan.chunkSize)))))
                 var targets = Array(0..<headCount)
@@ -2298,28 +2336,48 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
 
     private func prefetchHlsSegments(_ sess: LocalProxySession, startIdx: Int, count: Int) {
         let qs = buildHlsQuery(sess.plan)
-        for idx in startIdx..<(startIdx + count) {
-            sess.stateLock.lock()
-            let skip = sess.closed || sess.hlsCache[idx] != nil || sess.hlsInFlight.contains(idx)
-            if !skip { sess.hlsInFlight.insert(idx) }
-            sess.stateLock.unlock()
-            if skip { continue }
+        let maxConcurrent = 3
+        let candidateIndices = Array(startIdx..<(startIdx + count))
+        var toFetch = [Int]()
+        sess.stateLock.lock()
+        for idx in candidateIndices {
+            if !sess.closed && sess.hlsCache[idx] == nil && !sess.hlsInFlight.contains(idx) {
+                if sess.hlsInFlight.count >= maxConcurrent { break }
+                sess.hlsInFlight.insert(idx)
+                toFetch.append(idx)
+            }
+        }
+        sess.stateLock.unlock()
 
+        for idx in toFetch {
             workQueue.async { [weak self] in
                 defer {
                     sess.stateLock.lock()
                     sess.hlsInFlight.remove(idx)
+                    let keepGoing = !sess.closed
+                    let nextBase = sess.lastHlsSegIdx + 1
                     sess.stateLock.unlock()
+                    if keepGoing {
+                        self?.prefetchHlsSegments(sess, startIdx: nextBase, count: 8)
+                    }
                 }
                 guard let self = self else { return }
                 if let r = try? self.requestPeerBlocking(
                     targetDeviceId: sess.deviceId,
                     method: "GET",
                     path: "/mesh/media/\(sess.item.itemId)/hls/seg/\(idx).ts\(qs)",
-                    timeoutMs: 30_000
+                    timeoutMs: 35_000
                 ), r.status == 200, !r.body.isEmpty {
                     sess.stateLock.lock()
-                    if !sess.closed { sess.hlsCache[idx] = r.body }
+                    if !sess.closed {
+                        sess.hlsCache[idx] = r.body
+                        if sess.hlsCache.count > 24 {
+                            let cur = sess.lastHlsSegIdx
+                            for k in sess.hlsCache.keys where k < cur - 2 || k > cur + 16 {
+                                sess.hlsCache.removeValue(forKey: k)
+                            }
+                        }
+                    }
                     sess.stateLock.unlock()
                 }
             }
@@ -2329,7 +2387,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
     private func probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute) -> MeshBandwidthProbe {
         if route.transport == "cloud" || route.transport == "p2p" {
             let parallelCount = route.transport == "cloud" ? 3 : 2
-            let sliceSize = route.transport == "cloud" ? 192 * 1024 : 256 * 1024
+            let sliceSize = 256 * 1024
             let warmupSize = route.transport == "cloud" ? 64 * 1024 : 128 * 1024
             _ = try? requestPeerBlocking(targetDeviceId: targetDeviceId, method: "GET", path: "/mesh/probe?bytes=\(warmupSize)", timeoutMs: 6000)
 
@@ -2341,7 +2399,7 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
                 group.enter()
                 workQueue.async { [weak self] in
                     defer { group.leave() }
-                    if let r = try? self?.requestPeerBlocking(targetDeviceId: targetDeviceId, method: "GET", path: "/mesh/probe?bytes=\(sliceSize)", timeoutMs: 10_000),
+                    if let r = try? self?.requestPeerBlocking(targetDeviceId: targetDeviceId, method: "GET", path: "/mesh/probe?bytes=\(sliceSize)", timeoutMs: 12_000),
                        r.status == 200, !r.body.isEmpty {
                         sumLock.lock(); totalBytes += r.body.count; sumLock.unlock()
                     }
@@ -2349,8 +2407,8 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             }
             group.wait()
             let ms = max(1.0, Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0)
-            let bytesPerSec = totalBytes > 0 ? (Double(totalBytes) / ms) * 1000.0 : 500_000.0
-            return MeshBandwidthProbe(transport: route.transport, rttMs: route.rttMs, bitsPerSec: Int64(bytesPerSec * 8.0), jitterRatio: 0.08, hostSupportsTranscode: route.hostSupportsTranscode)
+            let bytesPerSec = totalBytes > 0 ? (Double(totalBytes) / ms) * 1000.0 : 350_000.0
+            return MeshBandwidthProbe(transport: route.transport, rttMs: route.rttMs, bitsPerSec: Int64(bytesPerSec * 8.0), jitterRatio: 0.12, hostSupportsTranscode: route.hostSupportsTranscode)
         }
 
         var speeds = [Double]()

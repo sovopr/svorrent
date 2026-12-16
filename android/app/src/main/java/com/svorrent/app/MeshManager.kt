@@ -174,6 +174,7 @@ object MeshManager {
         val chunkLocks = ConcurrentHashMap<Int, Any>()
         val hlsCache = ConcurrentHashMap<Int, ByteArray>()
         val hlsInFlight = ConcurrentHashMap.newKeySet<Int>()
+        @Volatile var lastHlsSegIdx: Int = 0
         val activeReadAheadWorkers = AtomicInteger(0)
         @Volatile var hlsPlaylistRaw: String? = null
         @Volatile var activeTransport: String = plan.transport
@@ -190,6 +191,16 @@ object MeshManager {
         }
 
         fun bufferAheadBytes(): Long {
+            if (plan.mode == "hls-transcode") {
+                var ahead = 0L
+                var i = lastHlsSegIdx
+                while (true) {
+                    val seg = hlsCache[i] ?: break
+                    ahead += seg.size.toLong()
+                    i += 1
+                }
+                return ahead
+            }
             var ahead = 0L
             for (i in readCursorChunk until totalChunks) {
                 if (chunkState[i] == 2) {
@@ -1121,16 +1132,18 @@ object MeshManager {
                     return
                 }
                 val qs = buildHlsQuery(sess.plan)
+                sess.lastHlsSegIdx = segIdx
+                sess.status = "streaming"
                 val bytes = sess.hlsCache[segIdx] ?: run {
-                    val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/seg/$segIdx.ts$qs", timeoutMs = 30_000)
+                    val r = requestPeerBlocking(sess.deviceId, "GET", "/mesh/media/${sess.item.itemId}/hls/seg/$segIdx.ts$qs", timeoutMs = 35_000)
                     r.body.also {
                         sess.hlsCache[segIdx] = it
-                        if (sess.hlsCache.size > 12) {
-                            sess.hlsCache.keys.filter { k -> k < segIdx - 2 || k > segIdx + 8 }.forEach { k -> sess.hlsCache.remove(k) }
+                        if (sess.hlsCache.size > 24) {
+                            sess.hlsCache.keys.filter { k -> k < segIdx - 2 || k > segIdx + 16 }.forEach { k -> sess.hlsCache.remove(k) }
                         }
                     }
                 }
-                prefetchHlsSegments(sess, segIdx + 1, 2)
+                prefetchHlsSegments(sess, segIdx + 1, 8)
                 recordLocalResume(sess.item.itemId, sess.item.title, segIdx * 4, sess.item.duration, sess.deviceId)
                 writeHttpResponse(output, 200, mapOf("Content-Type" to "video/mp2t", "Content-Length" to bytes.size.toString()), bytes)
                 return
@@ -1271,7 +1284,7 @@ object MeshManager {
 
     private fun scheduleParallelReadAhead(sess: LocalProxySession) {
         val maxWorkers = sess.plan.concurrency.coerceIn(1, 6)
-        val windowChunks = ((64 * 1024 * 1024) / max(1, sess.plan.chunkSize)).coerceIn(16, 128)
+        val windowChunks = ((128 * 1024 * 1024) / max(1, sess.plan.chunkSize)).coerceIn(24, 256)
         while (!sess.closed.get()) {
             val cur = sess.activeReadAheadWorkers.get()
             if (cur >= maxWorkers) break
@@ -2244,7 +2257,7 @@ object MeshManager {
     suspend fun prepareStream(
         targetDeviceId: String,
         itemId: String,
-        quality: String = "original",
+        quality: String = "auto",
         startTimeSec: Int = 0
     ): MeshActiveStreamState = withContext(Dispatchers.IO) {
         val peer = peers[targetDeviceId] ?: throw IllegalStateException("Device not paired")
@@ -2347,12 +2360,26 @@ object MeshManager {
                 val plRes = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/index.m3u8$qs", timeoutMs = 15_000)
                 if (plRes.status != 200) throw IllegalStateException("Host HLS failed (${plRes.status})")
                 sess.hlsPlaylistRaw = String(plRes.body, Charsets.UTF_8)
-                val seg0 = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/seg/0.ts$qs", timeoutMs = 30_000)
-                if (seg0.status == 200) sess.hlsCache[0] = seg0.body
-                prefetchHlsSegments(sess, 1, 2)
+                // Deterministic remote HLS launch cushion: pre-fetch 4 segments (16s) in parallel before opening VLC
+                coroutineScope {
+                    (0..3).map { segIdx ->
+                        async(Dispatchers.IO) {
+                            runCatching {
+                                val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/media/$itemId/hls/seg/$segIdx.ts$qs", timeoutMs = 35_000)
+                                if (r.status == 200 && r.body.isNotEmpty() && !sess.closed.get()) {
+                                    sess.hlsCache[segIdx] = r.body
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (!sess.hlsCache.containsKey(0)) {
+                    throw IllegalStateException("Host HLS initial segment timed out")
+                }
+                prefetchHlsSegments(sess, 4, 6)
             } else {
-                // Fast-start initial cushion for native original/Remux streaming; bounded parallel workers fill up to 64 MB ahead
-                val launchCap = if (plan.isLocal) 4L * 1024 * 1024 else if (plan.transport == "cloud") 8L * 1024 * 1024 else 16L * 1024 * 1024
+                // Deep deterministic cushion for remote Original/Remux streaming; bounded parallel workers fill up to 128 MB ahead
+                val launchCap = if (plan.isLocal) 4L * 1024 * 1024 else if (plan.transport == "cloud") 20L * 1024 * 1024 else 32L * 1024 * 1024
                 val launchBytes = min(plan.prebufferBytes, launchCap)
                 val headCount = max(1, min(sess.totalChunks, ceil(launchBytes.toDouble() / plan.chunkSize.toDouble()).toInt()))
                 val targets = ArrayList<Int>()
@@ -2386,22 +2413,32 @@ object MeshManager {
 
     private fun prefetchHlsSegments(sess: LocalProxySession, startIdx: Int, count: Int) {
         val qs = buildHlsQuery(sess.plan)
+        val maxConcurrent = 3
         for (idx in startIdx until (startIdx + count)) {
-            if (sess.closed.get() || sess.hlsCache.containsKey(idx) || !sess.hlsInFlight.add(idx)) continue
+            if (sess.closed.get() || sess.hlsCache.containsKey(idx)) continue
+            if (sess.hlsInFlight.size >= maxConcurrent) break
+            if (!sess.hlsInFlight.add(idx)) continue
             scope.launch(Dispatchers.IO) {
                 try {
                     val r = requestPeerBlocking(
                         sess.deviceId,
                         "GET",
                         "/mesh/media/${sess.item.itemId}/hls/seg/$idx.ts$qs",
-                        timeoutMs = 30_000
+                        timeoutMs = 35_000
                     )
                     if (r.status == 200 && r.body.isNotEmpty() && !sess.closed.get()) {
                         sess.hlsCache[idx] = r.body
+                        if (sess.hlsCache.size > 24) {
+                            val cur = sess.lastHlsSegIdx
+                            sess.hlsCache.keys.filter { k -> k < cur - 2 || k > cur + 16 }.forEach { k -> sess.hlsCache.remove(k) }
+                        }
                     }
                 } catch (_: Throwable) {
                 } finally {
                     sess.hlsInFlight.remove(idx)
+                    if (!sess.closed.get()) {
+                        prefetchHlsSegments(sess, sess.lastHlsSegIdx + 1, 8)
+                    }
                 }
             }
         }
@@ -2410,7 +2447,7 @@ object MeshManager {
     private fun probeBandwidthBlocking(targetDeviceId: String, route: PeerRoute): MeshBandwidthProbe {
         if (route.transport == "cloud" || route.transport == "p2p") {
             val parallelCount = if (route.transport == "cloud") 3 else 2
-            val sliceSize = if (route.transport == "cloud") 192 * 1024 else 256 * 1024
+            val sliceSize = 256 * 1024
             val warmupSize = if (route.transport == "cloud") 64 * 1024 else 128 * 1024
             runCatching { requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$warmupSize", timeoutMs = 6000) }
 
@@ -2420,7 +2457,7 @@ object MeshManager {
             for (i in 0 until parallelCount) {
                 scope.launch(Dispatchers.IO) {
                     try {
-                        val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sliceSize", timeoutMs = 10_000)
+                        val r = requestPeerBlocking(targetDeviceId, "GET", "/mesh/probe?bytes=$sliceSize", timeoutMs = 12_000)
                         if (r.status == 200 && r.body.isNotEmpty()) {
                             totalBytes.addAndGet(r.body.size.toLong())
                         }
@@ -2430,14 +2467,14 @@ object MeshManager {
                     }
                 }
             }
-            latch.await(12, TimeUnit.SECONDS)
+            latch.await(14, TimeUnit.SECONDS)
             val elapsedMs = max(1L, (System.nanoTime() - t0) / 1_000_000L)
-            val bytesPerSec = if (totalBytes.get() > 0L) (totalBytes.get().toDouble() / elapsedMs.toDouble()) * 1000.0 else 500_000.0
+            val bytesPerSec = if (totalBytes.get() > 0L) (totalBytes.get().toDouble() / elapsedMs.toDouble()) * 1000.0 else 350_000.0
             return MeshBandwidthProbe(
                 transport = route.transport,
                 rttMs = route.rttMs,
                 bitsPerSec = (bytesPerSec * 8.0).toLong(),
-                jitterRatio = 0.08,
+                jitterRatio = 0.12,
                 hostSupportsTranscode = route.hostSupportsTranscode
             )
         }

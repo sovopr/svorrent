@@ -195,7 +195,13 @@ ln -s /Applications "$DMG_STAGING/Applications"
 echo "==> 9. Generating lightweight compressed DMG installer (Torrent Engine profile)..."
 hdiutil create -volname "Svorrent" -srcfolder "$DMG_STAGING" -ov -fs HFS+ -format UDBZ "$DMG_OUTPUT"
 
+LSREGISTER='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
+if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -u "$DMG_STAGING/Svorrent.app" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
 rm -rf "$DMG_STAGING"
+touch "$BUILD_DIR/.metadata_never_index" 2>/dev/null || true
 
 echo "==> Svorrent DMG created successfully:"
 ls -lh "$DMG_OUTPUT"

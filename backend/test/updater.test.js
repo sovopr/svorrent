@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
-import { parseSemver, isNewerVersion, AutoUpdater, resolveTarBinary } from '../lib/updater.js';
+import {
+  parseSemver,
+  isNewerVersion,
+  AutoUpdater,
+  resolveTarBinary,
+  parseLaunchServicesSvorrentPaths,
+  resolveRunningMacAppPath,
+  shouldUnregisterDuplicateMacApp,
+  cleanupMacDuplicateRegistrations,
+} from '../lib/updater.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -512,4 +521,218 @@ test('AutoUpdater copies backend/awdl directory and pre-compiled svorrent-awdl b
   assert.equal(dirLoops.length, 2, 'Expected both current and bundle copy loops to include backend/awdl');
   assert.ok(updaterSrc.includes('svorrent-awdl.swift'), 'Expected macOS staging to compile svorrent-awdl.swift');
   assert.ok(updaterSrc.includes("'svorrent-awdl'"), 'Expected apply step to copy svorrent-awdl binary');
+});
+
+test('parseLaunchServicesSvorrentPaths, resolveRunningMacAppPath, and shouldUnregisterDuplicateMacApp detect ghost and update duplicates', () => {
+  const dump = [
+    '--------------------------------------------------------------------------------',
+    'bundle id:                  com.apple.local-library (0x1548)',
+    'path:                       /Library (0x2d84)',
+    'identifier:                 com.apple.local-library',
+    'library items:              LaunchDaemons/com.svorrent.tetherd.plist',
+    '--------------------------------------------------------------------------------',
+    'bundle id:                  Svorrent (0x1598)',
+    'path:                       /Applications/Svorrent.app (0x2dfc)',
+    'identifier:                 com.sovopr.svorrent',
+    '--------------------------------------------------------------------------------',
+    'bundle id:                  Svorrent (0x1599)',
+    'path:                       /Applications/.Svorrent-update.abc123/Svorrent-old.app (0x103)',
+    'identifier:                 com.sovopr.svorrent',
+    '--------------------------------------------------------------------------------',
+    'bundle id:                  Svorrent (0x159a)',
+    'path:                       /Applications/Svorrent copy.app (0x10a)',
+    'identifier:                 com.sovopr.svorrent',
+    '--------------------------------------------------------------------------------',
+    'bundle id:                  com.svorrent.ios (0x104)',
+    'path:                       /Users/dev/svorrent/dist-ios/DerivedData/Build/Products/Debug-iphoneos/Svorrent.app (0x105)',
+    '--------------------------------------------------------------------------------',
+    'bundle id:                  com.apple.Safari (0x106)',
+    'path:                       /Applications/Safari.app (0x107)',
+    '--------------------------------------------------------------------------------',
+    'bundle id:                  com.sovopr.svorrent (0x108)',
+    'path:                       /private/tmp/svorrent-update-mount.xyz/Svorrent.app (0x109)',
+  ].join('\n');
+
+  const paths = parseLaunchServicesSvorrentPaths(dump);
+  assert.deepEqual(paths, [
+    '/Applications/Svorrent.app',
+    '/Applications/.Svorrent-update.abc123/Svorrent-old.app',
+    '/Applications/Svorrent copy.app',
+    '/Users/dev/svorrent/dist-ios/DerivedData/Build/Products/Debug-iphoneos/Svorrent.app',
+    '/private/tmp/svorrent-update-mount.xyz/Svorrent.app',
+  ]);
+
+  assert.equal(
+    resolveRunningMacAppPath('/Applications/Svorrent.app/Contents/Resources/app/backend'),
+    '/Applications/Svorrent.app'
+  );
+  assert.equal(resolveRunningMacAppPath('/Users/dev/svorrent/backend'), null);
+
+  const existsAll = () => true;
+  assert.equal(shouldUnregisterDuplicateMacApp('/Applications/Svorrent.app', { existsSyncFn: existsAll }), false);
+  assert.equal(shouldUnregisterDuplicateMacApp('/Applications/.Svorrent-update.abc123/Svorrent-old.app', { existsSyncFn: existsAll }), true);
+  assert.equal(shouldUnregisterDuplicateMacApp('/Applications/Svorrent copy.app', { existsSyncFn: existsAll }), true);
+  assert.equal(
+    shouldUnregisterDuplicateMacApp('/Applications/Svorrent 2.app', {
+      runningAppPath: '/Applications/Svorrent 2.app',
+      existsSyncFn: existsAll,
+    }),
+    false
+  );
+  assert.equal(shouldUnregisterDuplicateMacApp('/Users/dev/svorrent/dist-ios/DerivedData/Build/Products/Debug-iphoneos/Svorrent.app', { existsSyncFn: existsAll }), true);
+  assert.equal(shouldUnregisterDuplicateMacApp('/private/tmp/svorrent-update-mount.xyz/Svorrent.app', { existsSyncFn: existsAll }), true);
+  assert.equal(shouldUnregisterDuplicateMacApp('/Volumes/Svorrent/Svorrent.app', { existsSyncFn: existsAll }), true);
+  assert.equal(shouldUnregisterDuplicateMacApp('/Users/alice/Deleted/Svorrent.app', { existsSyncFn: () => false }), true);
+  assert.equal(shouldUnregisterDuplicateMacApp('/Users/alice/CustomApps/Svorrent.app', { existsSyncFn: existsAll }), false);
+});
+
+test('cleanupMacDuplicateRegistrations removes old update orphans, Finder Keep-Both duplicates, user-dir dead builds, stale DMGs, and ghost entries while protecting running/staged builds', async () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'svorrent-ls-clean-'));
+  const fakeApps = path.join(baseDir, 'Applications');
+  const fakeUserApps = path.join(baseDir, 'UserApplications');
+  const fakeTmp = path.join(baseDir, 'tmp');
+  const fakeCache = path.join(baseDir, 'updates');
+  const canonicalApp = path.join(fakeApps, 'Svorrent.app');
+  const dupApp2 = path.join(fakeApps, 'Svorrent 2.app');
+  const dupAppCopy = path.join(fakeApps, 'Svorrent copy.app');
+  const runningProtectedDup = path.join(fakeApps, 'Svorrent 4.app');
+  const secondaryUserApp = path.join(fakeUserApps, 'Svorrent.app');
+  const unrelatedDup = path.join(fakeApps, 'Svorrent 3.app');
+  const oldOrphan = path.join(fakeApps, '.Svorrent-update.old123');
+  const freshUpdate = path.join(fakeApps, '.Svorrent-update.fresh456');
+  const oldMount = path.join(fakeTmp, 'svorrent-update-mount.old789');
+  const oldDmg = path.join(fakeCache, 'Svorrent.dmg');
+  const activeStagedDmg = path.join(fakeCache, 'Svorrent-next.dmg');
+  const fakeLsreg = path.join(baseDir, 'lsregister');
+
+  for (const appDir of [canonicalApp, dupApp2, dupAppCopy, runningProtectedDup, secondaryUserApp]) {
+    fs.mkdirSync(path.join(appDir, 'Contents'), { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'Contents', 'Info.plist'), '<string>com.sovopr.svorrent</string>');
+  }
+  fs.mkdirSync(path.join(unrelatedDup, 'Contents'), { recursive: true });
+  fs.writeFileSync(path.join(unrelatedDup, 'Contents', 'Info.plist'), '<string>com.other.app</string>');
+  fs.mkdirSync(path.join(oldOrphan, 'Svorrent-old.app'), { recursive: true });
+  fs.mkdirSync(freshUpdate, { recursive: true });
+  fs.mkdirSync(oldMount, { recursive: true });
+  fs.mkdirSync(fakeCache, { recursive: true });
+  fs.writeFileSync(oldDmg, 'dmg');
+  fs.writeFileSync(activeStagedDmg, 'dmg-active');
+  fs.writeFileSync(fakeLsreg, '#!/bin/sh\n');
+  const oldDate = new Date(Date.now() - 30 * 60 * 1000);
+  fs.utimesSync(oldOrphan, oldDate, oldDate);
+  fs.utimesSync(oldMount, oldDate, oldDate);
+  fs.utimesSync(oldDmg, oldDate, oldDate);
+  fs.utimesSync(activeStagedDmg, oldDate, oldDate);
+
+  const calls = [];
+  const fakeExec = async (bin, args) => {
+    calls.push([bin, ...args]);
+    if (args[0] === '-dump') {
+      return {
+        stdout: [
+          '--------------------------------------------------------------------------------',
+          'bundle id:                  Svorrent (0x1)',
+          `path:                       ${canonicalApp} (0x2)`,
+          'identifier:                 com.sovopr.svorrent',
+          '--------------------------------------------------------------------------------',
+          'bundle id:                  Svorrent (0x3)',
+          'path:                       /private/tmp/svorrent-update-mount.gone/Svorrent.app (0x4)',
+          'identifier:                 com.sovopr.svorrent',
+          '--------------------------------------------------------------------------------',
+          'bundle id:                  Svorrent (0x5)',
+          `path:                       ${runningProtectedDup} (0x6)`,
+          'identifier:                 com.sovopr.svorrent',
+        ].join('\n'),
+      };
+    }
+    return { stdout: '' };
+  };
+
+  try {
+    const res = await cleanupMacDuplicateRegistrations({
+      canonicalAppPath: canonicalApp,
+      runningAppPath: runningProtectedDup,
+      applicationsDirs: [fakeApps, fakeUserApps],
+      tmpDirs: [fakeTmp],
+      cacheDir: fakeCache,
+      preserveDmgPath: activeStagedDmg,
+      lsregisterBin: fakeLsreg,
+      execFileAsyncFn: fakeExec,
+    });
+    assert.deepEqual(res.removedOrphans, [oldOrphan, oldMount]);
+    assert.deepEqual(res.removedDuplicates.sort(), [dupApp2, dupAppCopy, secondaryUserApp].sort());
+    assert.deepEqual(res.removedCachedDmgs, [oldDmg]);
+    assert.deepEqual(res.unregistered, ['/private/tmp/svorrent-update-mount.gone/Svorrent.app']);
+    assert.equal(fs.existsSync(oldOrphan), false);
+    assert.equal(fs.existsSync(oldMount), false);
+    assert.equal(fs.existsSync(dupApp2), false);
+    assert.equal(fs.existsSync(dupAppCopy), false);
+    assert.equal(fs.existsSync(secondaryUserApp), false);
+    assert.equal(fs.existsSync(oldDmg), false);
+    // Protected running bundle, actively staged DMG, unrelated bundle, and fresh update dir must stay untouched
+    assert.equal(fs.existsSync(runningProtectedDup), true);
+    assert.equal(fs.existsSync(activeStagedDmg), true);
+    assert.equal(fs.existsSync(unrelatedDup), true);
+    assert.equal(fs.existsSync(freshUpdate), true);
+    assert.ok(calls.some((a) => a[0] === 'hdiutil' && a[1] === 'detach' && a[4] === oldMount));
+    assert.ok(calls.some((a) => a[1] === '-u' && a[2] === fs.realpathSync(canonicalApp).replace(/Svorrent\.app$/, 'Svorrent 2.app')));
+    assert.ok(calls.some((a) => a[1] === '-u' && a[2] === '/private/tmp/svorrent-update-mount.gone/Svorrent.app'));
+    assert.ok(calls.some((a) => a[1] === '-f' && a[2] === canonicalApp));
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('cleanupMacDuplicateRegistrations streams lsregister -dump without buffer limits when using default binary execution', async () => {
+  if (process.platform === 'win32') return;
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'svorrent-ls-stream-'));
+  const fakeApps = path.join(baseDir, 'Applications');
+  const canonicalApp = path.join(fakeApps, 'Svorrent.app');
+  const fakeLsreg = path.join(baseDir, 'lsregister');
+  const logFile = path.join(baseDir, 'calls.log');
+  fs.mkdirSync(path.join(canonicalApp, 'Contents'), { recursive: true });
+  fs.writeFileSync(path.join(canonicalApp, 'Contents', 'Info.plist'), '<string>com.sovopr.svorrent</string>');
+  fs.writeFileSync(
+    fakeLsreg,
+    [
+      '#!/bin/sh',
+      `echo "$*" >> "${logFile}"`,
+      'if [ "$1" = "-dump" ]; then',
+      '  printf -- "--------------------------------------------------------------------------------\\n"',
+      '  printf -- "bundle id:                  Svorrent (0x1)\\n"',
+      `  printf -- "path:                       ${canonicalApp} (0x2)\\n"`,
+      '  printf -- "identifier:                 com.sovopr.svorrent\\n"',
+      '  printf -- "--------------------------------------------------------------------------------\\n"',
+      '  printf -- "bundle id:                  Svorrent (0x3)\\n"',
+      '  printf -- "path:                       /private/tmp/svorrent-update-mount.stream/Svorrent.app (0x4)\\n"',
+      '  printf -- "identifier:                 com.sovopr.svorrent\\n"',
+      'fi',
+    ].join('\n'),
+    { mode: 0o755 }
+  );
+
+  try {
+    const res = await cleanupMacDuplicateRegistrations({
+      canonicalAppPath: canonicalApp,
+      applicationsDirs: [fakeApps],
+      tmpDirs: [],
+      lsregisterBin: fakeLsreg,
+    });
+    assert.deepEqual(res.unregistered, ['/private/tmp/svorrent-update-mount.stream/Svorrent.app']);
+    const logged = fs.readFileSync(logFile, 'utf8');
+    assert.ok(logged.includes('-u /private/tmp/svorrent-update-mount.stream/Svorrent.app'));
+    assert.ok(logged.includes(`-f ${canonicalApp}`));
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('apply-macos-update.sh avoids .app staging duplicates and unregisters mounted DMG cleanly', () => {
+  const scriptPath = new URL('../scripts/apply-macos-update.sh', import.meta.url);
+  const src = fs.readFileSync(scriptPath, 'utf8');
+  assert.ok(src.includes('Svorrent-new.staging'), 'Expected non-.app staging path');
+  assert.ok(src.includes('Svorrent-old.backup'), 'Expected non-.app backup path');
+  assert.ok(src.includes('lsregister'), 'Expected LaunchServices unregister/re-register handling');
+  assert.ok(src.includes('hdiutil detach -force'), 'Expected force-detach fallback for mounted update DMG');
+  assert.equal(src.includes('open -n'), false, 'Must not force-launch duplicate app instances with open -n');
 });

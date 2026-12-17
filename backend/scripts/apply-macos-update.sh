@@ -12,11 +12,26 @@ if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || [[ ! "$VERSION" =~ ^[0-9]+\.[0-
     exit 1
 fi
 
+LSREGISTER='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
 MOUNT="$(mktemp -d "${TMPDIR:-/tmp}/svorrent-update-mount.XXXXXX")"
 STAGE="$(mktemp -d /Applications/.Svorrent-update.XXXXXX)"
-BACKUP="${STAGE}/Svorrent-old.app"
+# Resolve physical paths (/private/var, /private/tmp) so lsregister -u matches exact DB entries
+MOUNT="$(cd "$MOUNT" && pwd -P)"
+STAGE="$(cd "$STAGE" && pwd -P)"
+# Keep staging and backup directories WITHOUT a .app extension so macOS LaunchServices
+# and Spotlight never register temporary copies as duplicate Svorrent apps.
+STAGED_BUNDLE="${STAGE}/Svorrent-new.staging"
+BACKUP="${STAGE}/Svorrent-old.backup"
+touch "$STAGE/.metadata_never_index" 2>/dev/null || true
 MOUNTED=0
 SWAPPED=0
+
+unregister_app_path() {
+    local app_path="${1:-}"
+    if [ -n "$app_path" ] && [ -x "$LSREGISTER" ]; then
+        "$LSREGISTER" -u "$app_path" >/dev/null 2>&1 || true
+    fi
+}
 
 cleanup() {
     result=$?
@@ -32,9 +47,20 @@ cleanup() {
             fi
         fi
     fi
-    if [ "$MOUNTED" -eq 1 ]; then hdiutil detach -quiet "$MOUNT" || true; fi
+    if [ "$MOUNTED" -eq 1 ]; then
+        unregister_app_path "$MOUNT/Svorrent.app"
+        hdiutil detach -quiet "$MOUNT" || hdiutil detach -force -quiet "$MOUNT" || true
+    fi
+    unregister_app_path "$STAGE/Svorrent.app"
+    unregister_app_path "$STAGE/Svorrent-old.app"
     rm -rf "$MOUNT" "$STAGE"
-    if [ "$result" -ne 0 ]; then
+    if [ "$result" -eq 0 ]; then
+        # Clean up downloaded DMG and ensure LaunchServices points cleanly to the single installed app
+        rm -f "$DMG" 2>/dev/null || true
+        if [ -x "$LSREGISTER" ]; then
+            "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 || true
+        fi
+    else
         sleep 1
         open "$TARGET" || true
     fi
@@ -48,25 +74,35 @@ if [ "sha256:${actual}" != "$DIGEST" ]; then
     exit 1
 fi
 hdiutil verify "$DMG" >/dev/null
-hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MOUNT" "$DMG"
+hdiutil attach -quiet -nobrowse -noautoopen -readonly -mountpoint "$MOUNT" "$DMG"
 MOUNTED=1
 SOURCE="$MOUNT/Svorrent.app"
 test -d "$SOURCE"
 test -f "$SOURCE/Contents/Resources/app/backend/package.json"
 codesign --verify --deep --strict "$SOURCE"
-ditto "$SOURCE" "$STAGE/Svorrent.app"
-xattr -cr "$STAGE/Svorrent.app" 2>/dev/null || true
-codesign --verify --deep --strict "$STAGE/Svorrent.app"
+ditto "$SOURCE" "$STAGED_BUNDLE"
+xattr -cr "$STAGED_BUNDLE" 2>/dev/null || true
+codesign --verify --deep --strict "$STAGED_BUNDLE"
+
+# Detach the mounted DMG immediately after staging so Spotlight/LaunchServices do not linger on it
+unregister_app_path "$SOURCE"
+hdiutil detach -quiet "$MOUNT" || hdiutil detach -force -quiet "$MOUNT" || true
+MOUNTED=0
 
 # The launcher owns the old backend. Wait for both to exit before replacement.
 osascript -e 'tell application id "com.sovopr.svorrent" to quit' >/dev/null 2>&1 || true
 for _ in $(seq 1 40); do
     if ! lsof -nP -iTCP:3001 -sTCP:LISTEN >/dev/null 2>&1 &&
-       ! pgrep -f "$TARGET/Contents/MacOS/Svorrent" >/dev/null 2>&1; then
+       ! pgrep -x Svorrent >/dev/null 2>&1; then
         break
     fi
     sleep 0.5
 done
+if pgrep -x Svorrent >/dev/null 2>&1; then
+    pkill -TERM -x Svorrent >/dev/null 2>&1 || true
+    sleep 1
+    pkill -KILL -x Svorrent >/dev/null 2>&1 || true
+fi
 if lsof -nP -iTCP:3001 -sTCP:LISTEN >/dev/null 2>&1; then
     echo 'Backend process still listening on port 3001; attempting force termination...' >&2
     lsof -ti :3001 | xargs kill -9 2>/dev/null || true
@@ -79,9 +115,12 @@ fi
 
 mv "$TARGET" "$BACKUP"
 SWAPPED=1
-mv "$STAGE/Svorrent.app" "$TARGET"
+mv "$STAGED_BUNDLE" "$TARGET"
+if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 || true
+fi
 sleep 1
-open "$TARGET" || open -n "$TARGET"
+open "$TARGET"
 for _ in $(seq 1 40); do
     if curl -fsS --max-time 2 http://localhost:3001/api/updater/status 2>/dev/null |
        grep -Fq "\"currentVersion\":\"${VERSION}\""; then

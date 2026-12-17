@@ -14,6 +14,317 @@ import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 
+export const MAC_LSREGISTER_BIN =
+  '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+
+const STALE_MAC_APP_PATH_RE = new RegExp(
+  [
+    '/\\.Svorrent-update\\.',
+    '/svorrent-update-mount\\.',
+    '/Volumes/Svorrent',
+    '/AppTranslocation/',
+    '/\\.Trash/',
+    '/Library/Caches/Svorrent/',
+    '/DerivedData/',
+    '/SimDerivedData/',
+    '/SimTestDerivedData/',
+    '/dist-app/',
+    '/dist-ios/',
+  ].join('|'),
+  'i'
+);
+
+const DUPLICATE_MAC_APP_NAME_RE = /^svorrent(?:\s+\d+|\s*\(\d+\)|\s+copy(?:\s+\d+)?|-old)\.app$/i;
+const ANY_SVORRENT_MAC_APP_NAME_RE = /^svorrent(?:\s+\d+|\s*\(\d+\)|\s+copy(?:\s+\d+)?|-old)?\.app$/i;
+
+function extractSvorrentPathsFromLaunchServicesBlock(block, foundSet) {
+  if (!block) return;
+  const isSvorrentBundle =
+    /(?:^|\n)\s*(?:identifier|bundle id|codeInfoID):\s*com\.sovopr\.svorrent\b/i.test(block) ||
+    /CFBundleIdentifier\s*=\s*"?com\.sovopr\.svorrent"?/i.test(block);
+  const lines = block.split('\n');
+  for (const line of lines) {
+    const m = line.match(/^\s*path:\s+(.+?)(?:\s+\(0x[0-9a-f]+\))?\s*$/i);
+    if (!m) continue;
+    const candidate = m[1].trim();
+    if (!candidate.startsWith('/')) continue;
+    const base = path.posix.basename(candidate);
+    if ((isSvorrentBundle && base.toLowerCase().endsWith('.app')) || ANY_SVORRENT_MAC_APP_NAME_RE.test(base)) {
+      foundSet.add(candidate);
+    }
+  }
+}
+
+export function parseLaunchServicesSvorrentPaths(dumpText) {
+  if (typeof dumpText !== 'string' || !dumpText) return [];
+  const found = new Set();
+  const blocks = dumpText.split(/\r?\n-{10,}\r?\n/);
+  for (const block of blocks) {
+    extractSvorrentPathsFromLaunchServicesBlock(block, found);
+  }
+  return Array.from(found);
+}
+
+function streamLaunchServicesSvorrentPaths(lsregisterBin, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    const found = new Set();
+    let buffer = '';
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (buffer) {
+        extractSvorrentPathsFromLaunchServicesBlock(buffer, found);
+        buffer = '';
+      }
+      resolve(Array.from(found));
+    };
+
+    let child;
+    try {
+      child = spawn(lsregisterBin, ['-dump'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      resolve([]);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+      finish();
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk;
+      const parts = buffer.split(/\r?\n-{10,}\r?\n/);
+      buffer = parts.pop() || '';
+      for (const block of parts) {
+        extractSvorrentPathsFromLaunchServicesBlock(block, found);
+      }
+    });
+    child.on('error', finish);
+    child.on('close', finish);
+  });
+}
+
+export function resolveRunningMacAppPath(backendDir = resolveBackendDir()) {
+  if (typeof backendDir !== 'string' || !backendDir) return null;
+  const normalized = backendDir.replace(/\\/g, '/');
+  const match = normalized.match(/^(.*?\.app)(?:\/|$)/i);
+  return match ? match[1] : null;
+}
+
+export function shouldUnregisterDuplicateMacApp(
+  candidatePath,
+  { canonicalAppPath = '/Applications/Svorrent.app', runningAppPath = null, existsSyncFn = fs.existsSync } = {}
+) {
+  if (typeof candidatePath !== 'string' || !candidatePath.startsWith('/')) return false;
+  const normalizedCandidate = path.posix.normalize(candidatePath).replace(/\/+$/, '');
+  const normalizedCanonical = path.posix.normalize(canonicalAppPath).replace(/\/+$/, '');
+  if (normalizedCandidate === normalizedCanonical) return false;
+  if (runningAppPath) {
+    const normalizedRunning = path.posix.normalize(runningAppPath).replace(/\/+$/, '');
+    if (normalizedCandidate === normalizedRunning) return false;
+  }
+  if (!existsSyncFn(normalizedCandidate)) return true;
+  if (DUPLICATE_MAC_APP_NAME_RE.test(path.posix.basename(normalizedCandidate))) return true;
+  return STALE_MAC_APP_PATH_RE.test(normalizedCandidate);
+}
+
+function isSvorrentAppBundle(bundlePath, fsModule = fs) {
+  try {
+    const plistPath = path.join(bundlePath, 'Contents', 'Info.plist');
+    if (!fsModule.existsSync(plistPath)) return false;
+    const raw = fsModule.readFileSync(plistPath, 'utf8');
+    return raw.includes('com.sovopr.svorrent');
+  } catch {
+    return false;
+  }
+}
+
+function safeRealpath(targetPath, fsModule = fs) {
+  try {
+    return typeof fsModule.realpathSync === 'function'
+      ? fsModule.realpathSync(targetPath)
+      : path.resolve(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+export async function cleanupMacDuplicateRegistrations({
+  canonicalAppPath = '/Applications/Svorrent.app',
+  runningAppPath = null,
+  applicationsDir = null,
+  applicationsDirs = null,
+  tmpDirs = Array.from(new Set([os.tmpdir(), '/tmp', '/private/tmp'])),
+  cacheDir = null,
+  preserveDmgPath = null,
+  lsregisterBin = MAC_LSREGISTER_BIN,
+  execFileAsyncFn = null,
+  fsModule = fs,
+  nowMs = Date.now(),
+  minOrphanAgeMs = 10 * 60 * 1000,
+} = {}) {
+  const result = { unregistered: [], removedOrphans: [], removedDuplicates: [], removedCachedDmgs: [] };
+  if (!fsModule.existsSync(lsregisterBin)) return result;
+
+  const runExecFile = execFileAsyncFn || execFileAsync;
+  const hasCanonical = fsModule.existsSync(canonicalAppPath) && isSvorrentAppBundle(canonicalAppPath, fsModule);
+  const protectedPaths = new Set();
+  for (const p of [canonicalAppPath, runningAppPath].filter(Boolean)) {
+    protectedPaths.add(path.resolve(p));
+    protectedPaths.add(safeRealpath(p, fsModule));
+  }
+  const isProtected = (targetPath) =>
+    protectedPaths.has(path.resolve(targetPath)) || protectedPaths.has(safeRealpath(targetPath, fsModule));
+
+  const appDirsToScan = Array.isArray(applicationsDirs)
+    ? applicationsDirs
+    : applicationsDir
+      ? [applicationsDir]
+      : Array.from(new Set(['/Applications', path.join(os.homedir(), 'Applications')]));
+  const canonicalParentDir = safeRealpath(path.dirname(canonicalAppPath), fsModule);
+  const seenAppDirs = new Set();
+
+  // 1. Clean up orphaned .Svorrent-update.* folders and duplicate Svorrent builds
+  //    (e.g., Svorrent 2.app, Svorrent (1).app, Svorrent copy.app, Svorrent-old.app,
+  //     or secondary ~/Applications/Svorrent.app when /Applications/Svorrent.app is active)
+  for (const appDir of appDirsToScan) {
+    const resolvedAppDir = safeRealpath(appDir, fsModule);
+    if (seenAppDirs.has(resolvedAppDir)) continue;
+    seenAppDirs.add(resolvedAppDir);
+    const isSecondaryAppDir = resolvedAppDir !== canonicalParentDir;
+    try {
+      const entries = fsModule.readdirSync(appDir);
+      for (const name of entries) {
+        const fullPath = path.join(appDir, name);
+        if (name.startsWith('.Svorrent-update.')) {
+          try {
+            const stat = fsModule.statSync(fullPath);
+            if (!stat.isDirectory() || (nowMs - stat.mtimeMs) < minOrphanAgeMs) continue;
+            for (const sub of ['Svorrent.app', 'Svorrent-old.app']) {
+              const subPath = safeRealpath(path.join(fullPath, sub), fsModule);
+              try {
+                await runExecFile(lsregisterBin, ['-u', subPath], { timeout: 5000 });
+              } catch {}
+            }
+            fsModule.rmSync(fullPath, { recursive: true, force: true });
+            result.removedOrphans.push(fullPath);
+          } catch {}
+        } else if (
+          hasCanonical &&
+          !isProtected(fullPath) &&
+          (DUPLICATE_MAC_APP_NAME_RE.test(name) || (isSecondaryAppDir && /^svorrent\.app$/i.test(name))) &&
+          isSvorrentAppBundle(fullPath, fsModule)
+        ) {
+          const realDupPath = safeRealpath(fullPath, fsModule);
+          try {
+            await runExecFile(lsregisterBin, ['-u', realDupPath], { timeout: 5000 });
+          } catch {}
+          try {
+            fsModule.rmSync(fullPath, { recursive: true, force: true });
+            result.removedDuplicates.push(fullPath);
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Detach and remove orphaned temporary DMG update mounts (svorrent-update-mount.*)
+  const seenTmpDirs = new Set();
+  for (const tmpRoot of tmpDirs) {
+    const resolvedTmpRoot = safeRealpath(tmpRoot, fsModule);
+    if (seenTmpDirs.has(resolvedTmpRoot)) continue;
+    seenTmpDirs.add(resolvedTmpRoot);
+    try {
+      const entries = fsModule.readdirSync(tmpRoot);
+      for (const name of entries) {
+        if (!name.startsWith('svorrent-update-mount.')) continue;
+        const mountPath = path.join(tmpRoot, name);
+        try {
+          const stat = fsModule.statSync(mountPath);
+          if (!stat.isDirectory() || (nowMs - stat.mtimeMs) < minOrphanAgeMs) continue;
+          const realMountApp = safeRealpath(path.join(mountPath, 'Svorrent.app'), fsModule);
+          try {
+            await runExecFile(lsregisterBin, ['-u', realMountApp], { timeout: 5000 });
+          } catch {}
+          try {
+            await runExecFile('hdiutil', ['detach', '-force', '-quiet', mountPath], { timeout: 8000 });
+          } catch {}
+          fsModule.rmSync(mountPath, { recursive: true, force: true });
+          result.removedOrphans.push(mountPath);
+        } catch {}
+      }
+    } catch {}
+  }
+
+  // 3. Remove stale cached Svorrent*.dmg installers once an update is no longer in progress
+  const resolvedPreserveDmg = preserveDmgPath ? path.resolve(preserveDmgPath) : null;
+  if (cacheDir && fsModule.existsSync(cacheDir)) {
+    try {
+      for (const name of fsModule.readdirSync(cacheDir)) {
+        if (!/^Svorrent.*\.dmg(?:\.download)?$/i.test(name)) continue;
+        const dmgPath = path.join(cacheDir, name);
+        if (resolvedPreserveDmg && path.resolve(dmgPath) === resolvedPreserveDmg) continue;
+        try {
+          const stat = fsModule.statSync(dmgPath);
+          if (stat.isFile() && (nowMs - stat.mtimeMs) >= minOrphanAgeMs) {
+            fsModule.unlinkSync(dmgPath);
+            result.removedCachedDmgs.push(dmgPath);
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  // 4. Unregister ghost or temporary Svorrent.app entries from LaunchServices
+  try {
+    let candidates = [];
+    if (execFileAsyncFn) {
+      const { stdout } = await execFileAsyncFn(lsregisterBin, ['-dump'], {
+        timeout: 30000,
+        maxBuffer: 128 * 1024 * 1024,
+      });
+      candidates = parseLaunchServicesSvorrentPaths(stdout || '');
+    } else {
+      candidates = await streamLaunchServicesSvorrentPaths(lsregisterBin, 30000);
+    }
+    for (const candidate of candidates) {
+      if (
+        !isProtected(candidate) &&
+        shouldUnregisterDuplicateMacApp(candidate, {
+          canonicalAppPath,
+          runningAppPath,
+          existsSyncFn: (p) => fsModule.existsSync(p),
+        })
+      ) {
+        try {
+          await runExecFile(lsregisterBin, ['-u', candidate], { timeout: 5000 });
+          result.unregistered.push(candidate);
+        } catch {}
+      }
+    }
+  } catch {}
+
+  // 5. Re-register canonical Svorrent.app if we pruned anything
+  const prunedAny =
+    result.unregistered.length > 0 ||
+    result.removedOrphans.length > 0 ||
+    result.removedDuplicates.length > 0;
+  if (prunedAny && hasCanonical) {
+    try {
+      await runExecFile(lsregisterBin, ['-f', canonicalAppPath], { timeout: 5000 });
+    } catch {}
+  }
+
+  return result;
+}
+
 function removePathIfExists(targetPath) {
   try {
     const stat = fs.lstatSync(targetPath);
@@ -215,6 +526,31 @@ export class AutoUpdater {
 
   start() {
     this.ensureCacheDir();
+    if (this.platform === 'darwin') {
+      const runningAppPath = resolveRunningMacAppPath();
+      const canonicalAppPath = fs.existsSync('/Applications/Svorrent.app')
+        ? '/Applications/Svorrent.app'
+        : runningAppPath || '/Applications/Svorrent.app';
+      cleanupMacDuplicateRegistrations({
+        canonicalAppPath,
+        runningAppPath,
+        cacheDir: this.cacheDir,
+        preserveDmgPath: this.state.assetPath,
+      })
+        .then((res) => {
+          const total =
+            res.removedOrphans.length +
+            res.removedDuplicates.length +
+            res.removedCachedDmgs.length +
+            res.unregistered.length;
+          if (total > 0) {
+            console.log(
+              `[Updater] Cleaned macOS duplicate/dead builds (${res.removedDuplicates.length} duplicate apps, ${res.removedOrphans.length} stale staging/mounts, ${res.removedCachedDmgs.length} cached DMGs, ${res.unregistered.length} ghost LaunchServices entries)`
+            );
+          }
+        })
+        .catch(() => {});
+    }
     // Run an initial check 5 seconds after startup
     setTimeout(() => {
       this.checkForUpdates().catch(() => {});
@@ -1068,12 +1404,32 @@ export class AutoUpdater {
       } catch (err) {
         console.warn('[Updater] Ad-hoc re-sign warning:', err.message);
       }
+      if (fs.existsSync(MAC_LSREGISTER_BIN)) {
+        try {
+          await execFileAsync(MAC_LSREGISTER_BIN, ['-f', appPath], { timeout: 5000 });
+        } catch {}
+      }
+      cleanupMacDuplicateRegistrations({
+        canonicalAppPath: appPath,
+        runningAppPath: appPath,
+        cacheDir: this.cacheDir,
+        preserveDmgPath: this.state.assetPath,
+      }).catch(() => {});
 
       const logDir = path.join(os.homedir(), 'Library', 'Logs', 'Svorrent');
       fs.mkdirSync(logDir, { recursive: true });
       const logFd = fs.openSync(path.join(logDir, 'update.log'), 'a');
-      const relaunchCmd = `sleep 0.6; osascript -e 'tell application id "com.sovopr.svorrent" to quit' >/dev/null 2>&1 || true; for i in 1 2 3 4 5 6; do pgrep -x Svorrent >/dev/null 2>&1 || break; sleep 0.25; done; lsof -ti :3001 | xargs kill -9 2>/dev/null || true; sleep 0.3; open -g "${appPath}" || open "${appPath}"`;
-      const helper = spawn('/bin/bash', ['-c', relaunchCmd], {
+      const relaunchScript = [
+        'APP_PATH="$1"',
+        'sleep 0.6',
+        'osascript -e \'tell application id "com.sovopr.svorrent" to quit\' >/dev/null 2>&1 || true',
+        'for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -x Svorrent >/dev/null 2>&1 || break; sleep 0.25; done',
+        'if pgrep -x Svorrent >/dev/null 2>&1; then pkill -TERM -x Svorrent >/dev/null 2>&1 || true; sleep 0.5; pkill -KILL -x Svorrent >/dev/null 2>&1 || true; fi',
+        'lsof -ti :3001 | xargs kill -9 2>/dev/null || true',
+        'sleep 0.3',
+        'open -g "$APP_PATH" || open "$APP_PATH"',
+      ].join('; ');
+      const helper = spawn('/bin/bash', ['-c', relaunchScript, '_', appPath], {
         detached: true,
         stdio: ['ignore', logFd, logFd],
       });

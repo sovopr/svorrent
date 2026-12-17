@@ -537,6 +537,14 @@ export function assessFolderItemPlayability(item) {
   };
 }
 
+function findWindowsVlcBinary() {
+  const candidates = [
+    'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe',
+    'C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe',
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
 /**
  * Launch VLC or the host operating system's default media player.
  */
@@ -565,7 +573,17 @@ export function launchMediaPlayer(filePath, cb) {
   }
 
   if (process.platform === 'win32') {
-    const child = spawn('cmd', ['/c', 'start', '""', filePath]);
+    const vlcExe = findWindowsVlcBinary();
+    if (vlcExe) {
+      const child = spawn(vlcExe, [filePath], { detached: true, stdio: 'ignore' });
+      child.once('error', cb);
+      child.once('spawn', () => {
+        child.unref();
+        cb(null, 'VLC');
+      });
+      return;
+    }
+    const child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', filePath]);
     child.on('error', cb);
     child.on('close', (code) => cb(code === 0 ? null : new Error(`Player exited with code ${code}`), 'Default Player'));
     return;
@@ -633,11 +651,7 @@ export function launchMediaUrl(streamUrl, options = {}, cb) {
   }
 
   if (process.platform === 'win32') {
-    const winVlcCandidates = [
-      'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe',
-      'C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe',
-    ];
-    const vlcExe = winVlcCandidates.find((p) => fs.existsSync(p));
+    const vlcExe = findWindowsVlcBinary();
     if (vlcExe) {
       const vlcArgs = [];
       if (subFile) vlcArgs.push(`--sub-file=${subFile}`);
@@ -648,7 +662,7 @@ export function launchMediaUrl(streamUrl, options = {}, cb) {
       child.unref();
       return done(null, 'VLC');
     }
-    const child = spawn('cmd', ['/c', 'start', '""', parsed.href]);
+    const child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', parsed.href]);
     child.on('error', done);
     child.on('close', (code) => done(code === 0 ? null : new Error(`Player exited with code ${code}`), 'Default Player'));
     return;

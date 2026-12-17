@@ -28,6 +28,7 @@
   "dependencies": {
     "bittorrent-peerid": "^2.0.2",
     "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
     "geoip-lite": "^2.0.3",
     "webtorrent": "^3.0.21"
   },

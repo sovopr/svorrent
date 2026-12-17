@@ -45,6 +45,7 @@ import {
 } from './lib/reconcile.js';
 import { createSettingsManager } from './lib/settings.js';
 import { localAccess } from './lib/local-access.js';
+import { createFallbackRateLimiter } from './lib/rate-limit.js';
 import { childPath, hasSafeParent } from './lib/safe-path.js';
 import geoip from 'geoip-lite';
 import {
@@ -568,6 +569,24 @@ process.on('SIGTERM', () => {
 // permit an arbitrary website to call its unauthenticated API through a browser.
 app.use(localAccess);
 app.use(express.json());
+
+let osActionLimiter = createFallbackRateLimiter({ windowMs: 60 * 1000, limit: 30 });
+let spaFallbackLimiter = createFallbackRateLimiter({ windowMs: 60 * 1000, limit: 300 });
+try {
+  const { rateLimit } = await import('express-rate-limit');
+  osActionLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  spaFallbackLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+} catch {}
 
 app.get('/api/health', (_req, res) => {
   res.json({ app: 'svorrent', status: 'ok' });
@@ -1113,7 +1132,7 @@ function enrichSearchResults(results, { query = '' } = {}) {
 
 // 1. Search Torrents across multiple providers with live UDP tracker verification
 app.get('/api/search', async (req, res) => {
-  const query = req.query.q;
+  const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 256) : '';
   if (!query) {
     return res.status(400).json({ error: 'Search query is required' });
   }
@@ -1845,7 +1864,7 @@ app.post('/api/torrent/:id/delete', async (req, res) => {
 });
 
 // 9. Reveal in Finder / File Explorer
-app.post('/api/torrent/:id/open-finder', async (req, res) => {
+app.post('/api/torrent/:id/open-finder', osActionLimiter, async (req, res) => {
   const torrent = await client.get(req.params.id);
   ensureDownloadDir();
 
@@ -1890,7 +1909,7 @@ app.post('/api/torrent/:id/open-finder', async (req, res) => {
 });
 
 // 10. Play Video in VLC / Default Media Player
-app.post('/api/torrent/:id/play', async (req, res) => {
+app.post('/api/torrent/:id/play', osActionLimiter, async (req, res) => {
   try {
     const torrent = await client.get(req.params.id);
     let targetPath = null;
@@ -2297,7 +2316,7 @@ const frontendDistCandidates = [
 const frontendDist = frontendDistCandidates.find((d) => fs.existsSync(d));
 if (frontendDist) {
   app.use(express.static(frontendDist));
-  app.use((req, res, next) => {
+  app.use(spaFallbackLimiter, (req, res, next) => {
     if (req.method === 'GET' && !req.path.startsWith('/api')) {
       return res.sendFile(path.join(frontendDist, 'index.html'));
     }

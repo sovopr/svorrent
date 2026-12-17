@@ -1419,17 +1419,8 @@ export class AutoUpdater {
       const logDir = path.join(os.homedir(), 'Library', 'Logs', 'Svorrent');
       fs.mkdirSync(logDir, { recursive: true });
       const logFd = fs.openSync(path.join(logDir, 'update.log'), 'a');
-      const relaunchScript = [
-        'APP_PATH="$1"',
-        'sleep 0.6',
-        'osascript -e \'tell application id "com.sovopr.svorrent" to quit\' >/dev/null 2>&1 || true',
-        'for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -x Svorrent >/dev/null 2>&1 || break; sleep 0.25; done',
-        'if pgrep -x Svorrent >/dev/null 2>&1; then pkill -TERM -x Svorrent >/dev/null 2>&1 || true; sleep 0.5; pkill -KILL -x Svorrent >/dev/null 2>&1 || true; fi',
-        'lsof -ti :3001 | xargs kill -9 2>/dev/null || true',
-        'sleep 0.3',
-        'open -g "$APP_PATH" || open "$APP_PATH"',
-      ].join('; ');
-      const helper = spawn('/bin/bash', ['-c', relaunchScript, '_', appPath], {
+      const relaunchScriptPath = path.join(currentBackendDir, 'scripts', 'relaunch-macos-app.sh');
+      const helper = spawn('/bin/bash', [relaunchScriptPath, appPath], {
         detached: true,
         stdio: ['ignore', logFd, logFd],
       });

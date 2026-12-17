@@ -344,7 +344,7 @@ export function classifySearchResultHealth(item, liveStats = null, { query = '' 
 
 export function rerankSearchResults(items, query = '') {
   if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items : [];
-  const lowerQuery = String(query || '').trim().toLowerCase();
+  const lowerQuery = typeof query === 'string' ? query.trim().slice(0, MAX_QUERY_LENGTH).toLowerCase() : '';
   const tokens = extractQueryTokens(lowerQuery);
   return items
     .map((item) => ({
@@ -371,17 +371,21 @@ function withProviderTimeout(signal, timeoutMs = 3500) {
 }
 
 const SEARCH_STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'into', 'this', 'that']);
+const MAX_QUERY_LENGTH = 256;
+const MAX_QUERY_TOKENS = 32;
 
 function extractQueryTokens(lowerQuery) {
-  if (!lowerQuery) return [];
-  const raw = lowerQuery.split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+  if (typeof lowerQuery !== 'string' || !lowerQuery) return [];
+  const bounded = lowerQuery.slice(0, MAX_QUERY_LENGTH);
+  const raw = bounded.split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
   const significant = raw.filter((t) => !SEARCH_STOP_WORDS.has(t));
-  return significant.length > 0 ? significant : raw;
+  const tokens = significant.length > 0 ? significant : raw;
+  return tokens.slice(0, MAX_QUERY_TOKENS);
 }
 
 export function scoreSearchResult(item, query = '') {
   if (!item || !item.title) return 0;
-  const lowerQuery = (query || '').trim().toLowerCase();
+  const lowerQuery = typeof query === 'string' ? query.trim().slice(0, MAX_QUERY_LENGTH).toLowerCase() : '';
   const queryTokens = extractQueryTokens(lowerQuery);
   return scoreSearchResultWithTokens(item, lowerQuery, queryTokens);
 }
@@ -400,14 +404,16 @@ function scoreSearchResultWithTokens(item, lowerQuery, queryTokens) {
   if (lowerQuery && (lowerTitle.startsWith(lowerQuery) || spacedTitle.startsWith(lowerQuery))) {
     score += 1500;
   }
-  if (queryTokens.length > 0) {
+  const tokenList = Array.isArray(queryTokens) ? queryTokens.slice(0, MAX_QUERY_TOKENS) : [];
+  const tokenCount = Math.min(tokenList.length, MAX_QUERY_TOKENS);
+  if (tokenCount > 0) {
     let matchedCount = 0;
-    for (let i = 0; i < queryTokens.length; i++) {
-      if (lowerTitle.includes(queryTokens[i])) matchedCount++;
+    for (let i = 0; i < tokenCount; i++) {
+      if (lowerTitle.includes(tokenList[i])) matchedCount++;
     }
-    score += (matchedCount / queryTokens.length) * 2000;
-    if (queryTokens.length >= 2) {
-      if (matchedCount === queryTokens.length) {
+    score += (matchedCount / tokenCount) * 2000;
+    if (tokenCount >= 2) {
+      if (matchedCount === tokenCount) {
         score += 3000;
       } else {
         score -= 3500;
@@ -1063,7 +1069,7 @@ export async function searchFederated(
   } = {}
 ) {
   if (!query || typeof query !== 'string' || !query.trim()) return [];
-  const cleanQuery = query.trim();
+  const cleanQuery = query.trim().slice(0, MAX_QUERY_LENGTH);
   const lowerQuery = cleanQuery.toLowerCase();
   const cacheKey = `${lowerQuery}|${providers.join(',')}|${bitSearchPages}`;
   const now = Date.now();

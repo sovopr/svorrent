@@ -16,7 +16,7 @@ function writeAtomic(file, content) {
 
 export class TorrentArchive {
   constructor(dataDir) {
-    this.archiveDir = path.join(dataDir, 'archive');
+    this.archiveDir = path.resolve(dataDir, 'archive');
     this._allCache = null;
     this._metaSigByHash = new Map();
     if (!fs.existsSync(this.archiveDir)) {
@@ -103,15 +103,19 @@ export class TorrentArchive {
   // Get specific archived record
   get(infoHash) {
     if (!isInfoHash(infoHash)) return null;
-    const jsonPath = path.join(this.archiveDir, `${infoHash.toLowerCase()}.json`);
+    const normalizedHash = infoHash.toLowerCase();
+    const root = path.resolve(this.archiveDir);
+    const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    const jsonPath = path.resolve(root, `${normalizedHash}.json`);
+    if (!jsonPath.startsWith(rootPrefix)) return null;
     if (!fs.existsSync(jsonPath)) return null;
     try {
       const content = fs.readFileSync(jsonPath, 'utf8');
       const parsed = JSON.parse(content);
-      if (!isInfoHash(parsed?.infoHash) || parsed.infoHash.toLowerCase() !== infoHash.toLowerCase()) return null;
-      const torrentPath = path.join(this.archiveDir, `${parsed.infoHash}.torrent`);
+      if (!isInfoHash(parsed?.infoHash) || parsed.infoHash.toLowerCase() !== normalizedHash) return null;
+      const torrentPath = path.resolve(root, `${parsed.infoHash.toLowerCase()}.torrent`);
       let torrentBuffer = null;
-      if (fs.existsSync(torrentPath)) {
+      if (torrentPath.startsWith(rootPrefix) && fs.existsSync(torrentPath)) {
         torrentBuffer = fs.readFileSync(torrentPath);
       }
       return { ...parsed, torrentBuffer };
@@ -150,8 +154,16 @@ export class TorrentArchive {
   remove(infoHash) {
     if (!isInfoHash(infoHash)) return;
     const h = infoHash.toLowerCase();
-    try { fs.unlinkSync(path.join(this.archiveDir, `${h}.json`)); } catch {}
-    try { fs.unlinkSync(path.join(this.archiveDir, `${h}.torrent`)); } catch {}
+    const root = path.resolve(this.archiveDir);
+    const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    const jsonPath = path.resolve(root, `${h}.json`);
+    const torrentPath = path.resolve(root, `${h}.torrent`);
+    if (jsonPath.startsWith(rootPrefix)) {
+      try { fs.unlinkSync(jsonPath); } catch {}
+    }
+    if (torrentPath.startsWith(rootPrefix)) {
+      try { fs.unlinkSync(torrentPath); } catch {}
+    }
     this._metaSigByHash.delete(h);
     this._allCache = null;
   }

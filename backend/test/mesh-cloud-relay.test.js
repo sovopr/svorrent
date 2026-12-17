@@ -38,12 +38,15 @@ function encodeMqttStr(s) {
 }
 
 // Minimal deterministic loopback MQTT 3.1.1 broker for offline CI tests (zero internet needed)
-function startMockMqttBroker() {
+function startMockMqttBroker({ silentConnNums = null } = {}) {
   const clients = new Set();
   const seenPayloads = [];
+  let totalConnections = 0;
 
   const server = net.createServer((sock) => {
-    const client = { sock, subs: new Set(), buf: Buffer.alloc(0) };
+    totalConnections++;
+    const connNum = totalConnections;
+    const client = { sock, subs: new Set(), buf: Buffer.alloc(0), connNum };
     clients.add(client);
 
     sock.on('data', (chunk) => {
@@ -97,8 +100,10 @@ function startMockMqttBroker() {
             }
           }
         } else if (pktType === 12) {
-          // PINGREQ -> PINGRESP
-          sock.write(Buffer.from([0xd0, 0x00]));
+          // PINGREQ -> PINGRESP (unless simulating half-open silent connection)
+          if (!silentConnNums || !silentConnNums.has(connNum)) {
+            sock.write(Buffer.from([0xd0, 0x00]));
+          }
         }
       }
     });
@@ -113,6 +118,7 @@ function startMockMqttBroker() {
       resolve({
         port: server.address().port,
         seenPayloads,
+        getConnectionCount: () => totalConnections,
         close: () => new Promise((r) => {
           for (const c of clients) c.sock.destroy();
           server.close(() => r());
@@ -250,6 +256,158 @@ test('Zero-config E2EE Cloud TLS Relay pairs, syncs, streams to VLC proxy, and c
     assert.equal(sha256(copied), expectedHash);
   } finally {
     if (proxyApiServer) await new Promise((r) => proxyApiServer.close(() => r()));
+    await client.stop();
+    await host.stop();
+    await broker.close();
+    fs.rmSync(dirHost, { recursive: true, force: true });
+    fs.rmSync(dirClient, { recursive: true, force: true });
+  }
+});
+
+test('MeshCloudRelay PINGRESP watchdog tears down half-open silent socket and reconnects cleanly', async () => {
+  const broker = await startMockMqttBroker({ silentConnNums: new Set([1]) });
+  const secret = 'b'.repeat(64);
+  const plainConnect = ({ host, port }) => net.connect({ host, port });
+  const mockBrokers = [{ id: 'mock', host: '127.0.0.1', port: broker.port }];
+
+  const mkStore = (deviceId) => ({
+    state: { deviceId },
+    getMeshSecret: () => secret,
+    getPeers: () => [],
+    resolvePeerSecret: () => secret,
+  });
+
+  const host = new MeshCloudRelay({
+    identityStore: mkStore('host_watchdog_01'),
+    brokers: mockBrokers,
+    connectFn: plainConnect,
+    pingIntervalMs: 120,
+    pongTimeoutMs: 80,
+    watchdogIntervalMs: 40,
+    maxIdleMs: 5000,
+    peerServer: {
+      handleVirtualRequest: async () => ({
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ ok: true })),
+      }),
+    },
+  });
+  const client = new MeshCloudRelay({
+    identityStore: mkStore('client_watchdog_02'),
+    brokers: mockBrokers,
+    connectFn: plainConnect,
+    pingIntervalMs: 120,
+    pongTimeoutMs: 80,
+    watchdogIntervalMs: 40,
+    maxIdleMs: 5000,
+  });
+
+  try {
+    host.start();
+    client.start();
+    await new Promise((r) => setTimeout(r, 150));
+    const initialConns = broker.getConnectionCount();
+    assert.equal(initialConns, 2);
+
+    // Wait for watchdog to detect the dropped PINGRESP and auto-reconnect
+    await new Promise((r) => setTimeout(r, 650));
+    assert.ok(broker.getConnectionCount() >= 3, `Expected watchdog reconnect, got ${broker.getConnectionCount()} connections`);
+    assert.equal(host.isConnected(), true);
+    assert.equal(client.isConnected(), true);
+
+    const res = await client.requestPeer({
+      targetDeviceId: 'host_watchdog_01',
+      secret,
+      path: '/mesh/ping',
+      timeoutMs: 3000,
+    });
+    assert.equal(res.status, 200);
+  } finally {
+    client.stop();
+    host.stop();
+    await broker.close();
+  }
+});
+
+test('AP-isolated LAN UDP beacons do not poison cached Cloud E2EE route or fake Nearby Wi-Fi', async () => {
+  const broker = await startMockMqttBroker();
+  const dirHost = tmpDir('sv-ap-host-');
+  const dirClient = tmpDir('sv-ap-client-');
+  const mockBrokers = [{ id: 'mock', host: '127.0.0.1', port: broker.port }];
+  const plainConnect = ({ host, port }) => net.connect({ host, port });
+
+  const host = new MeshManager({
+    dataDir: dirHost,
+    downloadDir: dirHost,
+    getClient: () => null,
+    getFolderScanner: () => null,
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+  });
+  const client = new MeshManager({
+    dataDir: dirClient,
+    downloadDir: dirClient,
+    getClient: () => null,
+    getFolderScanner: () => null,
+    preferredPort: 0,
+    disableDiscovery: true,
+    disableStun: true,
+  });
+
+  host.cloudRelay = new MeshCloudRelay({
+    identityStore: host.identityStore,
+    peerServer: host.peerServer,
+    brokers: mockBrokers,
+    disabled: false,
+    connectFn: plainConnect,
+  });
+  client.cloudRelay = new MeshCloudRelay({
+    identityStore: client.identityStore,
+    peerServer: client.peerServer,
+    brokers: mockBrokers,
+    disabled: false,
+    connectFn: plainConnect,
+  });
+
+  try {
+    await host.start();
+    await host.peerServer.stop();
+    await client.start();
+    await new Promise((r) => setTimeout(r, 200));
+
+    const session = host.createPairingSession();
+    const uri = new URL(session.uri.replace('svorrent://', 'http://localhost/'));
+    uri.searchParams.set('a', '127.0.0.1:1'); // Immediately refused TCP simulating blocked LAN
+    uri.searchParams.delete('u');
+    await new Promise((r) => setTimeout(r, 150));
+
+    const paired = await client.pairWithCode(`svorrent://pair?${uri.searchParams.toString()}`);
+    // Simulate Campus Wi-Fi UDP discovery beacon still arriving from a TCP-blocked LAN address
+    const blockedAddr = '127.0.0.1:1';
+    client.discovery.getNearbyPeer = (id) => (
+      id === paired.deviceId ? { deviceId: id, address: blockedAddr, transport: 'lan' } : null
+    );
+    client.discovery.getNearbyPeers = () => [{ deviceId: paired.deviceId, address: blockedAddr, transport: 'lan' }];
+
+    // First forced route resolution discovers LAN TCP is blocked and falls back to Cloud E2EE
+    const route1 = await client.meshClient.resolveBestRoute(paired.deviceId, { forceRefresh: true });
+    assert.equal(route1.transport, 'cloud');
+    assert.equal(client.meshClient.isLanAddressBlocked(paired.deviceId, blockedAddr), true);
+
+    // Second resolution MUST return the cached Cloud route immediately (not re-probe dead LAN!)
+    const t0 = Date.now();
+    const route2 = await client.meshClient.resolveBestRoute(paired.deviceId, { forceRefresh: false });
+    assert.equal(route2.transport, 'cloud');
+    assert.ok(Date.now() - t0 < 100, 'Expected cached Cloud route without re-probing blocked LAN');
+
+    // Status MUST report verified Cloud E2EE instead of faking Nearby Wi-Fi 2 ms
+    const status = await client.getStatus();
+    const peerView = status.peers.find((p) => p.deviceId === paired.deviceId);
+    assert.equal(peerView.online, true);
+    assert.equal(peerView.transport, 'cloud');
+  } finally {
     await client.stop();
     await host.stop();
     await broker.close();

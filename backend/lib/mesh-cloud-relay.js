@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
 import tls from 'node:tls';
 import {
   encryptEnvelope,
@@ -131,7 +132,19 @@ export function decodeCloudFrame(buf) {
 }
 
 class MqttTlsConnection {
-  constructor({ id, host, port, onMessage, onConnect, onClose, connectFn = null }) {
+  constructor({
+    id,
+    host,
+    port,
+    onMessage,
+    onConnect,
+    onClose,
+    connectFn = null,
+    pingIntervalMs = 18_000,
+    pongTimeoutMs = 9_000,
+    maxIdleMs = 40_000,
+    watchdogIntervalMs = 5_000,
+  }) {
     this.id = id;
     this.host = host;
     this.port = port;
@@ -139,6 +152,10 @@ class MqttTlsConnection {
     this.onConnect = onConnect;
     this.onClose = onClose;
     this.connectFn = connectFn;
+    this.pingIntervalMs = pingIntervalMs;
+    this.pongTimeoutMs = pongTimeoutMs;
+    this.maxIdleMs = maxIdleMs;
+    this.watchdogIntervalMs = watchdogIntervalMs;
 
     this.socket = null;
     this.connected = false;
@@ -147,9 +164,12 @@ class MqttTlsConnection {
     this.subscriptions = new Set();
     this._rxBuf = Buffer.alloc(0);
     this._pingTimer = null;
+    this._watchdogTimer = null;
     this._reconnectTimer = null;
     this._backoffMs = 1500;
     this._connectWaiters = [];
+    this.lastRxAt = 0;
+    this.awaitingPongSince = 0;
   }
 
   start() {
@@ -160,13 +180,45 @@ class MqttTlsConnection {
   stop() {
     this.stopped = true;
     this.connected = false;
+    this.awaitingPongSince = 0;
     if (this._pingTimer) { clearInterval(this._pingTimer); this._pingTimer = null; }
+    if (this._watchdogTimer) { clearInterval(this._watchdogTimer); this._watchdogTimer = null; }
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
     if (this.socket) {
       try { this.socket.destroy(); } catch {}
       this.socket = null;
     }
     this._resolveWaiters(false);
+  }
+
+  forceReconnect() {
+    if (this.stopped) return;
+    this.connected = false;
+    this.awaitingPongSince = 0;
+    this._backoffMs = 300;
+    if (this._pingTimer) { clearInterval(this._pingTimer); this._pingTimer = null; }
+    if (this._watchdogTimer) { clearInterval(this._watchdogTimer); this._watchdogTimer = null; }
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    const oldSock = this.socket;
+    this.socket = null;
+    if (oldSock) {
+      try { oldSock.destroy(); } catch {}
+    }
+    this._reconnectTimer = setTimeout(() => this._connect(), 150);
+    this._reconnectTimer.unref?.();
+  }
+
+  _writePacket(buf) {
+    if (!this.connected || !this.socket || this.socket.destroyed || !this.socket.writable) {
+      return false;
+    }
+    try {
+      this.socket.write(buf);
+      return true;
+    } catch {
+      this.forceReconnect();
+      return false;
+    }
   }
 
   waitConnected(timeoutMs = 5000) {
@@ -193,32 +245,28 @@ class MqttTlsConnection {
 
   subscribe(topic) {
     this.subscriptions.add(topic);
-    if (this.connected && this.socket && !this.socket.destroyed) {
+    if (this.connected) {
       this._nextPacketId();
-      try {
-        this.socket.write(buildMqttSubscribe(this.packetId, topic));
-      } catch {}
+      this._writePacket(buildMqttSubscribe(this.packetId, topic));
     }
+  }
+
+  ensureSubscribed(topic) {
+    if (this.subscriptions.has(topic)) return false;
+    this.subscribe(topic);
+    return true;
   }
 
   unsubscribe(topic) {
     this.subscriptions.delete(topic);
-    if (this.connected && this.socket && !this.socket.destroyed) {
+    if (this.connected) {
       this._nextPacketId();
-      try {
-        this.socket.write(buildMqttUnsubscribe(this.packetId, topic));
-      } catch {}
+      this._writePacket(buildMqttUnsubscribe(this.packetId, topic));
     }
   }
 
   publish(topic, payloadBuf) {
-    if (!this.connected || !this.socket || this.socket.destroyed) return false;
-    try {
-      this.socket.write(buildMqttPublish(topic, payloadBuf));
-      return true;
-    } catch {
-      return false;
-    }
+    return this._writePacket(buildMqttPublish(topic, payloadBuf));
   }
 
   _nextPacketId() {
@@ -267,8 +315,10 @@ class MqttTlsConnection {
       if (this.socket !== sock) return;
       const wasConnected = this.connected;
       this.connected = false;
+      this.awaitingPongSince = 0;
       this.socket = null;
       if (this._pingTimer) { clearInterval(this._pingTimer); this._pingTimer = null; }
+      if (this._watchdogTimer) { clearInterval(this._watchdogTimer); this._watchdogTimer = null; }
       if (wasConnected) this.onClose?.(this);
       if (!this.stopped) {
         const delay = this._backoffMs;
@@ -281,6 +331,8 @@ class MqttTlsConnection {
 
   _onData(sock, chunk) {
     if (this.socket !== sock) return;
+    this.lastRxAt = Date.now();
+    this.awaitingPongSince = 0;
     this._rxBuf = Buffer.concat([this._rxBuf, chunk]);
 
     while (this._rxBuf.length >= 2) {
@@ -314,24 +366,39 @@ class MqttTlsConnection {
         // CONNACK
         if (body.length >= 2 && body[1] === 0) {
           this.connected = true;
+          this.lastRxAt = Date.now();
+          this.awaitingPongSince = 0;
           this._backoffMs = 1500;
           for (const topic of this.subscriptions) {
             this._nextPacketId();
-            try { sock.write(buildMqttSubscribe(this.packetId, topic)); } catch {}
+            if (!this._writePacket(buildMqttSubscribe(this.packetId, topic))) return;
           }
           if (this._pingTimer) clearInterval(this._pingTimer);
           this._pingTimer = setInterval(() => {
-            if (this.connected && this.socket && !this.socket.destroyed) {
-              try { this.socket.write(MQTT_PINGREQ); } catch {}
-            }
-          }, 22_000);
+            if (!this.connected || !this.socket || this.socket.destroyed) return;
+            if (!this.awaitingPongSince) this.awaitingPongSince = Date.now();
+            this._writePacket(MQTT_PINGREQ);
+          }, this.pingIntervalMs);
           this._pingTimer.unref?.();
+          if (this._watchdogTimer) clearInterval(this._watchdogTimer);
+          this._watchdogTimer = setInterval(() => {
+            if (!this.connected) return;
+            const now = Date.now();
+            const pongTimedOut = this.awaitingPongSince > 0 && (now - this.awaitingPongSince) >= this.pongTimeoutMs;
+            const idleTimedOut = this.lastRxAt > 0 && (now - this.lastRxAt) >= this.maxIdleMs;
+            if (pongTimedOut || idleTimedOut) {
+              this.forceReconnect();
+            }
+          }, this.watchdogIntervalMs);
+          this._watchdogTimer.unref?.();
           this._resolveWaiters(true);
           this.onConnect?.(this);
         } else {
           try { sock.destroy(); } catch {}
           return;
         }
+      } else if (pktType === 13) {
+        // PINGRESP (already cleared awaitingPongSince & updated lastRxAt on data receipt)
       } else if (pktType === 3) {
         // PUBLISH
         if (body.length >= 2) {
@@ -363,23 +430,55 @@ export class MeshCloudRelay {
     brokers = DEFAULT_CLOUD_BROKERS,
     disabled = false,
     connectFn = null,
+    pingIntervalMs = 18_000,
+    pongTimeoutMs = 9_000,
+    maxIdleMs = 40_000,
+    watchdogIntervalMs = 5_000,
+    disableNetworkMonitor = false,
   }) {
     this.identityStore = identityStore;
     this.peerServer = peerServer;
     this.brokers = brokers;
     this.disabled = disabled;
     this.connectFn = connectFn;
+    this.pingIntervalMs = pingIntervalMs;
+    this.pongTimeoutMs = pongTimeoutMs;
+    this.maxIdleMs = maxIdleMs;
+    this.watchdogIntervalMs = watchdogIntervalMs;
+    this.disableNetworkMonitor = disableNetworkMonitor || Boolean(connectFn);
 
     this.connections = [];
     this.started = false;
     this._activeMeshTopics = new Set();
     this._lastSubscribeAt = 0;
+    this._networkTimer = null;
+    this._lastNetFingerprint = '';
+    this._lastNetTickAt = 0;
     // Active ephemeral pairing listeners: pairToken -> { topic, secret, timer }
     this._pairingListeners = new Map();
     // Pending outgoing RPC calls: reqIdHex -> { secret, resolve, reject, timer, chunks, totalChunks, received }
     this._pendingCalls = new Map();
     // Incoming multi-chunk request assembly: reqIdHex -> { totalChunks, chunks, received, timer }
     this._incomingReqs = new Map();
+  }
+
+  _computeNetFingerprint() {
+    try {
+      const ifaces = os.networkInterfaces();
+      const addrs = [];
+      for (const list of Object.values(ifaces || {})) {
+        if (!Array.isArray(list)) continue;
+        for (const info of list) {
+          if (info && !info.internal && info.family === 'IPv4' && info.address && !info.address.startsWith('169.254.')) {
+            addrs.push(info.address);
+          }
+        }
+      }
+      addrs.sort();
+      return addrs.join(',');
+    } catch {
+      return '';
+    }
   }
 
   start() {
@@ -391,6 +490,10 @@ export class MeshCloudRelay {
       host: b.host,
       port: b.port,
       connectFn: this.connectFn,
+      pingIntervalMs: this.pingIntervalMs,
+      pongTimeoutMs: this.pongTimeoutMs,
+      maxIdleMs: this.maxIdleMs,
+      watchdogIntervalMs: this.watchdogIntervalMs,
       onMessage: (conn, topic, payload) => this._onMessage(conn, topic, payload),
       onConnect: () => {},
       onClose: () => {},
@@ -398,10 +501,28 @@ export class MeshCloudRelay {
 
     this.refreshSubscriptions();
     for (const conn of this.connections) conn.start();
+
+    if (!this.disableNetworkMonitor) {
+      this._lastNetFingerprint = this._computeNetFingerprint();
+      this._lastNetTickAt = Date.now();
+      this._networkTimer = setInterval(() => {
+        const now = Date.now();
+        const fp = this._computeNetFingerprint();
+        const slept = this._lastNetTickAt > 0 && (now - this._lastNetTickAt) > 15_000;
+        const netChanged = fp !== this._lastNetFingerprint;
+        this._lastNetTickAt = now;
+        this._lastNetFingerprint = fp;
+        if (slept || (netChanged && fp.length > 0)) {
+          this.forceReconnectAll();
+        }
+      }, 5000);
+      this._networkTimer.unref?.();
+    }
   }
 
   stop() {
     this.started = false;
+    if (this._networkTimer) { clearInterval(this._networkTimer); this._networkTimer = null; }
     for (const p of this._pairingListeners.values()) clearTimeout(p.timer);
     this._pairingListeners.clear();
     for (const c of this._pendingCalls.values()) {
@@ -414,6 +535,21 @@ export class MeshCloudRelay {
     for (const conn of this.connections) conn.stop();
     this.connections = [];
     this._activeMeshTopics.clear();
+  }
+
+  forceReconnectAll() {
+    if (!this.started) return;
+    for (const conn of this.connections) conn.forceReconnect();
+  }
+
+  reconnectStaleOrAll(maxIdleMs = 10_000) {
+    if (!this.started) return;
+    const now = Date.now();
+    const stale = this.connections.filter(
+      (c) => !c.connected || c.awaitingPongSince > 0 || (now - c.lastRxAt) >= maxIdleMs
+    );
+    const targets = stale.length > 0 ? stale : this.connections;
+    for (const conn of targets) conn.forceReconnect();
   }
 
   isConnected() {
@@ -448,9 +584,9 @@ export class MeshCloudRelay {
     }
     let addedAny = false;
     for (const t of desired) {
-      if (!this._activeMeshTopics.has(t)) {
-        addedAny = true;
-        for (const conn of this.connections) conn.subscribe(t);
+      if (!this._activeMeshTopics.has(t)) addedAny = true;
+      for (const conn of this.connections) {
+        if (conn.ensureSubscribed(t)) addedAny = true;
       }
     }
     if (addedAny) this._lastSubscribeAt = Date.now();
@@ -581,7 +717,9 @@ export class MeshCloudRelay {
       cipherBuf,
     });
 
-    const connectedBrokers = this.connections.filter((c) => c.connected);
+    const connectedBrokers = this.connections
+      .filter((c) => c.connected)
+      .sort((a, b) => (b.lastRxAt || 0) - (a.lastRxAt || 0));
     if (connectedBrokers.length === 0) {
       return Promise.reject(new Error('No cloud relay broker connected'));
     }
@@ -628,20 +766,36 @@ export class MeshCloudRelay {
         reject: (e) => finish(reject, e),
       });
 
-      // Publish on primary connected broker first
-      const primary = connectedBrokers[0];
-      for (const f of frames) primary.publish(reqTopic, f);
+      const publishAll = (broker) => {
+        let allOk = true;
+        for (const f of frames) {
+          if (!broker.publish(reqTopic, f)) {
+            allOk = false;
+            break;
+          }
+        }
+        return allOk;
+      };
 
-      // If we have a secondary connected broker and no response arrives within 2.4s, failover cleanly
-      if (connectedBrokers.length > 1) {
+      // Publish on freshest primary broker first; if write fails, fail over immediately with zero delay
+      const primary = connectedBrokers[0];
+      const primaryOk = publishAll(primary);
+      let backupSent = false;
+      if (!primaryOk && connectedBrokers.length > 1) {
+        backupSent = true;
+        publishAll(connectedBrokers[1]);
+      }
+
+      // If primary write succeeded and we have a backup broker, fail over cleanly if no response arrives
+      if (!backupSent && connectedBrokers.length > 1) {
+        const failoverDelay = Math.min(frames.length === 1 ? 1400 : 2400, Math.floor(timeoutMs / 2));
         fallbackTimer = setTimeout(() => {
           if (settled) return;
           const entry = this._pendingCalls.get(reqIdHex);
           if (entry && entry.received === 0) {
-            const backup = connectedBrokers[1];
-            for (const f of frames) backup.publish(reqTopic, f);
+            publishAll(connectedBrokers[1]);
           }
-        }, Math.min(2400, Math.floor(timeoutMs / 2)));
+        }, failoverDelay);
         fallbackTimer.unref?.();
       }
     });

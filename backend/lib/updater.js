@@ -677,24 +677,54 @@ export class AutoUpdater {
         throw new Error('Frontend build did not produce dist/index.html');
       }
 
-      // Build native macOS tether daemon if source and dylibs are available
-      if (this.platform === 'darwin' && fs.existsSync(path.join(stagedBackendDir, 'tether', 'Makefile'))) {
-        this.state.downloadProgress = 76;
-        this.state.step = `Building native helpers (${shortSha})…`;
+      // Build native macOS helpers (tether daemon + AirDrop P2P AWDL bridge) when available
+      if (this.platform === 'darwin') {
         const currentBinDir = path.join(currentBackendDir, 'bin');
         const stagedBinDir = path.join(stagedBackendDir, 'bin');
-        if (fs.existsSync(currentBinDir)) {
-          try {
-            fs.mkdirSync(stagedBinDir, { recursive: true });
-            fs.cpSync(currentBinDir, stagedBinDir, { recursive: true, force: true, verbatimSymlinks: true });
-            await execFileAsync('make', ['-C', path.join(stagedBackendDir, 'tether'), 'clean', 'all'], {
-              env: buildEnv,
-              signal,
-              timeout: 30000,
-            });
-          } catch (tetherErr) {
-            if (signal?.aborted) throw tetherErr;
-            console.warn('[Updater] Native tether build warning:', tetherErr.message);
+        const hasTetherSrc = fs.existsSync(path.join(stagedBackendDir, 'tether', 'Makefile'));
+        const awdlSrc = path.join(stagedBackendDir, 'awdl', 'svorrent-awdl.swift');
+        const hasAwdlSrc = fs.existsSync(awdlSrc);
+
+        if (hasTetherSrc || hasAwdlSrc) {
+          this.state.downloadProgress = 76;
+          this.state.step = `Building native helpers (${shortSha})…`;
+          fs.mkdirSync(stagedBinDir, { recursive: true });
+          if (fs.existsSync(currentBinDir)) {
+            try {
+              fs.cpSync(currentBinDir, stagedBinDir, { recursive: true, force: true, verbatimSymlinks: true });
+            } catch {}
+          }
+          if (hasTetherSrc && fs.existsSync(currentBinDir)) {
+            try {
+              await execFileAsync('make', ['-C', path.join(stagedBackendDir, 'tether'), 'clean', 'all'], {
+                env: buildEnv,
+                signal,
+                timeout: 30000,
+              });
+            } catch (tetherErr) {
+              if (signal?.aborted) throw tetherErr;
+              console.warn('[Updater] Native tether build warning:', tetherErr.message);
+            }
+          }
+          if (hasAwdlSrc && fs.existsSync('/usr/bin/swiftc')) {
+            try {
+              const stagedAwdlBin = path.join(stagedBinDir, 'svorrent-awdl');
+              await execFileAsync('/usr/bin/swiftc', ['-O', awdlSrc, '-o', stagedAwdlBin], {
+                env: buildEnv,
+                signal,
+                timeout: 30000,
+              });
+              try {
+                await execFileAsync('/usr/bin/codesign', ['--force', '--sign', '-', stagedAwdlBin], {
+                  env: buildEnv,
+                  signal,
+                  timeout: 10000,
+                });
+              } catch {}
+            } catch (awdlErr) {
+              if (signal?.aborted) throw awdlErr;
+              console.warn('[Updater] Native AWDL helper build warning:', awdlErr.message);
+            }
           }
         }
       }
@@ -982,7 +1012,7 @@ export class AutoUpdater {
       }
     }
 
-    for (const dir of ['lib', 'scripts', 'tether']) {
+    for (const dir of ['lib', 'scripts', 'tether', 'awdl']) {
       const srcDir = path.join(stagedBackend, dir);
       if (fs.existsSync(srcDir)) {
         fs.cpSync(srcDir, path.join(currentBackendDir, dir), { recursive: true, force: true });
@@ -990,11 +1020,14 @@ export class AutoUpdater {
     }
 
     const stagedTetherBin = path.join(stagedBackend, 'bin', 'svorrent-tetherd');
-    if (fs.existsSync(stagedTetherBin)) {
-      const targetBinDir = path.join(currentBackendDir, 'bin');
-      fs.mkdirSync(targetBinDir, { recursive: true });
-      fs.copyFileSync(stagedTetherBin, path.join(targetBinDir, 'svorrent-tetherd'));
-      fs.chmodSync(path.join(targetBinDir, 'svorrent-tetherd'), 0o755);
+    const stagedAwdlBin = path.join(stagedBackend, 'bin', 'svorrent-awdl');
+    const targetBinDir = path.join(currentBackendDir, 'bin');
+    for (const [binName, srcBin] of [['svorrent-tetherd', stagedTetherBin], ['svorrent-awdl', stagedAwdlBin]]) {
+      if (fs.existsSync(srcBin)) {
+        fs.mkdirSync(targetBinDir, { recursive: true });
+        fs.copyFileSync(srcBin, path.join(targetBinDir, binName));
+        fs.chmodSync(path.join(targetBinDir, binName), 0o755);
+      }
     }
 
     const appliedCommit = this.state.latestCommit;
@@ -1066,15 +1099,17 @@ export class AutoUpdater {
           const src = path.join(stagedBackend, file);
           if (fs.existsSync(src)) fs.copyFileSync(src, path.join(bundleAppRoot, 'backend', file));
         }
-        for (const dir of ['lib', 'scripts', 'tether']) {
+        for (const dir of ['lib', 'scripts', 'tether', 'awdl']) {
           const srcDir = path.join(stagedBackend, dir);
           if (fs.existsSync(srcDir)) fs.cpSync(srcDir, path.join(bundleAppRoot, 'backend', dir), { recursive: true, force: true });
         }
-        if (fs.existsSync(stagedTetherBin)) {
-          const bundleBinDir = path.join(bundleAppRoot, 'backend', 'bin');
-          fs.mkdirSync(bundleBinDir, { recursive: true });
-          fs.copyFileSync(stagedTetherBin, path.join(bundleBinDir, 'svorrent-tetherd'));
-          fs.chmodSync(path.join(bundleBinDir, 'svorrent-tetherd'), 0o755);
+        const bundleBinDir = path.join(bundleAppRoot, 'backend', 'bin');
+        for (const [binName, srcBin] of [['svorrent-tetherd', stagedTetherBin], ['svorrent-awdl', stagedAwdlBin]]) {
+          if (fs.existsSync(srcBin)) {
+            fs.mkdirSync(bundleBinDir, { recursive: true });
+            fs.copyFileSync(srcBin, path.join(bundleBinDir, binName));
+            fs.chmodSync(path.join(bundleBinDir, binName), 0o755);
+          }
         }
         await execFileAsync('codesign', ['--force', '--sign', '-', '/Applications/Svorrent.app'], { timeout: 15000 });
       } catch {}

@@ -148,6 +148,8 @@ final class MeshCloudRelay {
         private var backoffSec: Double = 1.5
         private var stopped = false
         private(set) var isConnected = false
+        private var lastRxAt: Int64 = 0
+        private var awaitingPongSince: Int64 = 0
         private let stateLock = NSLock()
 
         init(spec: CloudBrokerSpec, useTLS: Bool, owner: MeshCloudRelay) {
@@ -169,8 +171,24 @@ final class MeshCloudRelay {
                 guard let self = self else { return }
                 self.stopped = true
                 self.setConnected(false)
+                self.setAwaitingPong(0)
                 self.conn?.cancel()
                 self.conn = nil
+            }
+        }
+
+        func forceReconnect() {
+            queue.async { [weak self] in
+                guard let self = self, !self.stopped else { return }
+                let old = self.conn
+                self.conn = nil
+                self.setConnected(false)
+                self.setAwaitingPong(0)
+                self.backoffSec = 0.3
+                old?.cancel()
+                self.queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.connect()
+                }
             }
         }
 
@@ -181,10 +199,36 @@ final class MeshCloudRelay {
             owner?.onConnectionStateChanged?()
         }
 
+        private func markRxNow() {
+            let now = MeshProtocol.nowMs()
+            stateLock.lock()
+            lastRxAt = now
+            awaitingPongSince = 0
+            stateLock.unlock()
+        }
+
+        private func setAwaitingPong(_ val: Int64) {
+            stateLock.lock()
+            awaitingPongSince = val
+            stateLock.unlock()
+        }
+
         func connectedSnapshot() -> Bool {
             stateLock.lock()
             defer { stateLock.unlock() }
             return isConnected
+        }
+
+        func lastRxSnapshot() -> Int64 {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return lastRxAt
+        }
+
+        func isStale(now: Int64, maxIdleMs: Int64) -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return !isConnected || awaitingPongSince > 0 || (now - lastRxAt) >= maxIdleMs
         }
 
         private func nextPid() -> UInt16 {
@@ -197,6 +241,16 @@ final class MeshCloudRelay {
                 guard let self = self else { return }
                 self.subscriptions.insert(topic)
                 if self.isConnected, let c = self.conn {
+                    self.send(MeshCloudRelay.buildSubscribePacket(pid: self.nextPid(), topic: topic), on: c)
+                }
+            }
+        }
+
+        func ensureSubscribed(_ topic: String) {
+            queue.async { [weak self] in
+                guard let self = self else { return }
+                let (inserted, _) = self.subscriptions.insert(topic)
+                if inserted, self.isConnected, let c = self.conn {
                     self.send(MeshCloudRelay.buildSubscribePacket(pid: self.nextPid(), topic: topic), on: c)
                 }
             }
@@ -222,12 +276,40 @@ final class MeshCloudRelay {
         func sendPing() {
             queue.async { [weak self] in
                 guard let self = self, self.isConnected, let c = self.conn else { return }
+                self.stateLock.lock()
+                if self.awaitingPongSince == 0 {
+                    self.awaitingPongSince = MeshProtocol.nowMs()
+                }
+                self.stateLock.unlock()
                 self.send(MeshCloudRelay.pingReq, on: c)
             }
         }
 
+        func checkWatchdog(now: Int64, pongTimeoutMs: Int64, maxIdleMs: Int64) {
+            queue.async { [weak self] in
+                guard let self = self, self.isConnected else { return }
+                self.stateLock.lock()
+                let pongStart = self.awaitingPongSince
+                let rxAt = self.lastRxAt
+                self.stateLock.unlock()
+                let pongTimedOut = pongStart > 0 && (now - pongStart) >= pongTimeoutMs
+                let idleTimedOut = rxAt > 0 && (now - rxAt) >= maxIdleMs
+                if pongTimedOut || idleTimedOut {
+                    self.forceReconnect()
+                }
+            }
+        }
+
         private func send(_ data: Data, on connection: NWConnection) {
-            connection.send(content: data, completion: .contentProcessed { _ in })
+            connection.send(content: data, completion: .contentProcessed { [weak self] err in
+                if err != nil {
+                    self?.queue.async { [weak self] in
+                        guard let self = self, self.conn === connection else { return }
+                        connection.cancel()
+                        self.handleDisconnect(connection, fast: true)
+                    }
+                }
+            })
         }
 
         private func connect() {
@@ -256,7 +338,7 @@ final class MeshCloudRelay {
                     self.send(MeshCloudRelay.buildConnectPacket(clientId: cid, keepAlive: 30), on: c)
                     self.receiveLoop(on: c)
                 case .failed, .cancelled:
-                    self.handleDisconnect(c)
+                    self.handleDisconnect(c, fast: false)
                 default:
                     break
                 }
@@ -264,13 +346,14 @@ final class MeshCloudRelay {
             c.start(queue: queue)
         }
 
-        private func handleDisconnect(_ c: NWConnection) {
+        private func handleDisconnect(_ c: NWConnection, fast: Bool) {
             guard conn === c else { return }
             setConnected(false)
+            setAwaitingPong(0)
             conn = nil
             guard !stopped else { return }
-            let delay = backoffSec
-            backoffSec = min(20.0, backoffSec * 1.7)
+            let delay = fast ? 0.3 : backoffSec
+            backoffSec = fast ? 1.5 : min(20.0, backoffSec * 1.7)
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.connect()
             }
@@ -280,12 +363,13 @@ final class MeshCloudRelay {
             c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
                 guard let self = self, self.conn === c else { return }
                 if let d = data, !d.isEmpty {
+                    self.markRxNow()
                     self.rxBuffer.append(d)
                     self.drainPackets(on: c)
                 }
                 if isComplete || error != nil {
                     c.cancel()
-                    self.handleDisconnect(c)
+                    self.handleDisconnect(c, fast: false)
                     return
                 }
                 self.receiveLoop(on: c)
@@ -323,6 +407,7 @@ final class MeshCloudRelay {
                 if pktType == 2 {
                     // CONNACK
                     if body.count >= 2 && body[1] == 0 {
+                        markRxNow()
                         backoffSec = 1.5
                         setConnected(true)
                         for t in subscriptions {
@@ -332,6 +417,8 @@ final class MeshCloudRelay {
                         c.cancel()
                         return
                     }
+                } else if pktType == 13 {
+                    // PINGRESP (already updated lastRxAt & cleared awaitingPongSince)
                 } else if pktType == 3 {
                     // PUBLISH
                     guard body.count >= 2 else { continue }
@@ -396,10 +483,13 @@ final class MeshCloudRelay {
     private var connections: [BrokerConn] = []
     private var activeMeshTopics = Set<String>()
     private var lastSubscribeAt: Int64 = 0
+    private var lastPingSentAt: Int64 = 0
     private var pairingListeners: [String: PairingListener] = [:]
     private var pendingCalls: [String: PendingCall] = [:]
     private var incomingReqs: [String: IncomingAssembly] = [:]
     private var pingTimer: DispatchSourceTimer?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathSignature: String?
 
     init(
         getLocalDeviceId: @escaping () -> String,
@@ -433,14 +523,36 @@ final class MeshCloudRelay {
         refreshSubscriptions()
         for c in conns { c.start() }
 
+        let now = MeshProtocol.nowMs()
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
-        timer.schedule(deadline: .now() + 20, repeating: 20)
+        timer.schedule(deadline: .now() + 5, repeating: 5)
         timer.setEventHandler { [weak self] in
             self?.periodicMaintenance()
         }
         timer.resume()
+
+        var monitor: NWPathMonitor? = nil
+        if useTLS {
+            let m = NWPathMonitor()
+            m.pathUpdateHandler = { [weak self] path in
+                guard let self = self else { return }
+                let sig = "\(path.status):\(path.availableInterfaces.map { $0.name }.sorted().joined(separator: ","))"
+                self.lock.lock()
+                let prev = self.lastPathSignature
+                self.lastPathSignature = sig
+                self.lock.unlock()
+                if let p = prev, p != sig, path.status == .satisfied {
+                    self.forceReconnectAll()
+                }
+            }
+            m.start(queue: workQueue)
+            monitor = m
+        }
+
         lock.lock()
+        lastPingSentAt = now
         pingTimer = timer
+        pathMonitor = monitor
         lock.unlock()
     }
 
@@ -452,6 +564,9 @@ final class MeshCloudRelay {
         connections = []
         pingTimer?.cancel()
         pingTimer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastPathSignature = nil
         let calls = Array(pendingCalls.values)
         pendingCalls.removeAll()
         pairingListeners.removeAll()
@@ -473,10 +588,33 @@ final class MeshCloudRelay {
         return conns.contains { $0.connectedSnapshot() }
     }
 
+    func forceReconnectAll() {
+        lock.lock()
+        let conns = connections
+        lock.unlock()
+        for c in conns { c.forceReconnect() }
+    }
+
+    func reconnectStaleOrAll(maxIdleMs: Int64 = 10_000) {
+        let now = MeshProtocol.nowMs()
+        lock.lock()
+        let conns = connections
+        lock.unlock()
+        let stale = conns.filter { $0.isStale(now: now, maxIdleMs: maxIdleMs) }
+        let targets = stale.isEmpty ? conns : stale
+        for c in targets { c.forceReconnect() }
+    }
+
+    func waitForFreshConnection(timeoutMs: Int = 3500) -> Bool {
+        !waitForConnectedBrokers(timeoutMs: timeoutMs).isEmpty
+    }
+
     private func periodicMaintenance() {
         let now = MeshProtocol.nowMs()
         lock.lock()
         let conns = connections
+        let shouldPing = (now - lastPingSentAt) >= 18_000
+        if shouldPing { lastPingSentAt = now }
         incomingReqs = incomingReqs.filter { now - $0.value.createdAt <= 15_000 }
         var expiredTopics = [String]()
         for (tok, st) in pairingListeners where st.expiresAt <= now {
@@ -486,7 +624,8 @@ final class MeshCloudRelay {
         lock.unlock()
 
         for c in conns {
-            c.sendPing()
+            c.checkWatchdog(now: now, pongTimeoutMs: 9_000, maxIdleMs: 40_000)
+            if shouldPing { c.sendPing() }
             for t in expiredTopics { c.unsubscribe(t) }
         }
     }
@@ -517,7 +656,7 @@ final class MeshCloudRelay {
         lock.unlock()
 
         for t in removed { for c in conns { c.unsubscribe(t) } }
-        for t in added { for c in conns { c.subscribe(t) } }
+        for t in desired { for c in conns { c.ensureSubscribed(t) } }
     }
 
     func startPairingListener(pairToken: String, secret: String, ttlMs: Int64 = 5 * 60 * 1000) {
@@ -632,7 +771,9 @@ final class MeshCloudRelay {
         timeoutMs: Int
     ) throws -> MeshVirtualResponse {
         lock.lock()
-        let ready = connections.filter { $0.connectedSnapshot() }
+        let ready = connections
+            .filter { $0.connectedSnapshot() }
+            .sorted { $0.lastRxSnapshot() > $1.lastRxSnapshot() }
         lock.unlock()
         guard !ready.isEmpty else { throw MeshProtocolError.message("No cloud relay broker connected") }
 
@@ -653,7 +794,7 @@ final class MeshCloudRelay {
 
         if ready.count > 1 {
             let backup = ready[1]
-            let failoverDelay = Double(min(2400, timeoutMs / 2)) / 1000.0
+            let failoverDelay = Double(min(frames.count == 1 ? 1400 : 2400, timeoutMs / 2)) / 1000.0
             workQueue.asyncAfter(deadline: .now() + failoverDelay) { [weak self] in
                 guard let self = self else { return }
                 self.lock.lock()

@@ -520,4 +520,160 @@ class MeshSystemTest {
             runCatching { brokerPool.shutdownNow() }
         }
     }
+
+    @Test
+    fun cloudRelayWatchdogReconnectsHalfOpenBroker() {
+        val secret = MeshProtocol.randomHex(32)
+        val brokerServer = java.net.ServerSocket(0)
+        val brokerPort = brokerServer.localPort
+        val brokerRunning = java.util.concurrent.atomic.AtomicBoolean(true)
+        val brokerPool = java.util.concurrent.Executors.newCachedThreadPool()
+        val clients = java.util.concurrent.CopyOnWriteArrayList<Pair<java.net.Socket, MutableSet<String>>>()
+        val connectionCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        fun encodeVarInt(value: Int): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            var v = value
+            do {
+                var b = v % 128
+                v /= 128
+                if (v > 0) b = b or 128
+                out.write(b)
+            } while (v > 0)
+            return out.toByteArray()
+        }
+
+        brokerPool.execute {
+            while (brokerRunning.get()) {
+                val sock = try { brokerServer.accept() } catch (_: Throwable) { break }
+                val connNum = connectionCount.incrementAndGet()
+                val subs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                val pair = sock to subs
+                clients.add(pair)
+                brokerPool.execute {
+                    try {
+                        val inp = java.io.BufferedInputStream(sock.getInputStream())
+                        val out = sock.getOutputStream()
+                        while (brokerRunning.get() && !sock.isClosed) {
+                            val hdr = inp.read()
+                            if (hdr == -1) break
+                            var mult = 1; var remLen = 0; var eof = false
+                            while (true) {
+                                val b = inp.read()
+                                if (b == -1) { eof = true; break }
+                                remLen += (b and 127) * mult
+                                if ((b and 128) == 0) break
+                                mult *= 128
+                            }
+                            if (eof) break
+                            val body = ByteArray(remLen)
+                            var off = 0
+                            while (off < remLen) {
+                                val n = inp.read(body, off, remLen - off)
+                                if (n <= 0) { eof = true; break }
+                                off += n
+                            }
+                            if (eof) break
+                            when ((hdr ushr 4) and 0x0F) {
+                                1 -> { synchronized(out) { out.write(byteArrayOf(0x20, 0x02, 0x00, 0x00)); out.flush() } }
+                                8 -> {
+                                    val tLen = ((body[2].toInt() and 0xFF) shl 8) or (body[3].toInt() and 0xFF)
+                                    subs.add(String(body, 4, tLen, Charsets.UTF_8))
+                                    synchronized(out) { out.write(byteArrayOf(0x90.toByte(), 0x03, body[0], body[1], 0x00)); out.flush() }
+                                }
+                                3 -> {
+                                    val tLen = ((body[0].toInt() and 0xFF) shl 8) or (body[1].toInt() and 0xFF)
+                                    val topic = String(body, 2, tLen, Charsets.UTF_8)
+                                    val pl = body.copyOfRange(2 + tLen, body.size)
+                                    val tBytes = topic.toByteArray(Charsets.UTF_8)
+                                    val rem = ByteArray(2 + tBytes.size + pl.size)
+                                    rem[0] = ((tBytes.size ushr 8) and 0xFF).toByte()
+                                    rem[1] = (tBytes.size and 0xFF).toByte()
+                                    System.arraycopy(tBytes, 0, rem, 2, tBytes.size)
+                                    System.arraycopy(pl, 0, rem, 2 + tBytes.size, pl.size)
+                                    val varLen = encodeVarInt(rem.size)
+                                    val pkt = ByteArray(1 + varLen.size + rem.size)
+                                    pkt[0] = 0x30
+                                    System.arraycopy(varLen, 0, pkt, 1, varLen.size)
+                                    System.arraycopy(rem, 0, pkt, 1 + varLen.size, rem.size)
+                                    for ((cs, csubs) in clients) {
+                                        if (topic in csubs && !cs.isClosed) {
+                                            runCatching {
+                                                val so = cs.getOutputStream()
+                                                synchronized(so) { so.write(pkt); so.flush() }
+                                            }
+                                        }
+                                    }
+                                }
+                                12 -> {
+                                    // Silence PINGRESP on the first connection to simulate a dead half-open socket
+                                    if (connNum != 1) {
+                                        synchronized(out) { out.write(byteArrayOf(0xD0.toByte(), 0x00)); out.flush() }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        clients.remove(pair)
+                        runCatching { sock.close() }
+                    }
+                }
+            }
+        }
+
+        val specs = listOf(CloudBrokerSpec("mock", "127.0.0.1", brokerPort))
+        val plainSocket: (String, Int) -> java.net.Socket = { h, p -> java.net.Socket(h, p) }
+        val host = MeshCloudRelay(
+            getLocalDeviceId = { "dev_watchdog_host" },
+            getLocalMeshSecret = { secret },
+            getPeerSecrets = { listOf(secret) },
+            resolvePeerSecret = { secret },
+            onVirtualRequest = { _, _, _, _, _ -> RudpVirtualResponse(200, mapOf("content-type" to "application/json"), """{"ok":true}""".toByteArray()) },
+            brokers = specs,
+            customSocketFactory = plainSocket,
+            pingIntervalMs = 120L,
+            pongTimeoutMs = 80L,
+            watchdogIntervalMs = 40L,
+            maxIdleMs = 5000L
+        )
+        val client = MeshCloudRelay(
+            getLocalDeviceId = { "dev_watchdog_cli" },
+            getLocalMeshSecret = { secret },
+            getPeerSecrets = { listOf(secret) },
+            resolvePeerSecret = { secret },
+            brokers = specs,
+            customSocketFactory = plainSocket,
+            pingIntervalMs = 120L,
+            pongTimeoutMs = 80L,
+            watchdogIntervalMs = 40L,
+            maxIdleMs = 5000L
+        )
+        try {
+            host.start()
+            client.start()
+            Thread.sleep(200L)
+            assertEquals(2, connectionCount.get())
+
+            // Allow watchdog to detect missed PINGRESP and automatically reconnect
+            Thread.sleep(850L)
+            assertTrue("Expected watchdog reconnect, got ${connectionCount.get()}", connectionCount.get() >= 3)
+            assertTrue(host.waitForFreshConnection(2000L))
+            assertTrue(client.waitForFreshConnection(2000L))
+
+            val resp = client.requestPeerBlocking(
+                targetDeviceId = "dev_watchdog_host",
+                secret = secret,
+                path = "/mesh/ping",
+                timeoutMs = 4000L
+            )
+            assertEquals(200, resp.status)
+        } finally {
+            client.stop()
+            host.stop()
+            brokerRunning.set(false)
+            runCatching { brokerServer.close() }
+            runCatching { brokerPool.shutdownNow() }
+        }
+    }
 }

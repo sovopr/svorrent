@@ -57,6 +57,7 @@ export class MeshManager {
       onRemoteDownload,
       onPeerPaired: () => {
         this.discovery?.broadcastBeacon();
+        this.cloudRelay?.refreshSubscriptions();
       },
       onP2pSignal: async ({ callerDeviceId, publicUdpAddress }) => {
         const secret = this.identityStore.resolvePeerSecret(callerDeviceId);
@@ -128,6 +129,7 @@ export class MeshManager {
     this.awdlBridge = null;
     this._syncTimer = null;
     this._peerOnlineState = new Map(); // deviceId -> { online, transport, rttMs, capabilities, checkedAt }
+    this._beaconSyncAt = new Map(); // deviceId -> last background sync trigger ms
   }
 
   async start() {
@@ -145,13 +147,18 @@ export class MeshManager {
     this.relayClient.start();
 
     this.discovery.on('peer-discovered', (entry) => {
-      if (this.identityStore.getPeer(entry.deviceId)) {
-        this._peerOnlineState.set(entry.deviceId, {
-          online: true,
-          transport: entry.transport || 'lan',
-          rttMs: 2,
-          checkedAt: Date.now(),
-        });
+      if (!this.identityStore.getPeer(entry.deviceId)) return;
+      // Never fake "Nearby · Wi-Fi · 2 ms" from an unverified UDP beacon when TCP is AP-isolated
+      // or overwrite an active verified Cloud/P2P route; instead verify via a debounced background sync.
+      if (this.meshClient.isLanAddressBlocked(entry.deviceId, entry.address)) return;
+      const curState = this._peerOnlineState.get(entry.deviceId);
+      const alreadyVerifiedLan = curState?.online && ['lan', 'hotspot', 'usb'].includes(curState.transport);
+      if (alreadyVerifiedLan) return;
+      const now = Date.now();
+      const lastTry = this._beaconSyncAt.get(entry.deviceId) || 0;
+      if (now - lastTry > 15_000) {
+        this._beaconSyncAt.set(entry.deviceId, now);
+        this.syncPeer(entry.deviceId).catch(() => {});
       }
     });
 
@@ -393,10 +400,14 @@ export class MeshManager {
       let transport = 'offline';
       let rttMs = null;
 
-      if (nearby) {
+      const lanVerified = Boolean(cachedRoute && ['lan', 'hotspot', 'usb'].includes(cachedRoute.transport));
+      const lanBlocked = Boolean(nearby?.address && this.meshClient.isLanAddressBlocked(p.deviceId, nearby.address));
+      const syncRecentlyFailed = Boolean(onlineState && !onlineState.online && (Date.now() - onlineState.checkedAt < 65_000));
+
+      if (lanVerified) {
         online = true;
-        transport = nearby.transport || 'lan';
-        rttMs = cachedRoute?.rttMs ?? 2;
+        transport = cachedRoute.transport;
+        rttMs = cachedRoute.rttMs;
       } else if (punchedUdp) {
         online = true;
         transport = 'p2p';
@@ -409,6 +420,10 @@ export class MeshManager {
         online = true;
         transport = cachedRoute.transport;
         rttMs = cachedRoute.rttMs;
+      } else if (nearby && !lanBlocked && !syncRecentlyFailed) {
+        online = true;
+        transport = nearby.transport || 'lan';
+        rttMs = null;
       } else if (relayOnline) {
         online = true;
         transport = 'relay';

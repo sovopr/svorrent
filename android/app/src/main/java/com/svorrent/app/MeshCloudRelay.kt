@@ -41,7 +41,12 @@ class MeshCloudRelay(
     private val onVirtualRequest: ((method: String, path: String, headers: Map<String, String>, body: ByteArray, remoteIp: String) -> RudpVirtualResponse)? = null,
     private val brokers: List<CloudBrokerSpec> = DEFAULT_BROKERS,
     private val disabled: Boolean = false,
-    private val customSocketFactory: ((String, Int) -> Socket)? = null
+    private val customSocketFactory: ((String, Int) -> Socket)? = null,
+    private val onConnectionStateChanged: (() -> Unit)? = null,
+    private val pingIntervalMs: Long = 18_000L,
+    private val pongTimeoutMs: Long = 9_000L,
+    private val maxIdleMs: Long = 40_000L,
+    private val watchdogIntervalMs: Long = 5_000L
 ) {
     companion object {
         private val MAGIC = byteArrayOf(0x53, 0x56, 0x43, 0x31) // "SVC1"
@@ -193,6 +198,7 @@ class MeshCloudRelay(
     private val connections = ArrayList<BrokerConnection>()
     private val activeMeshTopics = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastSubscribeAt: Long = 0L
+    @Volatile private var lastPingTickAt: Long = 0L
     private val pairingListeners = ConcurrentHashMap<String, PairingListenerState>()
     private val pendingCalls = ConcurrentHashMap<String, PendingCall>()
     private val incomingReqs = ConcurrentHashMap<String, IncomingAssembly>()
@@ -224,12 +230,16 @@ class MeshCloudRelay(
 
     private inner class BrokerConnection(val spec: CloudBrokerSpec) {
         @Volatile var connected: Boolean = false
+        @Volatile var lastRxAt: Long = 0L
+        @Volatile var awaitingPongSince: Long = 0L
         private val stopped = AtomicBoolean(false)
+        private val forceFastReconnect = AtomicBoolean(false)
         private val writeLock = Any()
         private val packetIdGen = AtomicInteger(1)
         private val subscriptions = ConcurrentHashMap.newKeySet<String>()
         @Volatile private var socket: Socket? = null
         @Volatile private var output: OutputStream? = null
+        @Volatile private var loopThread: Thread? = null
         @Volatile private var connectLatch = CountDownLatch(1)
 
         fun start() {
@@ -239,11 +249,28 @@ class MeshCloudRelay(
 
         fun stop() {
             stopped.set(true)
+            val wasConnected = connected
             connected = false
+            awaitingPongSince = 0L
             runCatching { socket?.close() }
             socket = null
             output = null
+            loopThread?.interrupt()
             connectLatch.countDown()
+            if (wasConnected) runCatching { onConnectionStateChanged?.invoke() }
+        }
+
+        fun forceReconnect() {
+            if (stopped.get() || !started.get()) return
+            val wasConnected = connected
+            connected = false
+            awaitingPongSince = 0L
+            forceFastReconnect.set(true)
+            runCatching { socket?.close() }
+            socket = null
+            output = null
+            loopThread?.interrupt()
+            if (wasConnected) runCatching { onConnectionStateChanged?.invoke() }
         }
 
         fun waitConnected(timeoutMs: Long): Boolean {
@@ -262,6 +289,7 @@ class MeshCloudRelay(
                     out.flush()
                     true
                 } catch (_: Throwable) {
+                    forceReconnect()
                     false
                 }
             }
@@ -270,6 +298,12 @@ class MeshCloudRelay(
         fun subscribe(topic: String) {
             subscriptions.add(topic)
             if (connected) writeBytes(buildSubscribePacket(nextPid(), topic))
+        }
+
+        fun ensureSubscribed(topic: String): Boolean {
+            if (!subscriptions.add(topic)) return false
+            if (connected) writeBytes(buildSubscribePacket(nextPid(), topic))
+            return true
         }
 
         fun unsubscribe(topic: String) {
@@ -283,10 +317,22 @@ class MeshCloudRelay(
         }
 
         fun sendPing() {
-            if (connected) writeBytes(PINGREQ)
+            if (!connected) return
+            if (awaitingPongSince == 0L) awaitingPongSince = System.currentTimeMillis()
+            writeBytes(PINGREQ)
+        }
+
+        fun checkWatchdog(now: Long) {
+            if (!connected) return
+            val pongTimedOut = awaitingPongSince > 0L && (now - awaitingPongSince) >= pongTimeoutMs
+            val idleTimedOut = lastRxAt > 0L && (now - lastRxAt) >= maxIdleMs
+            if (pongTimedOut || idleTimedOut) {
+                forceReconnect()
+            }
         }
 
         private fun connectionLoop() {
+            loopThread = Thread.currentThread()
             var backoffMs = 1500L
             while (!stopped.get() && started.get()) {
                 var sock: Socket? = null
@@ -298,7 +344,7 @@ class MeshCloudRelay(
                     } else {
                         val raw = Socket()
                         raw.connect(InetSocketAddress(spec.host, spec.port), 8000)
-                        raw.soTimeout = 45_000
+                        raw.soTimeout = 35_000
                         val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
                         val s = sslFactory.createSocket(raw, spec.host, spec.port, true) as SSLSocket
                         val sslParams = s.sslParameters
@@ -317,6 +363,8 @@ class MeshCloudRelay(
                     while (!stopped.get() && started.get() && !sock.isClosed) {
                         val hdrByte = input.read()
                         if (hdrByte == -1) break
+                        lastRxAt = System.currentTimeMillis()
+                        awaitingPongSince = 0L
                         var mult = 1
                         var remLen = 0
                         var digits = 0
@@ -347,15 +395,26 @@ class MeshCloudRelay(
                         if (pktType == 2) {
                             // CONNACK
                             if (body.size >= 2 && body[1].toInt() == 0) {
+                                lastRxAt = System.currentTimeMillis()
+                                awaitingPongSince = 0L
                                 connected = true
                                 backoffMs = 1500L
+                                forceFastReconnect.set(false)
+                                var subOk = true
                                 for (t in subscriptions) {
-                                    writeBytes(buildSubscribePacket(nextPid(), t))
+                                    if (!writeBytes(buildSubscribePacket(nextPid(), t))) {
+                                        subOk = false
+                                        break
+                                    }
                                 }
+                                if (!subOk) break
                                 connectLatch.countDown()
+                                runCatching { onConnectionStateChanged?.invoke() }
                             } else {
                                 break
                             }
+                        } else if (pktType == 13) {
+                            // PINGRESP (already cleared awaitingPongSince & updated lastRxAt)
                         } else if (pktType == 3) {
                             // PUBLISH
                             if (body.size >= 2) {
@@ -372,15 +431,31 @@ class MeshCloudRelay(
                     }
                 } catch (_: Throwable) {
                 } finally {
+                    val wasConnected = connected
                     connected = false
+                    awaitingPongSince = 0L
                     output = null
                     runCatching { sock?.close() }
                     socket = null
+                    if (wasConnected) runCatching { onConnectionStateChanged?.invoke() }
                 }
 
                 if (!stopped.get() && started.get()) {
-                    try { Thread.sleep(backoffMs) } catch (_: InterruptedException) { break }
-                    backoffMs = min(20_000L, (backoffMs * 1.7).toLong())
+                    val fast = forceFastReconnect.getAndSet(false)
+                    val sleepMs = if (fast) {
+                        backoffMs = 1500L
+                        250L
+                    } else {
+                        backoffMs
+                    }
+                    try {
+                        Thread.sleep(sleepMs)
+                    } catch (_: InterruptedException) {
+                        if (stopped.get() || !started.get()) break
+                    }
+                    if (!fast) {
+                        backoffMs = min(20_000L, (backoffMs * 1.7).toLong())
+                    }
                 }
             }
         }
@@ -396,20 +471,49 @@ class MeshCloudRelay(
         }
         refreshSubscriptions()
         for (c in snapshotConnections()) c.start()
+        lastPingTickAt = System.currentTimeMillis()
 
         scheduler.scheduleAtFixedRate({
             runCatching {
                 val now = System.currentTimeMillis()
-                for (c in snapshotConnections()) c.sendPing()
+                val conns = snapshotConnections()
+                for (c in conns) c.checkWatchdog(now)
+                if (now - lastPingTickAt >= pingIntervalMs) {
+                    lastPingTickAt = now
+                    for (c in conns) c.sendPing()
+                }
                 incomingReqs.entries.removeIf { now - it.value.createdAt > 15_000L }
                 for ((tok, st) in pairingListeners) {
                     if (st.expiresAt <= now) {
-                        for (c in snapshotConnections()) c.unsubscribe(st.topic)
+                        for (c in conns) c.unsubscribe(st.topic)
                         pairingListeners.remove(tok)
                     }
                 }
             }
-        }, 20, 20, TimeUnit.SECONDS)
+        }, watchdogIntervalMs, watchdogIntervalMs, TimeUnit.MILLISECONDS)
+    }
+
+    fun onNetworkChanged() {
+        if (disabled || !started.get()) return
+        forceReconnectAll()
+    }
+
+    fun forceReconnectAll() {
+        if (!started.get()) return
+        for (c in snapshotConnections()) c.forceReconnect()
+    }
+
+    fun reconnectStaleOrAll(maxIdleMs: Long = 10_000L) {
+        if (!started.get()) return
+        val now = System.currentTimeMillis()
+        val conns = snapshotConnections()
+        val stale = conns.filter { !it.connected || it.awaitingPongSince > 0L || (now - it.lastRxAt) >= maxIdleMs }
+        val targets = if (stale.isNotEmpty()) stale else conns
+        for (c in targets) c.forceReconnect()
+    }
+
+    fun waitForFreshConnection(timeoutMs: Long = 3500L): Boolean {
+        return waitForAnyConnected(timeoutMs).isNotEmpty()
     }
 
     fun stop() {
@@ -459,9 +563,9 @@ class MeshCloudRelay(
         }
         var addedAny = false
         for (t in desired) {
-            if (activeMeshTopics.add(t)) {
-                addedAny = true
-                for (c in conns) c.subscribe(t)
+            if (activeMeshTopics.add(t)) addedAny = true
+            for (c in conns) {
+                if (c.ensureSubscribed(t)) addedAny = true
             }
         }
         if (addedAny) lastSubscribeAt = System.currentTimeMillis()
@@ -575,7 +679,9 @@ class MeshCloudRelay(
         body: ByteArray?,
         timeoutMs: Long
     ): RudpVirtualResponse {
-        val ready = snapshotConnections().filter { it.connected }
+        val ready = snapshotConnections()
+            .filter { it.connected }
+            .sortedByDescending { it.lastRxAt }
         if (ready.isEmpty()) throw IllegalStateException("No cloud relay broker connected")
 
         val meta = JSONObject().apply {
@@ -590,17 +696,30 @@ class MeshCloudRelay(
         val call = PendingCall(secret)
         pendingCalls[reqIdHex] = call
 
-        val primary = ready[0]
-        for (f in frames) primary.publish(reqTopic, f)
+        fun publishAll(broker: BrokerConnection): Boolean {
+            for (f in frames) {
+                if (!broker.publish(reqTopic, f)) return false
+            }
+            return true
+        }
 
-        val failoverFuture = if (ready.size > 1) {
+        val primary = ready[0]
+        val primaryOk = publishAll(primary)
+        var backupSent = false
+        if (!primaryOk && ready.size > 1) {
+            backupSent = true
+            publishAll(ready[1])
+        }
+
+        val failoverFuture = if (!backupSent && ready.size > 1) {
             val backup = ready[1]
+            val failoverDelay = min(if (frames.size == 1) 1400L else 2400L, timeoutMs / 2)
             scheduler.schedule({
                 val cur = pendingCalls[reqIdHex]
                 if (cur != null && cur.received == 0) {
-                    for (f in frames) backup.publish(reqTopic, f)
+                    publishAll(backup)
                 }
-            }, min(2400L, timeoutMs / 2), TimeUnit.MILLISECONDS)
+            }, failoverDelay, TimeUnit.MILLISECONDS)
         } else {
             null
         }

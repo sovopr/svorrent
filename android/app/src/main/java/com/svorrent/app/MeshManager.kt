@@ -267,7 +267,8 @@ object MeshManager {
             onVirtualRequest = { m, p, h, b, ip ->
                 val resp = handleVirtualMeshRequest(m, p, h, b, ip)
                 RudpVirtualResponse(resp.status, resp.headers, resp.body)
-            }
+            },
+            onConnectionStateChanged = { publishState() }
         )
         startPeerHttpServer()
         scope.launch { runCatching { p2pUdp?.start() } }
@@ -275,6 +276,7 @@ object MeshManager {
         startLocalProxyServer()
         startDiscoveryLoop()
         startRelayLoop()
+        registerNetworkChangeCallback()
         publishState()
 
         scope.launch {
@@ -464,6 +466,49 @@ object MeshManager {
             }
         }
         return (preferred + secondary).toList()
+    }
+
+    private val lanBlockedUntil = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val beaconSyncAt = ConcurrentHashMap<String, Long>()
+    @Volatile private var lastDefaultNetworkHandle: Long? = null
+
+    private fun isLanAddressBlocked(deviceId: String, address: String): Boolean {
+        val entry = lanBlockedUntil[deviceId] ?: return false
+        return entry.first == address && System.currentTimeMillis() < entry.second
+    }
+
+    private fun registerNetworkChangeCallback() {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val handle = runCatching { network.networkHandle }.getOrNull()
+                    val prev = lastDefaultNetworkHandle
+                    lastDefaultNetworkHandle = handle
+                    if (prev != null && prev != handle) {
+                        handleNetworkTransition()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    val handle = runCatching { network.networkHandle }.getOrNull()
+                    if (lastDefaultNetworkHandle != null && handle == lastDefaultNetworkHandle) {
+                        lastDefaultNetworkHandle = -1L
+                        handleNetworkTransition()
+                    }
+                }
+            })
+        }
+    }
+
+    private fun handleNetworkTransition() {
+        lanBlockedUntil.clear()
+        activeRoutes.clear()
+        cloudRelay?.onNetworkChanged()
+        scope.launch {
+            delay(900L)
+            runCatching { syncAllPeers(silent = true) }
+        }
     }
 
     private fun findLocalLanNetwork(): Network? {
@@ -1461,13 +1506,22 @@ object MeshManager {
         val existing = peers[remoteId]
         if (existing != null) {
             val newLans = if (address in existing.lanAddresses) existing.lanAddresses else (listOf(address) + existing.lanAddresses).take(8)
-            peers[remoteId] = existing.copy(
+            val updated = existing.copy(
                 deviceName = obj.optString("n", existing.deviceName).take(48),
-                lanAddresses = newLans,
-                online = true,
-                transport = transport,
-                lastSeenAt = System.currentTimeMillis()
+                lanAddresses = newLans
             )
+            peers[remoteId] = updated
+            // Never fake "Nearby · Wi-Fi · 2 ms" from an unverified UDP beacon when Campus Wi-Fi
+            // drops direct TCP or overwrite a verified Cloud/P2P route; verify TCP via debounced sync.
+            val alreadyVerifiedLan = existing.online && existing.transport in setOf("lan", "hotspot", "usb")
+            if (!alreadyVerifiedLan && !isLanAddressBlocked(remoteId, address)) {
+                val now = System.currentTimeMillis()
+                val lastTry = beaconSyncAt[remoteId] ?: 0L
+                if (now - lastTry > 15_000L) {
+                    beaconSyncAt[remoteId] = now
+                    scope.launch { runCatching { syncPeer(remoteId) } }
+                }
+            }
             publishState()
         }
     }
@@ -1715,11 +1769,16 @@ object MeshManager {
             return HttpResp(status, respHeaders, respBody)
         }
 
-        if (ep.isPrivateLan && findLocalLanNetwork() != null) {
+        val wifiNet = if (ep.isPrivateLan) findLocalLanNetwork() else null
+        if (wifiNet != null) {
             return try {
                 runOnce(preferWifi = true)
-            } catch (_: Throwable) {
-                // Fallback to default routing (handles local Hotspot / USB tether bridge where Wi-Fi client transport is inactive)
+            } catch (t: Throwable) {
+                // Only fall back to default routing when the default active network differs from Wi-Fi
+                // (e.g. local Hotspot / USB tether bridge); avoids double-waiting on blocked Campus Wi-Fi!
+                val cm = runCatching { appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
+                val activeNet = runCatching { cm?.activeNetwork }.getOrNull()
+                if (activeNet != null && activeNet == wifiNet) throw t
                 runOnce(preferWifi = false)
             }
         }
@@ -1731,7 +1790,8 @@ object MeshManager {
         val now = System.currentTimeMillis()
         val cached = if (!forceRefresh) activeRoutes[targetDeviceId]?.takeIf { now - it.verifiedAt < 45_000L } else null
         val nearby = nearbyPeers[targetDeviceId]?.takeIf { now - it.lastSeenAt < 15_000L }
-        if (!forceLocalOnly && cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null)) {
+        val lanIsBlocked = nearby != null && isLanAddressBlocked(targetDeviceId, nearby.address)
+        if (!forceLocalOnly && cached != null && (cached.transport in setOf("lan", "hotspot", "usb") || nearby == null || lanIsBlocked)) {
             return cached
         }
 
@@ -1764,9 +1824,13 @@ object MeshManager {
         for ((addr, tr) in lanCandidates) {
             val r = tryPing(addr, tr, lanTimeout)
             if (r != null) {
+                lanBlockedUntil.remove(targetDeviceId)
                 activeRoutes[targetDeviceId] = r
                 return r
             }
+        }
+        if (nearby != null) {
+            lanBlockedUntil[targetDeviceId] = nearby.address to (System.currentTimeMillis() + 45_000L)
         }
 
         if (forceLocalOnly) {
@@ -1866,32 +1930,39 @@ object MeshManager {
 
         // Tier 5: Built-In Zero-Config E2EE Cloud TLS Relay (works on 5G CGNAT, Campus Wi-Fi, Firewalls!)
         if (cloud != null) {
-            try {
-                val t0 = System.currentTimeMillis()
-                val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
-                val r = cloud.requestPeerBlocking(
-                    targetDeviceId = targetDeviceId,
-                    secret = secret,
-                    method = "GET",
-                    path = "/mesh/ping",
-                    headers = auth,
-                    timeoutMs = 5500L
-                )
-                if (r.status == 200) {
-                    val json = JSONObject(String(r.body, Charsets.UTF_8))
-                    val caps = json.optJSONObject("capabilities")
-                    val cloudRoute = PeerRoute(
-                        transport = "cloud",
-                        address = "cloud",
-                        rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
-                        hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
-                        verifiedAt = System.currentTimeMillis()
+            for (attempt in 0..1) {
+                try {
+                    val t0 = System.currentTimeMillis()
+                    val auth = MeshProtocol.createAuthHeaders(secret, "GET", "/mesh/ping", deviceId)
+                    val r = cloud.requestPeerBlocking(
+                        targetDeviceId = targetDeviceId,
+                        secret = secret,
+                        method = "GET",
+                        path = "/mesh/ping",
+                        headers = auth,
+                        timeoutMs = 5500L
                     )
-                    activeRoutes[targetDeviceId] = cloudRoute
-                    scope.launch { runCatching { attemptIceP2pUpgrade(targetDeviceId, secret) } }
-                    return cloudRoute
+                    if (r.status == 200) {
+                        val json = JSONObject(String(r.body, Charsets.UTF_8))
+                        val caps = json.optJSONObject("capabilities")
+                        val cloudRoute = PeerRoute(
+                            transport = "cloud",
+                            address = "cloud",
+                            rttMs = max(1, (System.currentTimeMillis() - t0).toInt()),
+                            hostSupportsTranscode = caps?.optBoolean("hlsTranscode", false) == true,
+                            verifiedAt = System.currentTimeMillis()
+                        )
+                        activeRoutes[targetDeviceId] = cloudRoute
+                        scope.launch { runCatching { attemptIceP2pUpgrade(targetDeviceId, secret) } }
+                        return cloudRoute
+                    }
+                } catch (_: Throwable) {
                 }
-            } catch (_: Throwable) {
+                if (attempt == 0) {
+                    // Self-heal stale half-open TLS sockets after Wi-Fi / Hotspot / 5G transition or Doze
+                    cloud.reconnectStaleOrAll(10_000L)
+                    if (!cloud.waitForFreshConnection(3500L)) break
+                }
             }
         }
 
@@ -2288,12 +2359,11 @@ object MeshManager {
             )
             persistIdentityAndPeers()
         } catch (_: Throwable) {
-            val nearby = nearbyPeers[targetDeviceId]?.takeIf { System.currentTimeMillis() - it.lastSeenAt < 15_000L }
             val punched = p2pUdp?.getPunchedPeer(targetDeviceId)
             peers[targetDeviceId] = existing.copy(
-                online = nearby != null || punched != null,
-                transport = nearby?.transport ?: (if (punched != null) "p2p" else "offline"),
-                rttMs = if (nearby != null) 2 else punched?.rttMs
+                online = punched != null,
+                transport = if (punched != null) "p2p" else "offline",
+                rttMs = punched?.rttMs
             )
         }
         publishState()

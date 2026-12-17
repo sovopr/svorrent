@@ -652,7 +652,7 @@ fun DevicesScreen(
                             MeshActionButton(
                                 label = if (isBuffering) (if (forceLocalServer) "Connecting…" else "Buffering…") else (if (forceLocalServer) "Stream local" else "Stream"),
                                 primary = true,
-                                enabled = (peer.online || forceLocalServer) && !isBuffering,
+                                enabled = !isBuffering,
                                 icon = { Icon(Icons.Outlined.PlayArrow, null, tint = Color.White, modifier = Modifier.size(14.dp)) },
                                 onClick = {
                                     busyKey = streamKey

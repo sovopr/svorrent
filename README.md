@@ -28,7 +28,7 @@ Svorrent runs across desktop and mobile with a shared encrypted **Devices Mesh**
 | **Windows (x64)** | [**`Svorrent-Setup.exe`**](https://github.com/sovopr/svorrent/releases/latest/download/Svorrent-Setup.exe) · [Portable `.zip`](https://github.com/sovopr/svorrent/releases/latest/download/Svorrent-Windows-x64-Portable.zip) | ~42.7 MB | NSIS installer with Desktop & Start Menu shortcuts, plus portable ZIP build. |
 | **Linux (x64 / arm64)** | [Run from Source (`Node.js 22+`)](#linux) | Source | Full backend + Web UI (`http://localhost:3001`), multi-interface socket bonding, VLC launch, and Devices Mesh. |
 | **Android** | [**`Svorrent.apk`**](https://github.com/sovopr/svorrent/releases/latest/download/Svorrent.apk) · [Rolling `main-latest`](https://github.com/sovopr/svorrent/releases/download/main-latest/Svorrent.apk) | ~47.3 MB | Native Jetpack Compose + `libtorrent4j` C++ app with Wi-Fi + 5G/LTE bonding, camera QR pairing, and in-app updates. |
-| **iOS / iPadOS (16.0+)** | [**`Svorrent.ipa`**](https://github.com/sovopr/svorrent/releases/download/ios-main/Svorrent.ipa) *(Rolling `ios-main`)* | ~1.6 MB | Unsigned `arm64` native SwiftUI IPA for SideStore, AltStore, Sideloadly, or TrollStore — full Mesh, VLC/Infuse handoff, Send-to-Mac/PC, and on-device BitTorrent. |
+| **iOS / iPadOS (16.0+)** | [**`Svorrent.ipa`**](https://github.com/sovopr/svorrent/releases/latest/download/Svorrent.ipa) · [Rolling `ios-main`](https://github.com/sovopr/svorrent/releases/download/ios-main/Svorrent.ipa) | ~1.6 MB | Unsigned `arm64` native SwiftUI IPA for SideStore, AltStore, Sideloadly, or TrollStore — AirDrop P2P (`AWDL`) Remux streaming, full Mesh, VLC/Infuse handoff, Send-to-Mac/PC, and in-app updates. |
 
 Tagged releases include `SHA256SUMS.txt` and support SHA-256-verified in-app updates from GitHub Releases as well as continuous repository code integration from `main` (staged self-testing before prompting **Restart & Integrate** on desktop, rolling `main-latest` APK builds on Android, and rolling `ios-main` IPA builds on iOS).
 
@@ -37,7 +37,7 @@ Tagged releases include `SHA256SUMS.txt` and support SHA-256-verified in-app upd
 #### macOS
 - Apple Silicon (`arm64`) disk image (`Svorrent.dmg`); Intel Macs can run directly from source using the Node.js workflow below.
 - Drag `Svorrent.app` into `/Applications` and launch it. Because builds are ad-hoc signed rather than notarized, if macOS blocks first launch, right-click `Svorrent.app` -> **Open** (or run `xattr -dr com.apple.quarantine /Applications/Svorrent.app`).
-- Runs locally on `http://localhost:3001`, opens in your default browser, and supports native Android USB tethering (`svorrent-tetherd`) and iPhone USB Hotspot bonding.
+- Runs locally on `http://localhost:3001`, opens in your default browser, and supports native Android USB tethering (`svorrent-tetherd`), iPhone USB Hotspot bonding, and the native Apple Peer-to-Peer Wi-Fi bridge (`svorrent-awdl`) for direct Mac-to-iPhone/iPad streaming.
 
 #### Windows
 - Install via `Svorrent-Setup.exe` or extract `Svorrent-Windows-x64-Portable.zip` and run `Svorrent.exe`.
@@ -65,7 +65,7 @@ Tagged releases include `SHA256SUMS.txt` and support SHA-256-verified in-app upd
 - **Sideloadly**: Connect your iPhone/iPad to macOS or Windows, drag `Svorrent.ipa` into Sideloadly, enter your Apple ID, and click **Start**.
 - **TrollStore**: Open `Svorrent.ipa` directly in TrollStore (permanent install, no 7-day refresh required).
 - On first launch, allow **Local Network** (for same-Wi-Fi/Hotspot direct streaming) and **Camera** (for scanning pairing QR codes).
-- Full feature parity across 5 tabs (**Homepage**, **Search**, **Downloads**, **Devices**, **Networks**): crisp Retina Spotlight + Trending Releases, poster-first Search, persistent Download History, full Devices Mesh (LAN + P2P UDP + Cloud E2EE TLS) defaulting to untouched **Original (Native)** Remux playback in **VLC / Infuse / Outplayer / AVPlayer**, Google Pay-style instant QR capture with haptics & sound, **Save to iOS Files**, **Remote Cast**, **Send to Mac/PC**, pure-Swift on-device BitTorrent engine, and in-app update notifications with 1-tap SideStore/AltStore/TrollStore handoff.
+- Full feature parity across 5 tabs (**Homepage**, **Search**, **Downloads**, **Devices**, **Networks**): crisp Retina Spotlight + Trending Releases, poster-first Search, persistent Download History, full Devices Mesh (**AirDrop P2P / AWDL**, LAN, P2P UDP, and self-healing Cloud E2EE TLS) with **`Force local`** mode defaulting to untouched **Original (Native)** Remux playback in **VLC / Infuse / Outplayer / AVPlayer**, instant QR capture with haptics & sound, **Save to iOS Files**, **Remote Cast**, **Send to Mac/PC**, pure-Swift on-device BitTorrent engine, and in-app update notifications with 1-tap SideStore/AltStore/TrollStore handoff.
 
 ---
 
@@ -79,8 +79,10 @@ Clicking **Homepage** or the **svorrent** brand mark opens the curated trending 
 
 ![Homepage Trending Interface](docs/screenshots/homepage.webp)
 
-### 2. Federated Torrent Search Engine
-The search interface aggregates results across multiple indexers and scrapers with bounded request timeouts and DNS-over-HTTPS (DoH) fallback:
+### 2. Poster-First & Federated Torrent Search Engine
+The search interface combines a clean **Poster-First Movie & TV picker** with concurrent multi-indexer scraping, live tracker verification, and DNS-over-HTTPS (DoH) fallback:
+- **Poster-First Movie & TV Discovery**: Searching a movie or TV title first displays matching poster cards with release year and media type; clicking a title reveals all verified releases for that title, while technical queries (e.g., `2160p remux`, `S01E01`, hashes) jump straight to torrents (with a **Search torrents directly** shortcut anytime).
+- **Live Tracker Health Verification & Dead/Fake Filtering**: Runs live BEP-15 UDP tracker scrapes (`tracker-scrape.js`) to confirm real peer counts and automatically hides dead 0-seeder releases and suspected fake/malware uploads, keeping results clean and monochrome.
 - **Intelligent Movie-First Relevance Ranking**: Ranks genuine video releases and movies ahead of game repacks, cracks, and small scrap files, with resolution-aware scoring (`2160p` / `1080p`).
 - **Progressive Streaming & Dual DoH Racing**: Results stream into the UI progressively as each provider responds. Pre-warmed dual DNS-over-HTTPS (Cloudflare `1.1.1.1` and Google `8.8.8.8`) with Happy-Eyeballs socket racing and host circuit breakers bypasses ISP blocking with minimal latency.
 - **Federated Multi-Source Indexers**: Concurrently queries **BitSearch**, **The Pirate Bay**, **Knaben**, **Torrents.csv**, and **Nyaa** RSS.
@@ -89,7 +91,7 @@ The search interface aggregates results across multiple indexers and scrapers wi
 - **Title & Release Deduplication**: Duplicate releases across indexers are merged by info hash and normalized titles, preserving the highest seed/leech counts while filtering scraper fragments.
 - **Persistent Downloaded Status & One-Click Re-Download**: Tracks completed downloads indefinitely in `~/.svorrent/download-history.json`, surviving app restarts and manual file deletions. Homepage and Search results automatically tag previously downloaded releases with a dedicated **Downloaded** badge and provide a single-click **Download again** button with automatic magnet and hash recovery.
 
-![Search Interface](docs/screenshots/search.webp)
+![Poster-First Search Interface](docs/screenshots/search.webp)
 
 ### 3. Downloads Manager & Streaming Controls
 The downloads dashboard manages active and completed transfers, supports an **Auto-stop seeding** toggle directly in the header, and can open a playable local video in VLC or your system's default media player.
@@ -141,7 +143,7 @@ Svorrent distributes outgoing peer connections across multiple local network int
 - **iOS Hotspot UDP Keepalive**: Proactive background UDP heartbeats prevent iOS cellular hotspots from dropping during active peer connections.
 - **Android USB Tethering (macOS)**: Native `svorrent-tetherd` service automatically manages RNDIS virtual interface binding and DHCP configuration.
 - **Per-Adapter Controls & Live Telemetry**: Toggle routing per interface on the fly with live download and upload sparklines, peak speed tracking, traffic share percentages, and session data counters.
-- **In-App Updates & Continuous Code Integration**: The **Application** section displays the bundled release version immediately, checks for both tagged GitHub Releases and recent commits on `main`, streams update archives with live MB/percentage telemetry (automatically recovering missing cache directories and resetting stale progress on failure), verifies new code in a background staging directory (`node --check` + automated test suite), and prompts **Restart & Integrate** when ready.
+- **In-App Updates & Continuous Code Integration**: The **Application** section displays the bundled release version immediately, checks for both tagged GitHub Releases and recent commits on `main`, streams update archives with live MB/percentage telemetry (automatically recovering missing cache directories and resetting stale progress on failure), compiles macOS native helpers (`svorrent-tetherd` and `svorrent-awdl`), verifies new code in a background staging directory (`node --check` + automated test suite), and prompts **Restart & Integrate** when ready.
 
 #### iPhone USB tethering on macOS
 
@@ -151,13 +153,21 @@ With Personal Hotspot enabled on the unlocked iPhone, connect a data-capable USB
 
 ### 5. Cross-Device Mesh (Watch Anywhere)
 Link your Mac, Windows PC, Linux host, Android phone, and iPhone/iPad into a private, zero-account personal media mesh:
-- **QR & Pairing Code Linking**: Scan the QR code shown in **Devices -> Link a device** using Svorrent's native camera scanner on Android or iOS, or paste the `SV1-...` pairing code between desktops. Pairing establishes per-device HMAC-SHA256 request authentication and a shared 256-bit mesh secret.
-- **Automatic 5-Tier Routing**:
-  1. **Direct LAN / Hotspot (`~2 ms`)**: Discovers nearby devices automatically over UDP multicast (`239.255.77.83:51591`) for full-bitrate, zero-transcode streaming on the same Wi-Fi or personal hotspot.
-  2. **Direct P2P UDP Hole-Punching (`SVU1`)**: Uses RFC 5389 STUN external endpoint discovery, BEP-15 UDP tracker rendezvous, and ICE-style simultaneous hole-punching (`POST /mesh/p2p/signal`) with selective-repeat NACK recovery to connect directly across different networks.
-  3. **Zero-Config Outbound TLS Cloud E2EE Relay (`SVC1`)**: Automatically falls back when cellular CGNAT or strict campus/corporate firewalls block direct UDP, tunneling AES-256-GCM encrypted frames (`[12B nonce][16B tag][ciphertext]`) outbound over TLS 1.3 (`port 8883`) so devices pair and stream across any two internet connections with zero router port forwarding.
-  4. **Custom Remote Endpoint / Relay**: Optional self-hosted HTTPS relay or WireGuard/Tailscale remote URL override.
-- **External Player Streaming & Adaptive Buffering**: Streams through a local disk-backed pre-buffering HTTP proxy straight into **VLC**, **Infuse**, **Outplayer**, **MPV**, or the built-in player, with automatic bandwidth probing and optional FFmpeg hardware HLS transcoding on constrained remote links.
+
+![Cross-Device Mesh Interface](docs/screenshots/devices.webp)
+
+- **Instant QR & Pairing Code Linking**: Scan the QR code shown in **Devices -> Link device** using Svorrent's native camera scanner on iOS or Android — with immediate haptic vibration, confirmation chime, and capture lock so you do not need to keep aiming the camera during pairing — or paste the `SV1-...` pairing code between desktops. Pairing establishes per-device HMAC-SHA256 request authentication and a shared 256-bit mesh secret.
+
+![Device QR and Pairing Code Modal](docs/screenshots/devices_pair.webp)
+
+- **Automatic Multi-Tier Routing & Self-Healing Transport**:
+  1. **AirDrop-Grade Apple Peer-to-Peer Wi-Fi (`AWDL`)**: On macOS <-> iOS/iPadOS, the native `svorrent-awdl` bridge and `MeshAwdlTransport` form a direct peer-to-peer Wi-Fi link (`awdl0`, 200–600 Mbps) that bypasses client-isolated campus, office, or hotel Wi-Fi routers completely to stream 4K Blu-ray Remuxes at untouched native bitrate.
+  2. **Zero-Copy Direct LAN / Hotspot (`~2 ms`)**: Discovers nearby devices over UDP multicast (`239.255.77.83:51591`) and mints short-lived 256-bit local stream tokens (`POST /mesh/direct/token`) so VLC/Infuse plays directly from the host at full native bitrate with zero proxy buffering delay.
+  3. **Direct P2P UDP Hole-Punching (`SVU1`)**: Uses RFC 5389 STUN external endpoint discovery, BEP-15 UDP tracker rendezvous, and ICE-style simultaneous hole-punching (`POST /mesh/p2p/signal`) with selective-repeat NACK recovery across different networks.
+  4. **Self-Healing Outbound TLS 1.3 Cloud E2EE Relay (`SVC1`)**: Automatically falls back when 5G CGNAT or strict firewalls block direct LAN/UDP, tunneling AES-256-GCM encrypted frames (`[12B nonce][16B tag][ciphertext]`) outbound over TLS 1.3 (`port 8883`) across redundant brokers (`hivemq`, `emqx`). Protected by a 5-second `PINGRESP` watchdog, instant write-failure tear-down, OS network-switch / wake-from-sleep reconnects, and blocked-LAN cooldowns so AP-isolated UDP beacons never poison the Cloud route cache.
+  5. **Custom Remote Endpoint / Relay**: Optional self-hosted HTTPS relay or WireGuard/Tailscale remote URL override.
+- **`Force local` Mode**: Toggle **Force local** on Desktop, Android, or iOS to require direct local native streaming (`AWDL` / Wi-Fi / Hotspot) at untouched original bitrate with zero cloud fallback and live transport confirmation toasts.
+- **Deterministic Remote Buffering & Adaptive HLS Transcoding**: Streams directly into **VLC**, **Infuse**, **Outplayer**, **MPV**, or the built-in player. Remote links measure sustained throughput, enforce a conservative bitrate ceiling (`<=65%` of sustained link capacity), pre-buffer 4 HLS segments (16s) in parallel before player launch with 8-segment (32s) lookahead, and scale remote original-file read-ahead up to 128 MB.
 - **Save Offline, Remote Cast & Send to Mac/PC**: Copy any movie locally (`~/Downloads/Svorrent`, Android Downloads, or iOS Files), cast playback to another paired device's player with cross-device resume sync, or tap **Send to Mac/PC** from iOS search results to queue a magnet directly on your home computer (`POST /mesh/remote/download`).
 
 ---
@@ -168,19 +178,22 @@ Link your Mac, Windows PC, Linux host, Android phone, and iPhone/iPad into a pri
 svorrent/
 ├── backend/
 │   ├── server.js                # Express REST API and Torrent engine orchestration
+│   ├── awdl/                    # Native macOS AirDrop P2P Wi-Fi bridge (svorrent-awdl.swift)
 │   ├── bin/                     # Native compiled daemons and shared libraries
+│   │   ├── svorrent-awdl        # Compiled macOS AWDL peer-to-peer Bonjour bridge
 │   │   ├── svorrent-tetherd     # Native background tethering daemon
 │   │   ├── libtetherkit*.dylib  # TetherKit C ABI library and symlinks
-│   │   └── libusb-1.0.0.dylib  # USB dependency
+│   │   └── libusb-1.0.0.dylib   # USB dependency
 │   ├── tether/                  # C++ tether daemon source (RNDIS / libusb)
 │   ├── lib/
-│   │   ├── indexer.js           # Trending discovery aggregator, artwork proxy & multi-source consensus
+│   │   ├── indexer.js           # Trending discovery aggregator, poster-first catalog & fake/dead filtering
+│   │   ├── tracker-scrape.js    # Live BEP-15 UDP tracker health verification & peer count scraping
 │   │   ├── search.js            # Federated scraper engine (BitSearch, TPB, Knaben, Torrents.csv, Nyaa)
 │   │   ├── history.js           # Persistent download history store & completed hash/title lookup
 │   │   ├── reconcile.js         # Manual disk deletion detection & stale torrent handle cleanup
 │   │   ├── networks.js          # Throughput-weighted socket bonding & adapter telemetry
 │   │   ├── torrents.js          # Swarm pipeline accelerator, rolling frontier & pause recovery
-│   │   ├── updater.js           # In-app release & continuous repo code updater with self-tests
+│   │   ├── updater.js           # In-app release & continuous repo code updater with native helper builds
 │   │   ├── playability.js       # Buffer-free streaming math, MP4 atom checks & EMA smoothing
 │   │   ├── browser-adoption.js  # Copy-on-Write adoption of interrupted browser downloads
 │   │   ├── session.js           # Atomic bitfield checkpointing and recovery
@@ -191,8 +204,8 @@ svorrent/
 │   │   ├── doh.js               # DNS-over-HTTPS anti-censorship lookup
 │   │   ├── trackers.js          # Dynamic public tracker fallback lists
 │   │   ├── archive.js           # Torrent metadata storage
-│   │   └── mesh-*.js            # Devices Mesh (crypto, LAN discovery, P2P UDP, Cloud E2EE TLS, proxy, HLS transcode)
-│   ├── test/                    # 108 unit & regression tests (discovery, reconcile, mesh LAN/P2P/Cloud, updater)
+│   │   └── mesh-*.js            # Devices Mesh (crypto, AWDL, LAN, P2P UDP, self-healing Cloud E2EE, proxy, HLS)
+│   ├── test/                    # 112 unit & regression tests (discovery, scrape, reconcile, mesh, updater)
 │   └── scripts/
 │       ├── install-tetherd.sh   # Launchd service installer for macOS
 │       ├── uninstall-tetherd.sh # Service uninstaller
@@ -239,19 +252,22 @@ svorrent/
 ├── ios/                         # Native iOS / iPadOS Client (SwiftUI + CryptoKit + Network.framework)
 │   ├── project.yml                           # XcodeGen spec for Svorrent (iOS 16.0+) & SvorrentTests
 │   ├── Svorrent/
-│   │   ├── SvorrentApp.swift                 # App entry, tab shell, deep links (svorrent://, magnet:)
+│   │   ├── SvorrentApp.swift                 # App entry, 5-tab shell, deep links (svorrent://, magnet:)
 │   │   ├── Theme.swift                       # Monochrome dark design tokens & shared UI primitives
 │   │   ├── BackgroundKeepAlive.swift         # Silent AVAudioEngine keepalive for background VLC/Infuse proxy
+│   │   ├── IosAutoUpdater.swift              # Rolling ios-main & tagged release checker with SideStore/AltStore handoff
+│   │   ├── DownloadHistoryStore.swift        # Persistent completed-download history & Downloaded badge sync
 │   │   ├── Mesh/
 │   │   │   ├── MeshProtocol.swift            # CryptoKit HMAC-SHA256, AES-256-GCM envelopes & stream planner
-│   │   │   ├── MeshCloudRelay.swift          # Pure-Swift MQTT over Network.framework TLS 1.3 (SVC1)
+│   │   │   ├── MeshAwdlTransport.swift       # Apple Peer-to-Peer Wi-Fi (AWDL) pure-awdl0 direct transport
+│   │   │   ├── MeshCloudRelay.swift          # Self-healing MQTT over Network.framework TLS 1.3 (SVC1 + watchdog)
 │   │   │   ├── MeshP2pUdp.swift              # BSD UDP hole-punching (SVU1), STUN & BEP-15 rendezvous
-│   │   │   └── MeshManager.swift             # Peer HTTP server, localhost stream proxy, Save to Files & Cast
+│   │   │   └── MeshManager.swift             # Peer HTTP server, zero-copy direct stream, Force local, Save & Cast
 │   │   ├── Discovery/SearchRepository.swift  # Trending Homepage, IMDb poster-first search & federated scrapers
 │   │   ├── Torrent/
 │   │   │   ├── Bencode.swift                 # Pure-Swift BEP-3 Bencode parser & encoder
 │   │   │   └── SwiftTorrentEngine.swift      # Pure-Swift sequential BitTorrent engine (BEP-3/9/10/15)
-│   │   └── UI/                               # HomepageView, SearchView, DownloadsView, DevicesView, QrScannerView, PlayerLauncher
+│   │   └── UI/                               # HomepageView, SearchView, DownloadsView, DevicesView, NetworksView, QrScannerView, PlayerLauncher
 │   └── SvorrentTests/MeshSystemTests.swift   # XCTest suite (HMAC, AES-GCM, SVC1, SVU1 10% loss, STUN, Bencode)
 └── scripts/
     ├── build-dmg.sh                 # macOS .app bundle and compressed DMG builder
@@ -389,7 +405,7 @@ The native Android client mirrors desktop capability through an unmanaged C++ Bi
 ```mermaid
 flowchart TD
     subgraph UI["1. Mobile Presentation Layer (Jetpack Compose)"]
-        Screens["<b>Material 3 Composable UI</b><br/>HomepageTab · SearchTab · DownloadsTab · NetworksTab"]
+        Screens["<b>Material 3 Composable UI</b><br/>Homepage · Search · Downloads · Devices (Mesh & QR) · Networks"]
     end
 
     subgraph ServiceLayer["2. Foreground Service & Lifecycle Manager"]
@@ -432,12 +448,12 @@ The native iOS/iPadOS client is written in pure Swift (`SwiftUI`, `CryptoKit`, `
 ```mermaid
 flowchart TD
     subgraph UI["1. iOS Presentation Layer (SwiftUI)"]
-        Tabs["<b>Native Monochrome Dark UI</b><br/>HomepageView · SearchView · DownloadsView · DevicesView · QrScannerView"]
+        Tabs["<b>Native Monochrome Dark UI</b><br/>Homepage · Search · Downloads · Devices (Mesh & QR) · Networks & Updater"]
     end
 
     subgraph MeshLayer["2. Cross-Device Mesh & Streaming Proxy"]
-        MeshMgr["<b>MeshManager</b><br/>Embedded Peer HTTP Server :51590 · Localhost Buffered Proxy · Remote Cast & Send-to-Mac/PC"]
-        Transports["<b>5-Tier Mesh Transports</b><br/>LAN Multicast · Direct P2P UDP (SVU1 + STUN) · Outbound TLS 1.3 Cloud E2EE (SVC1)"]
+        MeshMgr["<b>MeshManager</b><br/>Peer HTTP Server :51590 · Zero-Copy Local Stream · Force local · Cast & Send-to-Mac/PC"]
+        Transports["<b>Multi-Tier Mesh Transports</b><br/>AirDrop P2P (AWDL) · LAN Multicast · Direct P2P UDP (SVU1) · Self-Healing Cloud E2EE (SVC1)"]
         KeepAlive["<b>BackgroundKeepAlive</b><br/>Silent AVAudioEngine session keeping localhost proxy live during external playback"]
     end
 
@@ -502,9 +518,9 @@ Prioritizes download pieces to enable instant, buffer-free video playback:
 | :--- | :--- |
 | Core Protocol & Swarm | WebTorrent (Desktop/Linux), `libtorrent4j` (Android C++), Pure-Swift BEP-3/9/10/15 engine (iOS), DHT, 2.5× dynamic block pipeline accelerator, rolling critical frontier |
 | Desktop & Mobile Clients | macOS `.dmg` (~47 MB) & Windows installer/portable (~43 MB) with bundled Node.js runtime, Linux native Node.js 22+ runtime, Jetpack Compose Android `.apk` (~47 MB), and native SwiftUI iOS `.ipa` (~1.6 MB unsigned) |
-| Cross-Device Mesh | QR & `SV1-` pairing, HMAC-SHA256 auth, AES-256-GCM E2EE envelopes, LAN multicast discovery, Direct P2P UDP (`SVU1` + STUN + BEP-15), Zero-Config Outbound TLS 1.3 Cloud Relay (`SVC1`), adaptive HLS transcoding, Remote Cast & Send-to-Mac/PC |
-| In-App Updater & Rolling Builds | SHA-256 release verification + continuous `main` branch code integration (Desktop), rolling `main-latest` APK with in-app installer (Android), and rolling `ios-main` IPA builds (iOS) |
-| Search & Discovery | Federated multi-source search (BitSearch, The Pirate Bay, Knaben, Torrents.csv, Nyaa) + Poster-first IMDb grouping + Multi-source Trending Homepage (`extto.org`, Knaben, TPB, EZTV, Nyaa) with quality/tag filters, persistent download history & DoH anti-censorship |
+| Cross-Device Mesh | Instant haptic QR & `SV1-` pairing, HMAC-SHA256 auth, AES-256-GCM E2EE envelopes, Apple AirDrop P2P Wi-Fi (`AWDL`), zero-copy local stream tokens, `Force local` mode, LAN multicast discovery, Direct P2P UDP (`SVU1` + STUN + BEP-15), self-healing Outbound TLS 1.3 Cloud Relay (`SVC1` + `PINGRESP` watchdog), deterministic HLS pre-buffering, Remote Cast & Send-to-Mac/PC |
+| In-App Updater & Rolling Builds | SHA-256 release verification + continuous `main` branch code integration with native macOS helper builds (Desktop), rolling `main-latest` APK with in-app installer (Android), and rolling `ios-main` IPA + SideStore/AltStore JSON feed (iOS) |
+| Search & Discovery | Poster-first IMDb title picker + federated multi-source search (BitSearch, The Pirate Bay, Knaben, Torrents.csv, Nyaa) + live BEP-15 tracker verification & fake/dead filtering + Multi-source Trending Homepage (`extto.org`, Knaben, TPB, EZTV, Nyaa) with quality/tag filters, persistent download history & DoH anti-censorship |
 | Network Routing & Bonding | Throughput-weighted multi-interface OS socket binding (macOS/Windows/Linux) & Android ConnectivityManager multi-network socket bonding (Wi-Fi + 5G/LTE) |
 | Streaming Readiness Engine | ffprobe metadata extraction + MP4 `moov` atom inspection + dynamic buffer equation with EMA smoothing + local VLC / Infuse / Outplayer / AVPlayer handoff |
 | Swarm Telemetry | Piece bitfield availability heatmap, per-interface breakdown, and interactive vector SVG map |

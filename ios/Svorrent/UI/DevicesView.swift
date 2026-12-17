@@ -352,7 +352,7 @@ struct DevicesView: View {
                                     }
 
                                     HStack(spacing: 8) {
-                                        SvorrentActionButton(title: isBuffering ? (forceLocalServer ? "Connecting local…" : "Buffering…") : (forceLocalServer ? "Stream local" : "Stream"), systemImage: "play.fill", primary: true, disabled: (!peer.online && !forceLocalServer) || isBuffering) {
+                                        SvorrentActionButton(title: isBuffering ? (forceLocalServer ? "Connecting local…" : "Buffering…") : (forceLocalServer ? "Stream local" : "Stream"), systemImage: "play.fill", primary: true, disabled: isBuffering) {
                                             busyKey = key
                                             Task {
                                                 do {

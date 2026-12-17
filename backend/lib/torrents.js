@@ -268,6 +268,287 @@ export function updateStreamingWindow(torrent, targetBufferBytes = 96 * 1024 * 1
   torrent._streamingSelection = { from: nextFrom, to: nextTo };
 }
 
+export function formatPeerAddr(remoteAddress, remotePort) {
+  if (!remoteAddress || !remotePort) return null;
+  const clean = String(remoteAddress).trim().replace(/^::ffff:/i, '');
+  if (!clean) return null;
+  return clean.includes(':') && !clean.startsWith('[')
+    ? `[${clean}]:${remotePort}`
+    : `${clean}:${remotePort}`;
+}
+
+export function installAggressivePeerDiscovery(
+  torrent,
+  {
+    client = null,
+    numwant = 200,
+    maxQueuedPeers = 600,
+    maxDrainBurst = 24,
+    fastConnectTimeoutMs = 2800,
+    fastHandshakeTimeoutMs = 10000,
+    failCooldownMs = 60000,
+    disablePublicDiscovery = false,
+  } = {}
+) {
+  if (!torrent || torrent._aggressiveDiscoveryInstalled) return;
+  torrent._aggressiveDiscoveryInstalled = true;
+
+  const failedCooldown = new Map();
+  const timers = new Set();
+  const intervals = new Set();
+  let lastTrackerBoostAt = Date.now();
+
+  const recordFailedPeer = (addr) => {
+    if (typeof addr !== 'string' || !addr) return;
+    const now = Date.now();
+    failedCooldown.set(addr, now);
+    if (failedCooldown.size > 4000) {
+      for (const [key, ts] of failedCooldown) {
+        if ((now - ts) >= failCooldownMs || failedCooldown.size > 3000) {
+          failedCooldown.delete(key);
+        }
+        if (failedCooldown.size <= 3000) break;
+      }
+    }
+  };
+
+  const attachTrackerNumwant = () => {
+    const tracker = torrent.discovery?.tracker;
+    if (!tracker || tracker._svorrentNumwantHooked || typeof tracker._defaultAnnounceOpts !== 'function') {
+      return;
+    }
+    tracker._svorrentNumwantHooked = true;
+    const origDefaultOpts = tracker._defaultAnnounceOpts.bind(tracker);
+    tracker._defaultAnnounceOpts = (opts = {}) => {
+      const next = origDefaultOpts(opts);
+      if (next && (!next.numwant || next.numwant < numwant)) {
+        next.numwant = numwant;
+      }
+      return next;
+    };
+  };
+
+  attachTrackerNumwant();
+  if (typeof torrent.once === 'function') {
+    torrent.once('infoHash', () => {
+      attachTrackerNumwant();
+      queueMicrotask(attachTrackerNumwant);
+    });
+    torrent.once('trackerAnnounce', attachTrackerNumwant);
+  }
+
+  // 1. Prioritize fresh live peers (PEX / LSD / manual / untried tracker & DHT),
+  //    skip recently failed peers while fresh ones wait, and cap queue size to prevent
+  //    thousands of dead peers from starving newly discovered seeders.
+  if (typeof torrent._addPeer === 'function') {
+    const origAddPeer = torrent._addPeer;
+    torrent._addPeer = function (peer, type, source) {
+      if (typeof peer === 'string' && source !== 'manual' && (this._queue?.length || 0) >= 20) {
+        const lastFail = failedCooldown.get(peer);
+        if (lastFail && (Date.now() - lastFail) < failCooldownMs) {
+          return null;
+        }
+      }
+
+      const newPeer = origAddPeer.call(this, peer, type, source);
+      if (!newPeer || typeof peer !== 'string') return newPeer;
+
+      if (!newPeer._svorrentFailureHooked && typeof newPeer.destroy === 'function') {
+        newPeer._svorrentFailureHooked = true;
+        const origDestroy = newPeer.destroy.bind(newPeer);
+        newPeer.destroy = (err) => {
+          const wasConnected = Boolean(newPeer.connected);
+          const hadHandshake = Boolean(newPeer._handshakeDone);
+          const peerAddr = newPeer.addr || peer;
+          if (!hadHandshake) {
+            recordFailedPeer(peerAddr);
+          }
+          if (!wasConnected && err) {
+            if (this.client?.utp && newPeer.type === 'utpOutgoing' && (newPeer.retries || 0) === 0) {
+              // Fast uTP -> TCP fallback on first failure instead of waiting 41s across 3 uTP retries
+              newPeer.retries = 3;
+            } else if ((this._queue?.length || 0) >= 25) {
+              // Skip 3x dead-peer retry storm when fresh untried peers are already waiting
+              newPeer.retries = 99;
+            }
+          }
+          return origDestroy(err);
+        };
+      }
+
+      if (Array.isArray(this._queue) && this._queue.length > 1 && this._queue[this._queue.length - 1] === newPeer) {
+        const isHighSignal = source === 'ut_pex' || source === 'lsd' || source === 'manual';
+        const isFreshOverRetry = (newPeer.retries || 0) === 0 && (this._queue[0]?.retries || 0) > 0;
+        if (isHighSignal || isFreshOverRetry) {
+          this._queue.pop();
+          this._queue.unshift(newPeer);
+        }
+      }
+
+      if (Array.isArray(this._queue) && this._queue.length > maxQueuedPeers) {
+        while (this._queue.length > maxQueuedPeers) {
+          const dropped = this._queue.pop();
+          if (!dropped) break;
+          dropped.retries = 99;
+          try {
+            if (this._peers?.get?.(dropped.id) === dropped) {
+              this._peers.delete(dropped.id);
+            }
+          } catch {}
+        }
+      }
+
+      return newPeer;
+    };
+  }
+
+  // 2. Burst-drain multiple free connection slots at once and tighten connect/handshake
+  //    timeouts while fresh peers are waiting in the queue.
+  if (typeof torrent._drain === 'function') {
+    const origDrain = torrent._drain;
+    let inBurstDrain = false;
+
+    const tightenPeerTimeouts = (peerObj) => {
+      if (!peerObj || peerObj.destroyed) return;
+      if ((torrent._queue?.length || 0) < 10) return;
+      if (peerObj.connectTimeout) {
+        clearTimeout(peerObj.connectTimeout);
+        peerObj.connectTimeout = setTimeout(() => {
+          peerObj.destroy(new Error('connect timeout'));
+        }, fastConnectTimeoutMs);
+        peerObj.connectTimeout.unref?.();
+      }
+      if (!peerObj._svorrentHandshakeHooked && typeof peerObj.startHandshakeTimeout === 'function') {
+        peerObj._svorrentHandshakeHooked = true;
+        const origStartHs = peerObj.startHandshakeTimeout.bind(peerObj);
+        peerObj.startHandshakeTimeout = () => {
+          if ((torrent._queue?.length || 0) < 10) {
+            return origStartHs();
+          }
+          clearTimeout(peerObj.handshakeTimeout);
+          peerObj.handshakeTimeout = setTimeout(() => {
+            peerObj.destroy(new Error('handshake timeout'));
+          }, fastHandshakeTimeoutMs);
+          peerObj.handshakeTimeout.unref?.();
+        };
+      }
+    };
+
+    torrent._drain = function (...args) {
+      if (inBurstDrain) {
+        return origDrain.apply(this, args);
+      }
+      if (this.destroyed || this.paused) return;
+      const effectiveMax = this.done && typeof this.maxConns === 'number' && this.maxConns > 0
+        ? this.maxConns
+        : (this.client?.maxConns || client?.maxConns || 180);
+
+      inBurstDrain = true;
+      try {
+        let dialed = 0;
+        while (
+          dialed < maxDrainBurst &&
+          !this.destroyed &&
+          !this.paused &&
+          Array.isArray(this._queue) &&
+          this._queue.length > 0 &&
+          ((this._numConns || 0) + (this._numPending || 0)) < effectiveMax
+        ) {
+          const nextPeer = this._queue[0];
+          const prevLen = this._queue.length;
+          origDrain.apply(this, args);
+          if (this._queue.length >= prevLen) {
+            break;
+          }
+          tightenPeerTimeouts(nextPeer);
+          dialed++;
+        }
+      } finally {
+        inBurstDrain = false;
+      }
+    };
+  }
+
+  // 3. Staged early DHT lookups (+3s, +10s, +25s), periodic 45s DHT refresh while < 35 peers,
+  //    polite >= 90s starvation tracker boost, and 1.5s dial pump while queue has peers.
+  const triggerDhtLookup = () => {
+    if (disablePublicDiscovery || torrent.destroyed || torrent.paused || torrent.done) return;
+    if ((torrent.wires?.length || 0) >= 35) return;
+    const activeClient = torrent.client || client;
+    try {
+      if (typeof torrent.discovery?._dhtAnnounce === 'function') {
+        torrent.discovery._dhtAnnounce();
+      }
+      if (typeof activeClient?.dht?.lookup === 'function' && torrent.infoHash) {
+        activeClient.dht.lookup(torrent.infoHash);
+      }
+    } catch {}
+  };
+
+  const triggerPoliteTrackerBoost = () => {
+    if (disablePublicDiscovery || torrent.destroyed || torrent.paused || torrent.done) return;
+    if ((torrent.wires?.length || 0) >= 8 || (torrent._queue?.length || 0) >= 25) return;
+    const now = Date.now();
+    if ((now - lastTrackerBoostAt) < 90_000) return;
+    lastTrackerBoostAt = now;
+    try {
+      const tracker = torrent.discovery?.tracker;
+      if (tracker?._trackers) {
+        const opts = tracker._defaultAnnounceOpts({ numwant });
+        for (const tr of tracker._trackers) {
+          try { tr.announce(opts); } catch {}
+        }
+      }
+    } catch {}
+  };
+
+  const cleanupTimers = () => {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+    for (const iv of intervals) clearInterval(iv);
+    intervals.clear();
+  };
+
+  if (!disablePublicDiscovery) {
+    for (const delayMs of [3000, 10000, 25000]) {
+      const t = setTimeout(() => {
+        timers.delete(t);
+        triggerDhtLookup();
+      }, delayMs);
+      t.unref?.();
+      timers.add(t);
+    }
+
+    const discoveryInterval = setInterval(() => {
+      if (torrent.destroyed || torrent.done) {
+        cleanupTimers();
+        return;
+      }
+      triggerDhtLookup();
+      triggerPoliteTrackerBoost();
+    }, 45_000);
+    discoveryInterval.unref?.();
+    intervals.add(discoveryInterval);
+  }
+
+  const dialPumpInterval = setInterval(() => {
+    if (torrent.destroyed || torrent.done) {
+      cleanupTimers();
+      return;
+    }
+    if (!torrent.paused && (torrent.wires?.length || 0) < 60 && (torrent._queue?.length || 0) > 0) {
+      try { torrent._drain?.(); } catch {}
+    }
+  }, 1500);
+  dialPumpInterval.unref?.();
+  intervals.add(dialPumpInterval);
+
+  if (typeof torrent.once === 'function') {
+    torrent.once('close', cleanupTimers);
+    torrent.once('done', cleanupTimers);
+  }
+}
+
 export function setTorrentPaused(torrent, paused) {
   torrent._pausedManually = paused;
   if (!torrent._knownPeers) torrent._knownPeers = new Set();
@@ -276,8 +557,9 @@ export function setTorrentPaused(torrent, paused) {
     // 1. Snapshot all active wires and known peers before tearing down
     if (torrent.wires) {
       for (const wire of torrent.wires) {
-        if (wire.remoteAddress && wire.remotePort) {
-          torrent._knownPeers.add(`${wire.remoteAddress}:${wire.remotePort}`);
+        const formatted = formatPeerAddr(wire.remoteAddress, wire.remotePort);
+        if (formatted) {
+          torrent._knownPeers.add(formatted);
         }
       }
     }

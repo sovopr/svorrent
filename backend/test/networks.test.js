@@ -454,4 +454,120 @@ test('pickInterface counts in-flight pending outgoing sockets so initial peer bu
   }
 });
 
+test('IPv6 peers attribute to their true Wi-Fi interface, exclude link-local virtual adapters, and respect disable toggles', async () => {
+  const originalNetworkInterfaces = os.networkInterfaces;
+  const realConnect = net.connect;
+  os.networkInterfaces = () => ({
+    en0: [
+      { family: 'IPv6', internal: false, address: 'fe80::898:a5a9:6d51:3fe6' },
+      { family: 'IPv6', internal: false, address: '2401:4900:c935:c268:213e:d5ac:6175:877e' },
+      { family: 'IPv4', internal: false, address: '10.89.57.29' },
+    ],
+    feth0: [
+      { family: 'IPv4', internal: false, address: '10.96.201.207' },
+    ],
+    awdl0: [
+      { family: 'IPv6', internal: false, address: 'fe80::14f9:ecff:fe80:4bfc' },
+    ],
+  });
+
+  const connectCalls = [];
+  net.connect = (...args) => {
+    connectCalls.push(args);
+    return { destroyed: false };
+  };
+
+  try {
+    const wireIpv6Fast = {
+      destroyed: false,
+      type: 'tcpOutgoing',
+      remoteAddress: '2400:adcc:915:3400:18de:ce4b:22f3:de78',
+      remotePort: 50695,
+      conn: { localAddress: '2401:4900:c935:c268:213e:d5ac:6175:877e' },
+      downloadSpeed: () => 2_800_000,
+      uploadSpeed: () => 120_000,
+      destroy: () => { wireIpv6Fast.destroyed = true; },
+    };
+    const wireIpv4Cell = {
+      destroyed: false,
+      type: 'tcpOutgoing',
+      remoteAddress: '159.26.99.191',
+      remotePort: 55003,
+      conn: { localAddress: '10.96.201.207' },
+      downloadSpeed: () => 50_000,
+      uploadSpeed: () => 10_000,
+      destroy: () => { wireIpv4Cell.destroyed = true; },
+    };
+    const client = {
+      maxConns: 180,
+      utp: true,
+      torrents: [{
+        destroyed: false,
+        paused: false,
+        done: false,
+        downloadSpeed: 2_850_000,
+        uploadSpeed: 130_000,
+        wires: [wireIpv6Fast, wireIpv4Cell],
+        _peers: new Map([
+          ['p1', { wire: wireIpv6Fast, conn: wireIpv6Fast.conn }],
+          ['p2', { wire: wireIpv4Cell, conn: wireIpv4Cell.conn }],
+        ]),
+      }],
+    };
+
+    const manager = Object.create(NetworkManager.prototype);
+    manager.getClient = () => client;
+    manager.hardwarePorts = new Map([['en0', 'Wi-Fi']]);
+    manager.usbTetherDevice = { found: true, name: 'Samsung Galaxy' };
+    manager.disabledIds = new Set();
+    manager.stats = new Map();
+    manager.wireToInterface = new WeakMap();
+    manager.socketToInterface = new WeakMap();
+    manager.wireToSocket = new WeakMap();
+    manager.baseMaxConns = 180;
+    manager.roundRobinIndex = 0;
+
+    // awdl0 (link-local IPv6 only) must stay hidden; en0 must carry its global IPv6
+    const ifaces = manager.getAllInterfaces();
+    assert.deepEqual(ifaces.map((i) => i.id), ['en0', 'feth0']);
+    assert.equal(ifaces[0].ipv6, '2401:4900:c935:c268:213e:d5ac:6175:877e');
+
+    manager.trackWire(client.torrents[0], wireIpv6Fast);
+    assert.equal(manager.getWireInterface(wireIpv6Fast)?.id, 'en0');
+
+    // tick() must report the full 2.85 MB/s total and attribute the IPv6 wire to Wi-Fi en0
+    manager.tick();
+    const snap = manager.getSnapshot();
+    assert.equal(snap.totalDownSpeed, 2_850_000);
+    assert.equal(snap.totalUpSpeed, 130_000);
+    const wifi = snap.interfaces.find((i) => i.id === 'en0');
+    const cell = snap.interfaces.find((i) => i.id === 'feth0');
+    assert.equal(wifi.peers, 1);
+    assert.equal(wifi.downSpeed, 2_800_000);
+    assert.equal(cell.peers, 1);
+    assert.equal(cell.downSpeed, 50_000);
+
+    // hookNetConnect must bind outgoing IPv6 dials to en0's global IPv6 address
+    manager.hookNetConnect();
+    net.connect({ port: 50695, host: '2400:adcc:915:3400:18de:ce4b:22f3:de78' });
+    assert.equal(connectCalls.length, 1);
+    assert.equal(connectCalls[0][0].localAddress, '2401:4900:c935:c268:213e:d5ac:6175:877e');
+    assert.equal(connectCalls[0][0].family, 6);
+
+    // Toggling Wi-Fi off must destroy its IPv6 wire and block new IPv6 dials instead of leaking
+    manager.toggleInterface('en0', false);
+    assert.equal(wireIpv6Fast.destroyed, true);
+    assert.equal(wireIpv4Cell.destroyed, false);
+
+    const blockedSock = net.connect({ port: 50695, host: '2400:adcc:915:3400:18de:ce4b:22f3:de78' });
+    assert.equal(connectCalls.length, 1, 'blocked IPv6 dial must not reach original net.connect');
+    const err = await new Promise((resolve) => blockedSock.once('error', resolve));
+    assert.equal(err.code, 'EHOSTUNREACH');
+  } finally {
+    net.connect = realConnect;
+    os.networkInterfaces = originalNetworkInterfaces;
+  }
+});
+
+
 

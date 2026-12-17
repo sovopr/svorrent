@@ -41,7 +41,7 @@ final class SearchRepository {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "Svorrent/2.0.0 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "Svorrent/2.0.1 (iOS)"]
         return URLSession(configuration: cfg)
     }()
 

@@ -223,9 +223,14 @@ export class FolderScanner {
       throw Object.assign(new Error('A single file or folder name is required'), { status: 400 });
     }
     const safeName = name;
-    const target = path.join(this.downloadDir, safeName);
+    const root = path.resolve(this.downloadDir);
+    const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    const target = path.resolve(root, safeName);
+    if (!target.startsWith(rootPrefix)) {
+      throw Object.assign(new Error('A single file or folder name is required'), { status: 400 });
+    }
     if (!fs.existsSync(target)) throw new Error('File not found on disk');
-    if (this.scan(true).items.some((item) => item.name === name && item.status === 'active')) {
+    if (this.scan(true).items.some((item) => item.name === safeName && item.status === 'active')) {
       throw Object.assign(new Error('Remove the active torrent before deleting its files'), { status: 409 });
     }
 

@@ -12,10 +12,10 @@ android {
         applicationId = "com.svorrent.app"
         minSdk = 26
         targetSdk = 35
-        val appVersion = (System.getenv("SVORRENT_VERSION") ?: "2.0.0").removePrefix("v")
+        val appVersion = (System.getenv("SVORRENT_VERSION") ?: "2.0.1").removePrefix("v")
         versionName = appVersion
         val parts = appVersion.split(".").mapNotNull { it.toIntOrNull() }
-        val semverCode = if (parts.size >= 3) parts[0] * 10000 + parts[1] * 100 + parts[2] else 20000
+        val semverCode = if (parts.size >= 3) parts[0] * 10000 + parts[1] * 100 + parts[2] else 20001
         val envVersionCode = System.getenv("SVORRENT_VERSION_CODE")?.toIntOrNull()
         versionCode = if (envVersionCode != null && envVersionCode > semverCode) envVersionCode else semverCode
 

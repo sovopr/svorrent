@@ -60,7 +60,7 @@ final class IosAutoUpdater: ObservableObject {
     static let latestReleaseUrl = "https://github.com/sovopr/svorrent/releases/latest"
 
     static var bundleVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.1"
     }
 
     static var bundleBuildNumber: Int {

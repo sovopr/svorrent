@@ -15,7 +15,7 @@ rm -rf "$STAGE_DIR" "$IPA_PATH"
 echo "[build-ipa] Generating Xcode project with xcodegen..."
 (cd "$IOS_DIR" && xcodegen generate)
 
-APP_VER="${SVORRENT_VERSION:-$(node -p "require('$ROOT_DIR/backend/package.json').version" 2>/dev/null || echo '2.0.0')}"
+APP_VER="${SVORRENT_VERSION:-$(node -p "require('$ROOT_DIR/backend/package.json').version" 2>/dev/null || echo '2.0.1')}"
 GIT_SHA="${SVORRENT_GIT_SHA:-$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo 'local')}"
 COMMIT_EPOCH="$(git -C "$ROOT_DIR" show -s --format=%ct HEAD 2>/dev/null || date +%s)"
 BUILD_NUM="${SVORRENT_VERSION_CODE:-$(( COMMIT_EPOCH - 1700000000 ))}"

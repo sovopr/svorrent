@@ -32,6 +32,7 @@ static BOOL isServerListening(int port) {
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, strong) NSTask *backendTask;
 @property (nonatomic, copy) NSString *webUrl;
+@property (nonatomic, assign) BOOL isPrimaryInstance;
 @end
 
 @implementation AppDelegate
@@ -305,6 +306,23 @@ static BOOL isServerListening(int port) {
         return;
     }
 
+    // Enforce single running Dock/launcher instance so updates or repeated launches
+    // never leave duplicate Svorrent icons running side by side.
+    NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
+    if (bundleId.length > 0) {
+        pid_t myPid = getpid();
+        NSArray<NSRunningApplication *> *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId];
+        for (NSRunningApplication *other in running) {
+            if (other.processIdentifier != myPid && !other.terminated) {
+                [other activateWithOptions:0];
+                [self openWebInterface:nil];
+                [NSApp terminate:nil];
+                return;
+            }
+        }
+    }
+
+    self.isPrimaryInstance = YES;
     [self setupMainMenu];
     [self ensureTetherHelperUpToDate];
     [self startBackendIfNeeded];
@@ -407,6 +425,9 @@ static void killBackendProcess(NSTask *task) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)aNotification {
+    if (!self.isPrimaryInstance) {
+        return;
+    }
     NSLog(@"[Svorrent] Terminating backend daemon...");
     killBackendProcess(self.backendTask);
 }

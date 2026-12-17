@@ -9,6 +9,7 @@ STAGE_DIR="$OUT_DIR/ipa-stage"
 IPA_PATH="$OUT_DIR/Svorrent.ipa"
 
 mkdir -p "$OUT_DIR"
+touch "$OUT_DIR/.metadata_never_index" 2>/dev/null || true
 rm -rf "$STAGE_DIR" "$IPA_PATH"
 
 echo "[build-ipa] Generating Xcode project with xcodegen..."
@@ -47,7 +48,12 @@ mkdir -p "$STAGE_DIR/Payload"
 cp -R "$APP_PATH" "$STAGE_DIR/Payload/Svorrent.app"
 (cd "$STAGE_DIR" && zip -qry "$IPA_PATH" Payload)
 
-rm -rf "$STAGE_DIR"
+LSREGISTER='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
+if [ -x "$LSREGISTER" ]; then
+  "$LSREGISTER" -u "$APP_PATH" >/dev/null 2>&1 || true
+  "$LSREGISTER" -u "$STAGE_DIR/Payload/Svorrent.app" >/dev/null 2>&1 || true
+fi
+rm -rf "$STAGE_DIR" "$DERIVED_DIR"
 echo "[build-ipa] Done!"
 ls -lh "$IPA_PATH"
 shasum -a 256 "$IPA_PATH"

@@ -87,6 +87,13 @@ export class MeshClient {
     this.getMeshPort = getMeshPort;
     // Cached best active route per peer: deviceId -> { transport: 'lan'|'hotspot'|'usb'|'p2p'|'wan'|'relay'|'cloud', address, rttMs, verifiedAt }
     this.activeRoutes = new Map();
+    // Cooldown for AP-isolated LAN addresses where UDP discovery beacons pass but TCP is dropped
+    this.lanBlockedUntil = new Map(); // deviceId -> { address, until }
+  }
+
+  isLanAddressBlocked(deviceId, address) {
+    const entry = this.lanBlockedUntil.get(deviceId);
+    return Boolean(entry && entry.address === address && Date.now() < entry.until);
   }
 
   getCachedRoute(deviceId) {
@@ -98,6 +105,7 @@ export class MeshClient {
 
   invalidateRoute(deviceId) {
     this.activeRoutes.delete(deviceId);
+    this.lanBlockedUntil.delete(deviceId);
   }
 
   // Pair with another Svorrent device using a parsed QR URI / SV1 pairing payload
@@ -306,9 +314,10 @@ export class MeshClient {
     if (!peer) throw new Error('Device is not paired');
 
     const cached = !forceRefresh ? this.getCachedRoute(deviceId) : null;
-    // If cached route is WAN/relay, still check if device just appeared on local LAN!
+    // If cached route is WAN/relay/cloud, still check if device just appeared on a reachable local LAN!
     const nearby = this.discovery?.getNearbyPeer(deviceId) || null;
-    if (!forceLocalOnly && cached && (cached.transport === 'lan' || cached.transport === 'hotspot' || cached.transport === 'usb' || !nearby)) {
+    const lanIsBlocked = Boolean(nearby?.address && this.isLanAddressBlocked(deviceId, nearby.address));
+    if (!forceLocalOnly && cached && (cached.transport === 'lan' || cached.transport === 'hotspot' || cached.transport === 'usb' || !nearby || lanIsBlocked)) {
       return cached;
     }
 
@@ -350,9 +359,14 @@ export class MeshClient {
         const lanWin = await Promise.any(
           lanCandidates.map((c) => pingDirect(c.address, c.transport, forceLocalOnly ? 1500 : 900))
         );
+        this.lanBlockedUntil.delete(deviceId);
         this.activeRoutes.set(deviceId, lanWin);
         return lanWin;
-      } catch {}
+      } catch {
+        if (nearby?.address) {
+          this.lanBlockedUntil.set(deviceId, { address: nearby.address, until: Date.now() + 45_000 });
+        }
+      }
     }
 
     if (forceLocalOnly) {
@@ -454,7 +468,7 @@ export class MeshClient {
 
     // Tier 5: Built-In Zero-Config E2EE Cloud TLS Relay (works across 5G CGNAT, Campus Wi-Fi & Firewalls)
     if (cloudRelay && !cloudRelay.disabled) {
-      try {
+      const tryCloudPing = async (timeoutMs) => {
         const t0 = Date.now();
         const headers = createAuthHeaders(secret, { method: 'GET', path: '/mesh/ping', deviceId: localId });
         const res = await cloudRelay.requestPeer({
@@ -463,23 +477,35 @@ export class MeshClient {
           method: 'GET',
           path: '/mesh/ping',
           headers,
-          timeoutMs: 5500,
+          timeoutMs,
         });
-        if (res.status === 200) {
-          const json = JSON.parse(res.body.toString('utf8') || '{}');
-          const cloudRoute = {
-            transport: 'cloud',
-            address: 'cloud',
-            rttMs: Math.max(1, Date.now() - t0),
-            capabilities: json.capabilities || {},
-            verifiedAt: Date.now(),
-          };
+        if (res.status !== 200) throw new Error(`Cloud ping status ${res.status}`);
+        const json = JSON.parse(res.body.toString('utf8') || '{}');
+        return {
+          transport: 'cloud',
+          address: 'cloud',
+          rttMs: Math.max(1, Date.now() - t0),
+          capabilities: json.capabilities || {},
+          verifiedAt: Date.now(),
+        };
+      };
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const cloudRoute = await tryCloudPing(5500);
           this.activeRoutes.set(deviceId, cloudRoute);
           // Fire-and-forget ICE-style simultaneous UDP hole-punch signaling over Cloud TLS
           this._attemptIceP2pUpgrade(deviceId, secret).catch(() => {});
           return cloudRoute;
+        } catch {
+          if (attempt === 0) {
+            // Self-heal stale half-open TLS sockets after network switch or wake-from-sleep
+            cloudRelay.reconnectStaleOrAll(10_000);
+            const reconnected = await cloudRelay._waitForAnyBroker(3500);
+            if (!reconnected) break;
+          }
         }
-      } catch {}
+      }
     }
 
     this.activeRoutes.delete(deviceId);

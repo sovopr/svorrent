@@ -45,6 +45,9 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
     private var pairingTokens: [String: Int64] = [:]
     private var nearbyPeers: [String: NearbyBeacon] = [:]
     private var activeRoutes: [String: PeerRoute] = [:]
+    private var lanBlockedUntil: [String: (address: String, until: Int64)] = [:]
+    private var awdlBlockedUntil: [String: Int64] = [:]
+    private var beaconSyncAt: [String: Int64] = [:]
     private var resumeEntries: [String: MeshResumeEntry] = [:]
     private var resolvedLocalItems: [String: ResolvedLocalMedia] = [:]
     private var proxySessions: [String: LocalProxySession] = [:]
@@ -296,8 +299,11 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
             guard let self = self else { return }
             self.lock.lock()
             let isPaired = self.peerMap[discoveredId] != nil
-            if isPaired, let cur = self.activeRoutes[discoveredId], !["lan", "hotspot", "usb", "awdl"].contains(cur.transport) {
-                self.activeRoutes.removeValue(forKey: discoveredId)
+            if isPaired {
+                self.awdlBlockedUntil.removeValue(forKey: discoveredId)
+                if let cur = self.activeRoutes[discoveredId], !["lan", "hotspot", "usb", "awdl"].contains(cur.transport) {
+                    self.activeRoutes.removeValue(forKey: discoveredId)
+                }
             }
             self.lock.unlock()
             if isPaired {
@@ -1466,20 +1472,31 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
 
         lock.lock()
         nearbyPeers[remoteId] = NearbyBeacon(deviceId: remoteId, deviceName: name, platform: (obj["p"] as? String) ?? "unknown", address: address, transport: transport, lastSeenAt: now)
+        var shouldTriggerSync = false
         var changed = false
         if var existing = peerMap[remoteId] {
             if !existing.lanAddresses.contains(address) {
                 existing.lanAddresses = Array(([address] + existing.lanAddresses).prefix(8))
+                changed = true
             }
-            existing.deviceName = name
-            existing.online = true
-            existing.transport = transport
-            existing.lastSeenAt = now
+            if existing.deviceName != name {
+                existing.deviceName = name
+                changed = true
+            }
             peerMap[remoteId] = existing
-            changed = true
+            let alreadyVerifiedLan = existing.online && ["lan", "hotspot", "usb"].contains(existing.transport)
+            let blocked = lanBlockedUntil[remoteId].map { $0.address == address && now < $0.until } ?? false
+            let lastTry = beaconSyncAt[remoteId] ?? 0
+            if !alreadyVerifiedLan && !blocked && (now - lastTry) > 15_000 {
+                beaconSyncAt[remoteId] = now
+                shouldTriggerSync = true
+            }
         }
         lock.unlock()
         if changed { publishState() }
+        if shouldTriggerSync {
+            Task { await self.syncPeer(remoteId) }
+        }
     }
 
     // MARK: - HTTP Client & 5-Tier Route Resolution
@@ -1539,11 +1556,13 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         let now = MeshProtocol.nowMs()
         let cached = !forceRefresh ? activeRoutes[targetDeviceId].flatMap { now - $0.verifiedAt < 45_000 ? $0 : nil } : nil
         let nearby = nearbyPeers[targetDeviceId].flatMap { now - $0.lastSeenAt < 15_000 ? $0 : nil }
+        let lanIsBlocked = nearby.flatMap { nb in lanBlockedUntil[targetDeviceId].map { $0.address == nb.address && now < $0.until } } ?? false
+        let awdlIsBlocked = awdlBlockedUntil[targetDeviceId].map { now < $0 } ?? false
         let localId = deviceId
         lock.unlock()
 
         let hasAwdl = awdlTransport?.hasPeer(targetDeviceId) == true
-        if !forceLocalOnly, let c = cached, (["lan", "hotspot", "usb", "awdl"].contains(c.transport) || (nearby == nil && !hasAwdl)) {
+        if !forceLocalOnly, let c = cached, (["lan", "hotspot", "usb", "awdl"].contains(c.transport) || ((nearby == nil || lanIsBlocked) && (!hasAwdl || awdlIsBlocked))) {
             return c
         }
 
@@ -1592,11 +1611,13 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         // Tier 0: Fast-path Apple Peer-to-Peer Wi-Fi (AWDL) when forcing local or when LAN multicast beacons are blocked
         // (e.g., Campus/Hotel Wi-Fi AP Client Isolation) — connects directly at 200-600 Mbps!
         var awdlTried = false
-        if (forceLocalOnly && nearby == nil) || (hasAwdl && nearby == nil) {
+        if (forceLocalOnly && nearby == nil) || (hasAwdl && !awdlIsBlocked && nearby == nil) {
             awdlTried = true
             if let r = tryAwdlPing(allowDirectResolve: forceLocalOnly || hasAwdl, timeoutMs: forceLocalOnly ? 7000 : 4500) {
-                lock.lock(); activeRoutes[targetDeviceId] = r; lock.unlock()
+                lock.lock(); awdlBlockedUntil.removeValue(forKey: targetDeviceId); activeRoutes[targetDeviceId] = r; lock.unlock()
                 return r
+            } else if !forceLocalOnly {
+                lock.lock(); awdlBlockedUntil[targetDeviceId] = MeshProtocol.nowMs() + 45_000; lock.unlock()
             }
         }
 
@@ -1609,16 +1630,21 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         let lanTimeout = forceLocalOnly ? 1500 : (hasAwdl ? 700 : 950)
         for (addr, tr) in lanCandidates {
             if let r = tryPing(addr, tr, lanTimeout) {
-                lock.lock(); activeRoutes[targetDeviceId] = r; lock.unlock()
+                lock.lock(); lanBlockedUntil.removeValue(forKey: targetDeviceId); activeRoutes[targetDeviceId] = r; lock.unlock()
                 return r
             }
         }
+        if let nb = nearby {
+            lock.lock(); lanBlockedUntil[targetDeviceId] = (nb.address, MeshProtocol.nowMs() + 45_000); lock.unlock()
+        }
 
         // Tier 1b: Apple Peer-to-Peer Wi-Fi (AWDL) fallback if direct LAN failed (e.g. macOS firewall / AP isolation)
-        if !awdlTried && (forceLocalOnly || hasAwdl) {
+        if !awdlTried && (forceLocalOnly || (hasAwdl && !awdlIsBlocked)) {
             if let r = tryAwdlPing(allowDirectResolve: forceLocalOnly || hasAwdl, timeoutMs: forceLocalOnly ? 7000 : 4500) {
-                lock.lock(); activeRoutes[targetDeviceId] = r; lock.unlock()
+                lock.lock(); awdlBlockedUntil.removeValue(forKey: targetDeviceId); activeRoutes[targetDeviceId] = r; lock.unlock()
                 return r
+            } else if !forceLocalOnly {
+                lock.lock(); awdlBlockedUntil[targetDeviceId] = MeshProtocol.nowMs() + 45_000; lock.unlock()
             }
         }
 
@@ -1671,16 +1697,22 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
 
         // Tier 5: Built-in Zero-Config E2EE Cloud TLS Relay (works across 5G CGNAT, Campus Wi-Fi, Firewalls!)
         if let cloud = cloudRelay {
-            let t0 = MeshProtocol.nowMs()
-            let auth = MeshProtocol.createAuthHeaders(secret: secret, method: "GET", path: "/mesh/ping", deviceId: localId)
-            if let r = try? cloud.requestPeerBlocking(targetDeviceId: targetDeviceId, secret: secret, method: "GET", path: "/mesh/ping", headers: auth, timeoutMs: 5500),
-               r.status == 200 {
-                let json = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
-                let caps = json["capabilities"] as? [String: Any]
-                let cloudRoute = PeerRoute(transport: "cloud", address: "cloud", rttMs: max(1, Int(MeshProtocol.nowMs() - t0)), hostSupportsTranscode: (caps?["hlsTranscode"] as? Bool) == true, verifiedAt: MeshProtocol.nowMs())
-                lock.lock(); activeRoutes[targetDeviceId] = cloudRoute; lock.unlock()
-                workQueue.async { [weak self] in self?.attemptIceP2pUpgrade(targetDeviceId: targetDeviceId, secret: secret) }
-                return cloudRoute
+            for attempt in 0..<2 {
+                let t0 = MeshProtocol.nowMs()
+                let auth = MeshProtocol.createAuthHeaders(secret: secret, method: "GET", path: "/mesh/ping", deviceId: localId)
+                if let r = try? cloud.requestPeerBlocking(targetDeviceId: targetDeviceId, secret: secret, method: "GET", path: "/mesh/ping", headers: auth, timeoutMs: 5500),
+                   r.status == 200 {
+                    let json = (try? JSONSerialization.jsonObject(with: r.body) as? [String: Any]) ?? [:]
+                    let caps = json["capabilities"] as? [String: Any]
+                    let cloudRoute = PeerRoute(transport: "cloud", address: "cloud", rttMs: max(1, Int(MeshProtocol.nowMs() - t0)), hostSupportsTranscode: (caps?["hlsTranscode"] as? Bool) == true, verifiedAt: MeshProtocol.nowMs())
+                    lock.lock(); activeRoutes[targetDeviceId] = cloudRoute; lock.unlock()
+                    workQueue.async { [weak self] in self?.attemptIceP2pUpgrade(targetDeviceId: targetDeviceId, secret: secret) }
+                    return cloudRoute
+                }
+                if attempt == 0 {
+                    cloud.reconnectStaleOrAll(maxIdleMs: 10_000)
+                    if !cloud.waitForFreshConnection(timeoutMs: 3500) { break }
+                }
             }
         }
 
@@ -2091,12 +2123,12 @@ final class MeshManager: ObservableObject, @unchecked Sendable {
         } catch {
             let now = MeshProtocol.nowMs()
             lock.lock()
-            let nb = nearbyPeers[targetDeviceId].flatMap { now - $0.lastSeenAt < 15_000 ? $0 : nil }
             let punched = p2pUdp?.getPunchedPeer(targetDeviceId)
-            let hasAwdl = awdlTransport?.hasPeer(targetDeviceId) == true
-            existing.online = (nb != nil || hasAwdl || punched != nil)
-            existing.transport = nb?.transport ?? (hasAwdl ? "awdl" : (punched != nil ? "p2p" : "offline"))
-            existing.rttMs = nb != nil ? 2 : (hasAwdl ? 3 : punched?.rttMs)
+            let awdlBlocked = awdlBlockedUntil[targetDeviceId].map { now < $0 } ?? false
+            let hasAwdl = !awdlBlocked && awdlTransport?.hasPeer(targetDeviceId) == true
+            existing.online = (hasAwdl || punched != nil)
+            existing.transport = hasAwdl ? "awdl" : (punched != nil ? "p2p" : "offline")
+            existing.rttMs = hasAwdl ? 3 : punched?.rttMs
             peerMap[targetDeviceId] = existing
             lock.unlock()
         }

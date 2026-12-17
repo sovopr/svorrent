@@ -651,12 +651,12 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
                     <div className="mesh-media-actions">
                       <button
                         className="btn btn-primary btn-sm"
-                        disabled={!peer.online || streamingBusy}
+                        disabled={streamingBusy}
                         onClick={() => handleStreamInVlc(peer, item)}
-                        title={peer.online ? 'Pre-buffer and open in VLC' : 'Device is offline'}
+                        title={forceLocal ? 'Connect directly on local Wi-Fi / Hotspot and open in VLC' : 'Pre-buffer and open in VLC'}
                       >
                         <Icon name="play" size={13} />
-                        <span>{streamingBusy ? 'Buffering…' : 'Stream in VLC'}</span>
+                        <span>{streamingBusy ? (forceLocal ? 'Connecting local…' : 'Buffering…') : (forceLocal ? 'Stream local' : 'Stream in VLC')}</span>
                       </button>
                       <button
                         className="btn btn-sm"

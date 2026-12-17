@@ -505,3 +505,11 @@ test('integrateRepoCommit superseding waits for aborted run without clobbering n
     fs.rmSync(baseDir, { recursive: true, force: true });
   }
 });
+
+test('AutoUpdater copies backend/awdl directory and pre-compiled svorrent-awdl binary in applyStagedSourceUpdate', () => {
+  const updaterSrc = fs.readFileSync(new URL('../lib/updater.js', import.meta.url), 'utf8');
+  const dirLoops = updaterSrc.match(/for \(const dir of \['lib', 'scripts', 'tether', 'awdl'\]\)/g) || [];
+  assert.equal(dirLoops.length, 2, 'Expected both current and bundle copy loops to include backend/awdl');
+  assert.ok(updaterSrc.includes('svorrent-awdl.swift'), 'Expected macOS staging to compile svorrent-awdl.swift');
+  assert.ok(updaterSrc.includes("'svorrent-awdl'"), 'Expected apply step to copy svorrent-awdl binary');
+});

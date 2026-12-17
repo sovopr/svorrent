@@ -93,10 +93,18 @@ function getInterfaceSignature() {
   const ifaces = os.networkInterfaces() || {};
   return Object.entries(ifaces)
     .map(([dev, addrs]) => {
-      const v4 = Array.isArray(addrs)
-        ? addrs.filter((a) => (a.family === 'IPv4' || a.family === 4) && !a.internal).map((a) => a.address).sort().join(',')
-        : '';
-      return `${dev}:${v4}`;
+      if (!Array.isArray(addrs)) return `${dev}:`;
+      const v4 = addrs
+        .filter((a) => (a.family === 'IPv4' || a.family === 4) && !a.internal)
+        .map((a) => a.address)
+        .sort()
+        .join(',');
+      const v6 = addrs
+        .filter((a) => (a.family === 'IPv6' || a.family === 6) && !a.internal && isUsableIpv6(a.address))
+        .map((a) => normalizeIpAddress(a.address))
+        .sort()
+        .join(',');
+      return `${dev}:${v4};${v6}`;
     })
     .sort()
     .join('|');
@@ -127,13 +135,33 @@ export function classifyInterface(name = '', device = '') {
 }
 
 export function isUsableIpv4(address) {
-  return net.isIPv4(address) && !address.startsWith('169.254.') &&
+  return typeof address === 'string' && net.isIPv4(address) && !address.startsWith('169.254.') &&
     address !== '0.0.0.0' && !address.startsWith('127.');
 }
 
-function normalizeIpv4(address) {
+export function normalizeIpAddress(address) {
   if (typeof address !== 'string') return '';
-  return address.startsWith('::ffff:') ? address.slice(7) : address;
+  let clean = address.trim();
+  const zoneIdx = clean.indexOf('%');
+  if (zoneIdx !== -1) clean = clean.slice(0, zoneIdx);
+  if (clean.toLowerCase().startsWith('::ffff:')) {
+    const v4 = clean.slice(7);
+    if (net.isIPv4(v4)) return v4;
+  }
+  return net.isIPv6(clean) ? clean.toLowerCase() : clean;
+}
+
+export function isUsableIpv6(address) {
+  const clean = normalizeIpAddress(address);
+  if (!net.isIPv6(clean)) return false;
+  if (clean === '::' || clean === '::1') return false;
+  // Exclude link-local (fe80::/10), multicast (ff00::/8), and private ULA (fc00::/7)
+  if (/^(fe[89ab]|ff|f[cd])/i.test(clean)) return false;
+  return true;
+}
+
+function normalizeIpv4(address) {
+  return normalizeIpAddress(address);
 }
 
 async function getMacHardwarePortNames() {
@@ -194,7 +222,7 @@ export class NetworkManager {
     this.wireToInterface = new WeakMap();
     this.socketToInterface = new WeakMap();
     this.wireToSocket = new WeakMap();
-    this.baseMaxConns = this.getClient()?.maxConns || 120;
+    this.baseMaxConns = this.getClient()?.maxConns || 180;
     this.stats = new Map(); // id -> { downloaded: 0, uploaded: 0, currentDown: 0, currentUp: 0, peers: 0, history: [], upHistory: [] }
     this.usbTetherDevice = { found: false, name: null };
     this.iosDevice = { found: false, detected: false, name: null, locked: false };
@@ -205,6 +233,7 @@ export class NetworkManager {
     this._lastLaunchctlCheckAt = 0;
     this._rebalanceTargetId = null;
     this._lastStarvationRebalanceAt = new Map();
+    this._lastTrackerBoostAt = new WeakMap();
 
     // Hook net.connect first and sync transport mode immediately so even startup dials bind accurately
     this.hookNetConnect();
@@ -485,36 +514,85 @@ except Exception as e:
     this.originalConnect = originalConnect;
     const self = this;
 
+    const shouldBlockDisabledFamily = (family) => {
+      if (!self.disabledIds || self.disabledIds.size === 0) return false;
+      try {
+        const all = self.getAllInterfaces();
+        const hasDisabledForFamily = all.some((i) =>
+          i.connected && self.disabledIds.has(i.id) && (family === 6 ? Boolean(i.ipv6) : isUsableIpv4(i.ip))
+        );
+        const hasEnabledForFamily = all.some((i) =>
+          i.connected && !self.disabledIds.has(i.id) && (family === 6 ? Boolean(i.ipv6) : isUsableIpv4(i.ip))
+        );
+        return hasDisabledForFamily && !hasEnabledForFamily;
+      } catch {
+        return false;
+      }
+    };
+
+    const createBlockedSocket = (family) => {
+      const sock = new net.Socket();
+      queueMicrotask(() => {
+        if (!sock.destroyed) {
+          sock.destroy(Object.assign(new Error(`All IPv${family} interfaces are disabled`), { code: 'EHOSTUNREACH' }));
+        }
+      });
+      return sock;
+    };
+
+    const resolvePeerBinding = (port, host) => {
+      const numPort = Number(port);
+      if (!numPort || numPort === 80 || numPort === 443 || typeof host !== 'string') {
+        return { chosen: null, localAddress: null, family: null, block: false };
+      }
+      const cleanHost = normalizeIpAddress(host);
+      if (net.isIPv4(cleanHost) && !cleanHost.startsWith('127.')) {
+        const chosen = self.pickInterface({ family: 4 });
+        if (chosen && chosen.ip) {
+          return { chosen, localAddress: chosen.ip, family: 4, block: false };
+        }
+        return { chosen: null, localAddress: null, family: 4, block: shouldBlockDisabledFamily(4) };
+      }
+      if (net.isIPv6(cleanHost) && cleanHost !== '::1' && !/^fe[89ab]/i.test(cleanHost)) {
+        const chosen = self.pickInterface({ family: 6 });
+        if (chosen && chosen.ipv6) {
+          return { chosen, localAddress: chosen.ipv6, family: 6, block: false };
+        }
+        return { chosen: null, localAddress: null, family: 6, block: shouldBlockDisabledFamily(6) };
+      }
+      return { chosen: null, localAddress: null, family: null, block: false };
+    };
+
     this.connectHook = net.connect = function (...args) {
       let opts = args[0];
       let cb = args[1];
-      let chosen = null;
 
       if (typeof opts === 'number') {
         const port = opts;
         const host = typeof args[1] === 'string' ? args[1] : 'localhost';
         cb = typeof args[1] === 'function' ? args[1] : args[2];
-        // Do not reroute ordinary HTTP(S) requests used by search, trackers,
-        // update checks, and other services through a possibly offline adapter.
-        chosen = port !== 80 && port !== 443 && net.isIPv4(host) && !host.startsWith('127.')
-          ? self.pickInterface() : null;
+        const binding = resolvePeerBinding(port, host);
+        if (binding.block) return createBlockedSocket(binding.family);
         opts = { port, host };
-        if (chosen && chosen.ip) {
-          opts.localAddress = chosen.ip;
+        if (binding.localAddress) {
+          opts.localAddress = binding.localAddress;
+          if (binding.family === 6) opts.family = 6;
         }
         const socket = originalConnect.call(this, opts, cb);
-        if (chosen) {
-          self.socketToInterface.set(socket, chosen.id);
+        if (binding.chosen) {
+          self.socketToInterface.set(socket, binding.chosen.id);
         }
         return socket;
       } else if (opts && typeof opts === 'object') {
-        // Interfaces currently carry IPv4 addresses. Never bind IPv6, loopback,
-        // Unix sockets or hostname-based service requests to one of those.
-        if (!opts.path && opts.port && Number(opts.port) !== 80 && Number(opts.port) !== 443 &&
-            !opts.localAddress && net.isIPv4(opts.host) && !opts.host.startsWith('127.')) {
-          chosen = self.pickInterface();
-          if (chosen && chosen.ip) {
-            opts = { ...opts, localAddress: chosen.ip };
+        let chosen = null;
+        if (!opts.path && opts.port && !opts.localAddress && typeof opts.host === 'string') {
+          const binding = resolvePeerBinding(opts.port, opts.host);
+          if (binding.block) return createBlockedSocket(binding.family);
+          chosen = binding.chosen;
+          if (binding.localAddress) {
+            opts = binding.family === 6
+              ? { ...opts, localAddress: binding.localAddress, family: 6 }
+              : { ...opts, localAddress: binding.localAddress };
             args[0] = opts;
           }
         }
@@ -533,14 +611,25 @@ except Exception as e:
     if (net.connect === this.connectHook) net.connect = this.originalConnect;
   }
 
+  findInterfaceByLocalAddress(localAddress, ifaces = null) {
+    const normalized = normalizeIpAddress(localAddress);
+    if (!normalized) return null;
+    const list = ifaces || this.getAllInterfaces();
+    return list.find((entry) => {
+      if (Array.isArray(entry.addresses) && entry.addresses.includes(normalized)) return true;
+      if (entry.ip && normalizeIpAddress(entry.ip) === normalized) return true;
+      if (entry.ipv6 && normalizeIpAddress(entry.ipv6) === normalized) return true;
+      return false;
+    }) || null;
+  }
+
   trackWire(torrent, wire) {
     // WebTorrent keeps the socket on Peer, not on its protocol Wire.
     const peer = Array.from(torrent._peers?.values() || []).find((entry) => entry.wire === wire);
     if (peer?.conn) this.wireToSocket.set(wire, peer.conn);
     const socket = peer?.conn || wire.conn;
     if (!socket) return;
-    const localIp = normalizeIpv4(socket.localAddress);
-    const iface = localIp ? this.getAllInterfaces().find((entry) => entry.ip === localIp) : null;
+    const iface = socket.localAddress ? this.findInterfaceByLocalAddress(socket.localAddress) : null;
     const id = iface?.id || this.socketToInterface.get(socket);
     if (id) this.wireToInterface.set(wire, id);
   }
@@ -556,7 +645,7 @@ except Exception as e:
     // Dynamic swarm connection scaling (Plexo pattern):
     // Scales total maxConns based on the number of bonded interfaces
     if (availableActiveIds.length > 0 && typeof client.maxConns === 'number') {
-      const targetConns = Math.max(this.baseMaxConns || 120, 60 * availableActiveIds.length);
+      const targetConns = Math.min(260, Math.max(this.baseMaxConns || 180, 90 * availableActiveIds.length));
       if (client.maxConns !== targetConns) {
         client.maxConns = targetConns;
       }
@@ -585,37 +674,66 @@ except Exception as e:
     const ifaces = os.networkInterfaces();
     const list = [];
 
-    // Only return physically connected network interfaces with IPv4
+    // Collect physically connected network interfaces with IPv4 and/or global IPv6 addresses
     for (const [device, addrs] of Object.entries(ifaces)) {
-      if (!addrs) continue;
+      if (!Array.isArray(addrs) || addrs.length === 0) continue;
+
+      let primaryIpv4 = null;
+      let fallbackIpv4 = null;
+      const ipv6Addresses = [];
+      const allAddresses = new Set();
+
       for (const addr of addrs) {
-        if ((addr.family === 'IPv4' || addr.family === 4) && !addr.internal && !list.some((entry) => entry.id === device)) {
-          let humanName = this.hardwarePorts.get(device);
-          if (!humanName) {
-            if (device.startsWith('feth')) {
-              const devName = this.usbTetherDevice?.name || 'Android Device';
-              humanName = `Android USB Tethering (${devName})`;
-            } else if (device.startsWith('en')) {
-              humanName = `Interface (${device})`;
-            } else {
-              humanName = device;
-            }
+        if (!addr || addr.internal || !addr.address) continue;
+        const normalized = normalizeIpAddress(addr.address);
+        if (normalized) allAddresses.add(normalized);
+
+        if (addr.family === 'IPv4' || addr.family === 4) {
+          if (isUsableIpv4(addr.address)) {
+            if (!primaryIpv4) primaryIpv4 = addr;
+          } else if (!fallbackIpv4) {
+            fallbackIpv4 = addr;
           }
-          const type = classifyInterface(humanName, device);
-          const linkLocal = addr.address.startsWith('169.254.');
-          list.push({
-            id: device,
-            device,
-            name: humanName,
-            ip: addr.address,
-            netmask: addr.netmask,
-            mac: addr.mac,
-            type,
-            connected: isUsableIpv4(addr.address),
-            statusReason: linkLocal ? 'link-local' : null,
-          });
+        } else if (addr.family === 'IPv6' || addr.family === 6) {
+          if (isUsableIpv6(addr.address) && !ipv6Addresses.includes(normalized)) {
+            ipv6Addresses.push(normalized);
+          }
         }
       }
+
+      const chosenIpv4 = primaryIpv4 || fallbackIpv4;
+      const primaryIpv6 = ipv6Addresses[0] || null;
+      // Skip link-local-only virtual interfaces (e.g. awdl0, llw0, utun) with neither IPv4 nor global IPv6
+      if (!chosenIpv4 && !primaryIpv6) continue;
+
+      let humanName = this.hardwarePorts.get(device);
+      if (!humanName) {
+        if (device.startsWith('feth')) {
+          const devName = this.usbTetherDevice?.name || 'Android Device';
+          humanName = `Android USB Tethering (${devName})`;
+        } else if (device.startsWith('en')) {
+          humanName = `Interface (${device})`;
+        } else {
+          humanName = device;
+        }
+      }
+      const type = classifyInterface(humanName, device);
+      const hasUsableV4 = Boolean(primaryIpv4);
+      const linkLocal = !hasUsableV4 && !primaryIpv6 && Boolean(chosenIpv4?.address?.startsWith('169.254.'));
+      list.push({
+        id: device,
+        device,
+        name: humanName,
+        ip: chosenIpv4?.address || primaryIpv6,
+        ipv6: primaryIpv6,
+        ipv6Addresses,
+        addresses: Array.from(allAddresses),
+        netmask: chosenIpv4?.netmask || '',
+        mac: chosenIpv4?.mac || addrs.find((a) => a?.mac)?.mac || '',
+        type,
+        connected: hasUsableV4 || Boolean(primaryIpv6),
+        statusReason: linkLocal ? 'link-local' : null,
+      });
     }
 
     return list;
@@ -627,10 +745,12 @@ except Exception as e:
    * A faster network naturally pulls more torrent blocks because its peers answer
    * requests quicker and request queues stay replenished.
    */
-  pickInterface() {
-    const available = this.getAllInterfaces().filter(
-      (iface) => iface.connected && iface.ip && !this.disabledIds.has(iface.id)
-    );
+  pickInterface({ family = 4 } = {}) {
+    const available = this.getAllInterfaces().filter((iface) => {
+      if (!iface.connected || this.disabledIds.has(iface.id)) return false;
+      if (family === 6) return Boolean(iface.ipv6);
+      return Boolean(iface.ip && isUsableIpv4(iface.ip));
+    });
     if (available.length === 0) return null;
     if (available.length === 1) return available[0];
 
@@ -730,10 +850,26 @@ except Exception as e:
 
   getWireInterface(wire) {
     if (!wire) return null;
-    const ifaceId = this.wireToInterface.get(wire);
-    if (!ifaceId) return null;
     const ifaces = this.getAllInterfaces();
-    return ifaces.find((i) => i.id === ifaceId) || null;
+    const ifaceId = this.wireToInterface?.get(wire);
+    if (ifaceId) {
+      const found = ifaces.find((i) => i.id === ifaceId);
+      if (found) return found;
+    }
+    const socket = this.wireToSocket?.get(wire) || wire.conn;
+    if (socket?.localAddress) {
+      const matched = this.findInterfaceByLocalAddress(socket.localAddress, ifaces);
+      if (matched) {
+        this.wireToInterface?.set(wire, matched.id);
+        return matched;
+      }
+    }
+    if (socket && this.socketToInterface?.has(socket)) {
+      const mappedId = this.socketToInterface.get(socket);
+      const found = ifaces.find((i) => i.id === mappedId);
+      if (found) return found;
+    }
+    return null;
   }
 
   rebalanceActiveTorrents(targetIds = [], availableActiveIds = []) {
@@ -743,6 +879,8 @@ except Exception as e:
     // Ensure uTP is disabled and maxConns is scaled BEFORE any redial happens
     this.syncTransportMode();
 
+    const allIfaces = this.getAllInterfaces();
+    const ifaceById = new Map(allIfaces.map((i) => [i.id, i]));
     const targetSet = new Set(targetIds.filter((id) => availableActiveIds.includes(id) && !this.disabledIds.has(id)));
     if (targetSet.size === 0) return 0;
     const validTargets = Array.from(targetSet);
@@ -761,13 +899,44 @@ except Exception as e:
       }
     };
 
+    const drainOnTarget = (torrent, targetId, maxDrains = 12) => {
+      if (typeof torrent._drain !== 'function' || !Array.isArray(torrent._queue) || torrent._queue.length === 0) {
+        return 0;
+      }
+      const prev = this._rebalanceTargetId;
+      this._rebalanceTargetId = targetId;
+      let drained = 0;
+      try {
+        const before = torrent._queue.length;
+        const limit = Math.min(maxDrains, before);
+        for (let i = 0; i < limit; i++) {
+          const prevLen = torrent._queue.length;
+          try { torrent._drain(); } catch { break; }
+          if (torrent._queue.length < prevLen) {
+            drained += prevLen - torrent._queue.length;
+          } else {
+            break;
+          }
+        }
+      } finally {
+        this._rebalanceTargetId = prev;
+      }
+      return drained;
+    };
+
+    const now = Date.now();
+    if (!this._lastTrackerBoostAt) this._lastTrackerBoostAt = new WeakMap();
+
     for (const t of client.torrents) {
       if (!t || t.destroyed || t.paused || t.done) continue;
 
-      // 1. Trigger immediate tracker & DHT peer discovery
+      // 1. Trigger DHT lookup immediately and rate-limit tracker re-announces (>= 90s cooldown)
+      // so trackers never throttle or ban Svorrent for aggressive announces.
       try {
-        if (t.discovery?.tracker?._trackers) {
-          const opts = t.discovery.tracker._defaultAnnounceOpts({ event: 'started' });
+        const lastBoost = this._lastTrackerBoostAt.get(t) || 0;
+        if ((now - lastBoost) >= 90000 && t.discovery?.tracker?._trackers) {
+          this._lastTrackerBoostAt.set(t, now);
+          const opts = t.discovery.tracker._defaultAnnounceOpts({ event: 'started', numwant: 200 });
           for (const tr of t.discovery.tracker._trackers) {
             try { tr.announce(opts); } catch {}
           }
@@ -785,10 +954,13 @@ except Exception as e:
       const activeAddrs = new Set();
       const activeWires = (t.wires || []).filter((w) => w && !w.destroyed);
       for (const wire of activeWires) {
-        const remoteIp = normalizeIpv4(wire.remoteAddress);
-        if (remoteIp && wire.remotePort) activeAddrs.add(`${remoteIp}:${wire.remotePort}`);
+        const remoteIp = normalizeIpAddress(wire.remoteAddress);
+        if (remoteIp && wire.remotePort) {
+          activeAddrs.add(net.isIPv6(remoteIp) ? `[${remoteIp}]:${wire.remotePort}` : `${remoteIp}:${wire.remotePort}`);
+        }
         const sock = this.wireToSocket?.get(wire) || wire.conn;
-        const ifaceId = this.wireToInterface?.get(wire) || (sock ? this.socketToInterface?.get(sock) : null);
+        const localMatch = sock?.localAddress ? this.findInterfaceByLocalAddress(sock.localAddress, allIfaces) : null;
+        const ifaceId = localMatch?.id || this.wireToInterface?.get(wire) || (sock ? this.socketToInterface?.get(sock) : null);
         if (ifaceId && targetLoad.has(ifaceId)) {
           targetLoad.set(ifaceId, targetLoad.get(ifaceId) + 1);
         }
@@ -807,7 +979,17 @@ except Exception as e:
         }
       }
 
-      // 2. Immediately redial idle/known peers (clearing stale disconnected entries so
+      // 2. First drain fresh queued peers directly onto each starved target adapter
+      // before disconnecting any already-working peers.
+      for (const targetId of validTargets) {
+        const drained = drainOnTarget(t, targetId, 12);
+        if (drained > 0) {
+          targetLoad.set(targetId, (targetLoad.get(targetId) || 0) + drained);
+          redialCount += drained;
+        }
+      }
+
+      // 3. Immediately redial idle/known peers (clearing stale disconnected entries so
       // WebTorrent's duplicate guard and RECONNECT_WAIT backoff are bypassed).
       const candidateKnown = new Set();
       if (t._knownPeers) {
@@ -842,21 +1024,25 @@ except Exception as e:
         }
       }
 
-      // 3. Migrate a fair share of peers from overloaded adapters or unbound uTP wires
-      // onto each newly joined/starved adapter, preserving the top fastest peer on the busy link.
+      // 4. Migrate a fair share of peers from overloaded adapters or unbound uTP wires
+      // onto each newly joined/starved adapter, preserving the top fastest peer on the busy link
+      // and matching IPv4/IPv6 compatibility with the target interface.
       if (activeWires.length >= 2) {
         const fairShare = Math.max(1, Math.floor(activeWires.length / availableActiveIds.length));
         const candidates = activeWires
           .map((wire) => {
             const sock = this.wireToSocket?.get(wire) || wire.conn;
-            const ifaceId = this.wireToInterface?.get(wire) || (sock ? this.socketToInterface?.get(sock) : null);
+            const localMatch = sock?.localAddress ? this.findInterfaceByLocalAddress(sock.localAddress, allIfaces) : null;
+            const ifaceId = localMatch?.id || this.wireToInterface?.get(wire) || (sock ? this.socketToInterface?.get(sock) : null);
             const isUtp = Boolean(wire._utp || String(wire.type || '').toLowerCase().includes('utp'));
             const speed = typeof wire.downloadSpeed === 'function' ? (wire.downloadSpeed() || 0) : 0;
-            const remoteIp = normalizeIpv4(wire.remoteAddress);
-            const addr = (remoteIp && wire.remotePort && net.isIPv4(remoteIp) && !remoteIp.startsWith('127.'))
-              ? `${remoteIp}:${wire.remotePort}`
+            const remoteIp = normalizeIpAddress(wire.remoteAddress);
+            const isV4 = Boolean(remoteIp && net.isIPv4(remoteIp) && !remoteIp.startsWith('127.'));
+            const isV6 = Boolean(remoteIp && net.isIPv6(remoteIp) && remoteIp !== '::1' && !/^fe[89ab]/i.test(remoteIp));
+            const addr = (wire.remotePort && (isV4 || isV6))
+              ? (isV6 ? `[${remoteIp}]:${wire.remotePort}` : `${remoteIp}:${wire.remotePort}`)
               : null;
-            return { wire, ifaceId, isUtp, speed, choked: Boolean(wire.peerChoking), addr };
+            return { wire, ifaceId, isUtp, speed, choked: Boolean(wire.peerChoking), addr, family: isV6 ? 6 : 4 };
           })
           .filter((c) => c.addr && !targetSet.has(c.ifaceId));
 
@@ -876,12 +1062,20 @@ except Exception as e:
             return a.speed - b.speed;
           });
 
-        let migIdx = 0;
+        const migrated = new Set();
         for (const targetId of validTargets) {
+          const targetIface = ifaceById.get(targetId);
+          const targetSupportsV4 = Boolean(targetIface && isUsableIpv4(targetIface.ip));
+          const targetSupportsV6 = Boolean(targetIface && targetIface.ipv6);
           const currentLoad = targetLoad.get(targetId) || 0;
           let deficit = Math.min(6, fairShare - currentLoad);
-          while (deficit > 0 && migIdx < migratable.length) {
-            const pick = migratable[migIdx++];
+          for (const pick of migratable) {
+            if (deficit <= 0) break;
+            if (migrated.has(pick)) continue;
+            if (pick.family === 6 && !targetSupportsV6) continue;
+            if (pick.family === 4 && !targetSupportsV4) continue;
+            migrated.add(pick);
+
             let peerEntry = t._peers?.get?.(pick.addr);
             if (!peerEntry && t._peers && typeof t._peers.values === 'function') {
               peerEntry = Array.from(t._peers.values()).find((p) => p?.wire === pick.wire) || null;
@@ -908,7 +1102,7 @@ except Exception as e:
         }
       }
 
-      // 4. Immediately drain queued peers onto the updated interface pool
+      // 5. Immediately drain queued peers onto the updated interface pool
       if (typeof t._drain === 'function' && Array.isArray(t._queue) && t._queue.length > 0) {
         const drainLimit = Math.min(16, t._queue.length);
         for (let i = 0; i < drainLimit; i++) {
@@ -931,11 +1125,14 @@ except Exception as e:
       this.disabledIds.add(id);
       this.syncTransportMode();
       const client = this.getClient();
+      const ifaces = this.getAllInterfaces();
       if (client?.torrents) {
         for (const t of client.torrents) {
           if (t.wires) {
             for (const wire of t.wires) {
-              const ifaceId = this.wireToInterface.get(wire);
+              const sock = this.wireToSocket?.get(wire) || wire.conn;
+              const localMatch = sock?.localAddress ? this.findInterfaceByLocalAddress(sock.localAddress, ifaces) : null;
+              const ifaceId = localMatch?.id || this.wireToInterface?.get(wire) || (sock ? this.socketToInterface?.get(sock) : null);
               if (ifaceId === id) {
                 try { wire.destroy(); } catch {}
               }
@@ -1003,12 +1200,14 @@ except Exception as e:
     }
 
     // Plexo reconcile: if an adapter was unplugged or disabled, tear down its remaining wires
-    // so WebTorrent immediately redials on the remaining active interface(s).
+    // (both IPv4 and IPv6) so WebTorrent immediately redials on the remaining active interface(s).
     if (client.torrents) {
       for (const t of client.torrents) {
         if (!t.wires) continue;
         for (const wire of t.wires) {
-          const assignedId = this.wireToInterface.get(wire);
+          const sock = this.wireToSocket?.get(wire) || wire.conn;
+          const localMatch = sock?.localAddress ? this.findInterfaceByLocalAddress(sock.localAddress, ifaces) : null;
+          const assignedId = localMatch?.id || this.wireToInterface?.get(wire);
           if (assignedId && (!availableActiveIds.includes(assignedId) || this.disabledIds.has(assignedId))) {
             try { wire.destroy(); } catch {}
           }
@@ -1020,20 +1219,20 @@ except Exception as e:
     if (client.torrents && availableActiveIds.length > 0) {
       for (const t of client.torrents) {
         if (!t.wires) continue;
-        let torrentWireDown = 0;
-        let torrentWireUp = 0;
+        let allocatedWireDown = 0;
+        let allocatedWireUp = 0;
         const torrentIfaceWires = new Map();
 
         for (const wire of t.wires) {
           if (wire.destroyed) continue;
           let ifaceId = null;
+          let attributedByFallback = false;
           const socket = this.wireToSocket.get(wire) || wire.conn;
 
-          // 1. Direct kernel localAddress match on active physical interface
+          // 1. Direct kernel localAddress match (both IPv4 and global IPv6) on active physical interface
           if (socket?.localAddress) {
-            const localIp = normalizeIpv4(socket.localAddress);
-            const match = ifaces.find((i) => i.ip === localIp && !this.disabledIds.has(i.id));
-            if (match) ifaceId = match.id;
+            const match = this.findInterfaceByLocalAddress(socket.localAddress, ifaces);
+            if (match && !this.disabledIds.has(match.id)) ifaceId = match.id;
           }
 
           // 2. Fall back to socket mapping registered at connect()
@@ -1044,26 +1243,28 @@ except Exception as e:
             }
           }
 
-          // 3. Reuse a previously observed assignment. Unknown sockets must
-          // not be credited to an adapter that may not have carried them, except
-          // when only a single active adapter exists (e.g. uTP or IPv6 peers).
+          // 3. Reuse a previously observed assignment, or credit the OS default-route active adapter
+          // for unbound sockets (e.g., incoming/uTP wires) so Networks totals never miss live traffic.
           if (!ifaceId || !availableActiveIds.includes(ifaceId)) {
             const existing = this.wireToInterface.get(wire);
             if (existing && availableActiveIds.includes(existing) && !this.disabledIds.has(existing)) {
               ifaceId = existing;
-            } else if (availableActiveIds.length === 1) {
+            } else if (availableActiveIds.length >= 1) {
               ifaceId = availableActiveIds[0];
+              attributedByFallback = availableActiveIds.length > 1;
             }
           }
 
-          if (ifaceId) this.wireToInterface.set(wire, ifaceId);
+          if (ifaceId && !attributedByFallback) {
+            this.wireToInterface.set(wire, ifaceId);
+          }
 
           const downSpeed = typeof wire.downloadSpeed === 'function' ? wire.downloadSpeed() : 0;
           const upSpeed = typeof wire.uploadSpeed === 'function' ? wire.uploadSpeed() : 0;
-          torrentWireDown += downSpeed;
-          torrentWireUp += upSpeed;
 
           if (speedMap.has(ifaceId)) {
+            allocatedWireDown += downSpeed;
+            allocatedWireUp += upSpeed;
             speedMap.set(ifaceId, speedMap.get(ifaceId) + downSpeed);
             upMap.set(ifaceId, upMap.get(ifaceId) + upSpeed);
             peerMap.set(ifaceId, peerMap.get(ifaceId) + 1);
@@ -1075,7 +1276,7 @@ except Exception as e:
         // (e.g. protocol overhead, recently closed wires, or webSeed/DHT traffic), allocate the remaining
         // throughput proportionally across this torrent's active interfaces.
         const totalTorrentDown = typeof t.downloadSpeed === 'number' ? t.downloadSpeed : 0;
-        const unallocatedDown = Math.max(0, totalTorrentDown - torrentWireDown);
+        const unallocatedDown = Math.max(0, totalTorrentDown - allocatedWireDown);
         if (unallocatedDown > 0 && torrentIfaceWires.size > 0) {
           const totalWiresInTorrent = Array.from(torrentIfaceWires.values()).reduce((a, b) => a + b, 0);
           for (const [ifaceId, count] of torrentIfaceWires.entries()) {
@@ -1085,7 +1286,7 @@ except Exception as e:
         }
 
         const totalTorrentUp = typeof t.uploadSpeed === 'number' ? t.uploadSpeed : 0;
-        const unallocatedUp = Math.max(0, totalTorrentUp - torrentWireUp);
+        const unallocatedUp = Math.max(0, totalTorrentUp - allocatedWireUp);
         if (unallocatedUp > 0 && torrentIfaceWires.size > 0) {
           const totalWiresInTorrent = Array.from(torrentIfaceWires.values()).reduce((a, b) => a + b, 0);
           for (const [ifaceId, count] of torrentIfaceWires.entries()) {
@@ -1136,7 +1337,7 @@ except Exception as e:
 
     // Starvation guard: if 2+ adapters are active and an active downloading torrent has
     // >= 3 wires while an enabled adapter is stuck at 0 active peers, proactively rebalance
-    // onto the starved adapter (with an 8s per-adapter cooldown to avoid churn).
+    // onto the starved adapter (with a 25s per-adapter cooldown to avoid churn).
     if (availableActiveIds.length > 1 && newlyConnectedIds.length === 0 && client.torrents) {
       const hasMultiPeerDownload = client.torrents.some(
         (t) => t && !t.destroyed && !t.paused && !t.done && (t.wires?.length || 0) >= 3
@@ -1147,7 +1348,7 @@ except Exception as e:
         const starvedIds = availableActiveIds.filter((id) => {
           if ((peerMap.get(id) || 0) > 0) return false;
           const last = this._lastStarvationRebalanceAt.get(id) || 0;
-          return (now - last) >= 8000;
+          return (now - last) >= 25000;
         });
         if (starvedIds.length > 0) {
           for (const id of starvedIds) {
@@ -1190,6 +1391,7 @@ except Exception as e:
         device: iface.device,
         name: iface.name,
         ip: iface.ip,
+        ipv6: iface.ipv6 || null,
         type: iface.type,
         statusReason: iface.statusReason,
         connected: isConnected,

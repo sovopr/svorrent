@@ -24,7 +24,9 @@ import {
   extractInfoHash,
   waitForInfoHash,
   setTorrentPaused,
+  formatPeerAddr,
   installSwarmPipelineAccelerator,
+  installAggressivePeerDiscovery,
   updateCriticalFrontier,
   updateStreamingWindow,
 } from './lib/torrents.js';
@@ -206,7 +208,7 @@ async function pickPort(preferred) {
 const TORRENT_PORT = await pickPort(Number(process.env.TORRENT_PORT) || 51413);
 const limit = (v) => (v ? Number(v) * 1024 : -1);
 
-const BASE_MAX_CONNS = Number(process.env.MAX_CONNS) || 120;
+const BASE_MAX_CONNS = Number(process.env.MAX_CONNS) || 180;
 
 const client = new WebTorrent({
   secure: 1, // Protocol Encryption (PE) with plaintext fallback
@@ -845,6 +847,7 @@ function setupTorrentHooks(torrent) {
   }
 
   installSwarmPipelineAccelerator(torrent);
+  installAggressivePeerDiscovery(torrent, { client, disablePublicDiscovery });
 
   torrent.on('error', (err) => {
     console.error(`[torrent error] [${torrent.name || torrent.infoHash}]:`, err.message);
@@ -876,10 +879,11 @@ function setupTorrentHooks(torrent) {
     }
     torrent._lastWireAt = Date.now();
     if (!torrent._storeMayHaveOpenHandles) torrent._storeMayHaveOpenHandles = true;
-    if (wire.remoteAddress && wire.remotePort) {
+    const peerAddr = formatPeerAddr(wire.remoteAddress, wire.remotePort);
+    if (peerAddr) {
       if (!torrent._knownPeers) torrent._knownPeers = new Set();
       if (torrent._knownPeers.size < 250) {
-        torrent._knownPeers.add(`${wire.remoteAddress}:${wire.remotePort}`);
+        torrent._knownPeers.add(peerAddr);
       }
     }
   });

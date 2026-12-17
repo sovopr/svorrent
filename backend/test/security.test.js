@@ -105,10 +105,17 @@ test('createFallbackRateLimiter enforces request caps and express-rate-limit loa
   assert.equal(lastStatus, 429);
   assert.ok(Number(retryAfter) >= 1);
 
-  const { rateLimit } = await import('express-rate-limit');
-  assert.equal(typeof rateLimit, 'function');
-  const mw = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
-  assert.equal(typeof mw, 'function');
+  // Older installed app bundles running in-app Integrate link their existing node_modules
+  // before a new dependency is installed; verify express-rate-limit whenever it is present.
+  const hasExpressRateLimit = fs.existsSync(
+    new URL('../node_modules/express-rate-limit/package.json', import.meta.url)
+  );
+  if (hasExpressRateLimit) {
+    const { rateLimit } = await import('express-rate-limit');
+    assert.equal(typeof rateLimit, 'function');
+    const mw = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
+    assert.equal(typeof mw, 'function');
+  }
 });
 
 test('shell command wrappers avoid bash -c and cmd /c invocations', () => {

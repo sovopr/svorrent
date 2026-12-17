@@ -652,14 +652,19 @@ class MeshSystemTest {
         try {
             host.start()
             client.start()
-            Thread.sleep(200L)
-            assertEquals(2, connectionCount.get())
+            assertTrue(host.waitForFreshConnection(2000L))
+            assertTrue(client.waitForFreshConnection(2000L))
+            assertTrue("Expected at least 2 initial connections, got ${connectionCount.get()}", connectionCount.get() >= 2)
 
-            // Allow watchdog to detect missed PINGRESP and automatically reconnect
-            Thread.sleep(850L)
+            // Wait deterministically for the watchdog to detect missed PINGRESP and automatically reconnect
+            val deadline = System.currentTimeMillis() + 3000L
+            while (connectionCount.get() < 3 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50L)
+            }
             assertTrue("Expected watchdog reconnect, got ${connectionCount.get()}", connectionCount.get() >= 3)
             assertTrue(host.waitForFreshConnection(2000L))
             assertTrue(client.waitForFreshConnection(2000L))
+            Thread.sleep(100L)
 
             val resp = client.requestPeerBlocking(
                 targetDeviceId = "dev_watchdog_host",

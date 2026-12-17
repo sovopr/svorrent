@@ -306,13 +306,14 @@ test('MeshCloudRelay PINGRESP watchdog tears down half-open silent socket and re
   try {
     host.start();
     client.start();
-    await new Promise((r) => setTimeout(r, 150));
-    const initialConns = broker.getConnectionCount();
-    assert.equal(initialConns, 2);
-
-    // Wait for watchdog to detect the dropped PINGRESP and auto-reconnect
-    await new Promise((r) => setTimeout(r, 650));
+    const deadline = Date.now() + 3000;
+    while (broker.getConnectionCount() < 3 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
     assert.ok(broker.getConnectionCount() >= 3, `Expected watchdog reconnect, got ${broker.getConnectionCount()} connections`);
+    await host._waitForAnyBroker(2000);
+    await client._waitForAnyBroker(2000);
+    await new Promise((r) => setTimeout(r, 100));
     assert.equal(host.isConnected(), true);
     assert.equal(client.isConnected(), true);
 

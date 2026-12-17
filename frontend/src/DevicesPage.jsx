@@ -351,7 +351,7 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
         <div>
           <h1 className="page-title">Devices</h1>
           <p className="page-sub">
-            Stream directly in VLC or save media across your paired Mac, Windows, and Android devices.
+            Stream directly in VLC or save media across your paired Mac, Windows, Linux, Android, and iOS devices.
           </p>
         </div>
         <div className="devices-head-actions">
@@ -431,8 +431,8 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
             <Icon name="qr" size={24} className="muted" />
             <div className="mesh-empty-title">No paired devices yet</div>
             <p className="mesh-empty-desc muted">
-              Click <strong>Link device</strong> to display a QR code or pairing code, then link your Android phone, Mac, or Windows PC.
-              Devices on the same Wi-Fi or hotspot connect directly at full speed; remote devices stream seamlessly over your relay.
+              Click <strong>Link device</strong> to display a QR code or pairing code, then link your iPhone, iPad, Android phone, Mac, or Windows PC.
+              Devices nearby connect directly over AirDrop P2P (AWDL), Wi-Fi, or Hotspot at full native bitrate; remote devices stream seamlessly over Cloud E2EE.
             </p>
             <button className="btn btn-primary btn-sm" onClick={openLinkModal}>
               <Icon name="qr" size={14} />
@@ -749,7 +749,7 @@ export function DevicesPage({ notify, isActive = true, onLocalLibraryChanged }) 
               {linkTab === 'show' ? (
                 <div className="mesh-qr-panel">
                   <p className="modal-desc muted">
-                    Scan this QR code in Svorrent on your Android phone, or copy the pairing code into Svorrent on another Mac or Windows PC. Expires in 5 minutes.
+                    Scan this QR code in Svorrent on your iPhone, iPad, or Android phone, or copy the pairing code into Svorrent on another Mac or Windows PC. Expires in 5 minutes.
                   </p>
                   {pairLoading ? (
                     <div className="empty-state">Generating QR code…</div>
